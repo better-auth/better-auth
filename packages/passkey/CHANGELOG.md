@@ -1,5 +1,81 @@
 # @better-auth/passkey
 
+## 1.8.0-beta.13
+
+### Minor Changes
+
+- [#13125](https://github.com/better-auth/better-auth/pull/13125) [`a6f5fd7`](https://github.com/better-auth/better-auth/commit/a6f5fd72f14530f1d31cf9f7ef37e9423d0c3c57) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The passkey plugin now uses SimpleWebAuthn 14, which requires Node.js 22 or newer (Deno 2.4 or newer) and offers ML-DSA-44 first when the runtime supports it. Configuring an ML-DSA algorithm on an unsupported runtime throws when you create the plugin.
+
+  New registrations using ES384, ES512, PS256, PS384, PS512, RS384, RS512, or RS1 now require an explicit `registration.supportedAlgorithmIDs` list that includes the credential's algorithm. Existing passkeys can still sign in.
+
+  For credential transports, replace `AuthenticatorTransportFuture` imports from `@better-auth/passkey/client` with `AuthenticatorTransport` or use `string[]` for transport lists.
+
+## 1.8.0-beta.12
+
+## 1.8.0-beta.11
+
+## 1.8.0-beta.10
+
+## 1.8.0-beta.9
+
+## 1.8.0-beta.8
+
+## 1.8.0-beta.7
+
+## 1.8.0-beta.6
+
+## 1.8.0-beta.5
+
+### Minor Changes
+
+- [#12202](https://github.com/better-auth/better-auth/pull/12202) [`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda) Thanks [@bytaesu](https://github.com/bytaesu)! - The passkey plugin now applies `authenticatorSelection.userVerification` to both ceremonies. The configured policy is requested during authentication as well as registration, and when it is `required`, responses without the user verification flag are rejected.
+
+- [#12202](https://github.com/better-auth/better-auth/pull/12202) [`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda) Thanks [@bytaesu](https://github.com/bytaesu)! - With a server-side session store, passkey registration, device-code approval, two-factor enrollment, phone number changes, social account linking, and organization invitations now require a session that is still active in the store, even with cookie caching, so sessions created from API keys with `enableSessionForAPIKeys` are refused there. Social link callbacks also require the session that started the link, so direct `linkOAuthAccount` callers must pass it in OAuth state.
+
+## 1.8.0-beta.4
+
+## 1.8.0-beta.3
+
+## 1.8.0-beta.2
+
+## 1.8.0-beta.1
+
+## 1.8.0-beta.0
+
+### Patch Changes
+
+- Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
+  - better-auth@1.8.0-beta.0
+  - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+### Patch Changes
+
+- [#13123](https://github.com/better-auth/better-auth/pull/13123) [`cbade91`](https://github.com/better-auth/better-auth/commit/cbade91dd47176b22a071147249b82e8ce465dfa) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Set `registration.supportedAlgorithmIDs` to choose which algorithms to offer for new passkeys, in preference order. Registration rejects credentials that use an algorithm outside your list.
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey registration and authentication options are no longer returned when a `verification.create.before` database hook returns `false` for the challenge record. Both endpoints now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500) instead of returning a challenge that verification would reject.
+
+## 1.7.28
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Official packages now accept any `better-call` 1.4 patch release from 1.4.5 as a peer.
+
+- [#12503](https://github.com/better-auth/better-auth/pull/12503) [`87ede79`](https://github.com/better-auth/better-auth/commit/87ede7984d4df152ae3c0f5a58a2d08299b24281) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fixed errors from hooks and endpoints turning into generic 500 responses or skipping their error handling in the OAuth provider, Client ID Metadata Document, passkey, SSO, SCIM, and Stripe plugins when the app installs more than one copy of `better-call`.
+
 ## 1.7.23
 
 ## 1.7.22

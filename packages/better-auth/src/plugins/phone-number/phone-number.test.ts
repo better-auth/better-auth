@@ -1,3 +1,5 @@
+import type { BetterAuthOptions } from "@better-auth/core";
+import type { SecondaryStorage } from "@better-auth/core/db";
 import {
 	afterEach,
 	beforeEach,
@@ -7,6 +9,8 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { prismaAdapter } from "../../adapters/prisma-adapter";
+import { parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { bearer } from "../bearer";
 import { emailOTP } from "../email-otp";
@@ -854,6 +858,7 @@ describe("reset password flow attempts", async () => {
 				name: "Test User",
 				email: testUser2.email,
 				phoneNumber: testUser2.phoneNumber,
+				phoneNumberVerified: true,
 			},
 		});
 		await client.phoneNumber.requestPasswordReset({
@@ -1094,8 +1099,9 @@ describe("reset password with requireVerification", async () => {
 describe("reset password session revocation", async () => {
 	let otp = "";
 	let resetOtp = "";
+	const onPasswordReset = vi.fn(async () => {});
 
-	const { auth, client, sessionSetter } = await getTestInstance(
+	const { auth, client, db, sessionSetter } = await getTestInstance(
 		{
 			emailAndPassword: {
 				enabled: true,
@@ -1115,6 +1121,7 @@ describe("reset password session revocation", async () => {
 						},
 					},
 				}),
+				{ id: "password-reset-listener", onPasswordReset },
 			],
 		},
 		{
@@ -1171,6 +1178,31 @@ describe("reset password session revocation", async () => {
 			},
 		});
 		expect(sessionAfter.data).toBe(null);
+	});
+
+	it("runs each plugin's onPasswordReset once the password is reset", async () => {
+		const phoneNumber = "+251911000003";
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		await client.phoneNumber.verify({ phoneNumber, code: otp });
+		await client.phoneNumber.requestPasswordReset({ phoneNumber });
+		onPasswordReset.mockClear();
+
+		const resetRes = await client.phoneNumber.resetPassword({
+			phoneNumber,
+			otp: resetOtp,
+			newPassword: "new-secure-password",
+		});
+
+		const [user] = await db.findMany<{ id: string }>({
+			model: "user",
+			where: [{ field: "phoneNumber", value: phoneNumber }],
+		});
+		expect(resetRes.error).toBeNull();
+		expect(onPasswordReset).toHaveBeenCalledTimes(1);
+		expect(onPasswordReset).toHaveBeenCalledWith(
+			{ userId: user!.id },
+			expect.objectContaining({ path: "/phone-number/reset-password" }),
+		);
 	});
 
 	/**
@@ -1313,6 +1345,64 @@ describe("reset password onPasswordReset callback", async () => {
 	});
 });
 
+describe("phone verification without OTP delivery configured", () => {
+	// @ts-expect-error Model configuration supplied by an untyped caller.
+	const plugin = phoneNumber({ requireVerification: true });
+	const phone = "+15550000109";
+	const setup = async () => {
+		const instance = await getTestInstance(
+			{ plugins: [plugin] },
+			{
+				disableTestUser: true,
+				clientOptions: { plugins: [phoneNumberClient()] },
+			},
+		);
+		const signup = await instance.client.signUp.email({
+			email: "phone-delivery@example.test",
+			password: "owner-password",
+			name: "owner",
+		});
+		await instance.db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-delivery@example.test" }],
+			update: { phoneNumber: phone },
+		});
+		expect(signup.error).toBeNull();
+		return { ...instance, signup };
+	};
+
+	it("rejects missing delivery before creating verification state", async () => {
+		const { auth, db, signup } = await setup();
+		const response = await auth.api.signInPhoneNumber({
+			body: { phoneNumber: phone, password: "owner-password" },
+			asResponse: true,
+		});
+		expect(response.status).toBe(501);
+		expect(await response.json()).toMatchObject({
+			code: "SEND_OTP_NOT_IMPLEMENTED",
+		});
+		expect(response.headers.get("set-cookie")).toBeNull();
+		expect(await db.findMany({ model: "verification" })).toHaveLength(0);
+		expect(await db.findMany({ model: "session" })).toHaveLength(1);
+		const user = await db.findOne<{ phoneNumberVerified: boolean }>({
+			model: "user",
+			where: [{ field: "id", value: signup.data!.user.id }],
+		});
+		expect(user?.phoneNumberVerified).not.toBe(true);
+	});
+
+	it("keeps invalid credentials ahead of the delivery configuration error", async () => {
+		const { client, db } = await setup();
+		const records = await db.findMany({ model: "verification" });
+		const result = await client.signIn.phoneNumber({
+			phoneNumber: phone,
+			password: "wrong-password",
+		});
+		expect(result.error?.code).toBe("INVALID_PHONE_NUMBER_OR_PASSWORD");
+		expect(await db.findMany({ model: "verification" })).toEqual(records);
+	});
+});
+
 describe("phone number verification requirement", async () => {
 	let otp = "";
 	const { client, db } = await getTestInstance(
@@ -1365,6 +1455,462 @@ describe("phone number verification requirement", async () => {
 		expect(signInRes.error?.status).toBe(401);
 		expect(signInRes.error?.code).toMatch("PHONE_NUMBER_NOT_VERIFIED");
 		expect(otp).toHaveLength(6);
+	});
+});
+
+describe("phone proof requires ownership of an unverified account", () => {
+	let otp = "";
+	let resetOtp = "";
+	const onVerification = vi.fn();
+	const onPasswordReset = vi.fn();
+	const setup = async (authOptions: Partial<BetterAuthOptions> = {}) => {
+		const instance = await getTestInstance(
+			{
+				...authOptions,
+				emailAndPassword: { enabled: true, onPasswordReset },
+				plugins: [
+					phoneNumber({
+						sendOTP({ code }) {
+							otp = code;
+						},
+						sendPasswordResetOTP({ code }) {
+							resetOtp = code;
+						},
+						callbackOnVerification: onVerification,
+						signUpOnVerification: {
+							getTempEmail(phoneNumber) {
+								return `temp-${phoneNumber}@example.test`;
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [phoneNumberClient()] },
+				disableTestUser: true,
+			},
+		);
+		return instance;
+	};
+
+	it("refuses anonymous promotion and preserves the pending row", async () => {
+		const { client, db, sessionSetter } = await setup();
+		const phoneNumber = "+15550000101";
+		const ownerHeaders = new Headers();
+		const signup = await client.signUp.email(
+			{
+				email: "phone-owner-1@example.test",
+				name: "owner",
+				password: "owner-password",
+			},
+			{ onSuccess: sessionSetter(ownerHeaders) },
+		);
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-owner-1@example.test" }],
+			update: { phoneNumber },
+		});
+		expect(signup.error).toBeNull();
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		const refused = await client.phoneNumber.verify({ phoneNumber, code: otp });
+		expect(refused.error?.code).toBe("PHONE_NUMBER_PENDING_VERIFICATION");
+		expect(onVerification).not.toHaveBeenCalled();
+		const row = await db.findOne<{ phoneNumberVerified: boolean }>({
+			model: "user",
+			where: [{ field: "id", value: signup.data!.user.id }],
+		});
+		expect(row?.phoneNumberVerified).not.toBe(true);
+
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		const accepted = await client.phoneNumber.verify({
+			phoneNumber,
+			code: otp,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		expect(accepted.error).toBeNull();
+		expect(accepted.data?.user.id).toBe(signup.data?.user.id);
+	});
+
+	it("moves an unverified claim to the signed-in user who proves the number", async () => {
+		const { client, db, sessionSetter } = await setup();
+		const phoneNumber = "+15550000110";
+		const claimant = await client.signUp.email({
+			email: "phone-claimant-10@example.test",
+			name: "claimant",
+			password: "claimant-password",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-claimant-10@example.test" }],
+			update: { phoneNumber },
+		});
+		const ownerHeaders = new Headers();
+		const owner = await client.signUp.email(
+			{
+				email: "phone-owner-10@example.test",
+				name: "owner",
+				password: "owner-password",
+			},
+			{ onSuccess: sessionSetter(ownerHeaders) },
+		);
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		const bound = await client.phoneNumber.verify({
+			phoneNumber,
+			code: otp,
+			updatePhoneNumber: true,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		expect(bound.error).toBeNull();
+		expect(bound.data?.user.id).toBe(owner.data?.user.id);
+		expect(bound.data?.user.phoneNumberVerified).toBe(true);
+		const released = await db.findOne<{
+			phoneNumber: string | null;
+			phoneNumberVerified: boolean | null;
+		}>({
+			model: "user",
+			where: [{ field: "id", value: claimant.data!.user.id }],
+		});
+		expect(released?.phoneNumber).toBeNull();
+		expect(released?.phoneNumberVerified).not.toBe(true);
+	});
+
+	it("keeps the claimant's number when an update hook vetoes the move", async () => {
+		const { client, db, sessionSetter } = await setup({
+			databaseHooks: {
+				user: {
+					update: {
+						before: async (data) => {
+							// Veto only the write that verifies the number for the caller.
+							if (data.phoneNumberVerified) return false;
+						},
+					},
+				},
+			},
+		});
+		const phoneNumber = "+15550000112";
+		const claimant = await client.signUp.email({
+			email: "phone-claimant-12@example.test",
+			name: "claimant",
+			password: "claimant-password",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-claimant-12@example.test" }],
+			update: { phoneNumber },
+		});
+		const ownerHeaders = new Headers();
+		await client.signUp.email(
+			{
+				email: "phone-owner-12@example.test",
+				name: "owner",
+				password: "owner-password",
+			},
+			{ onSuccess: sessionSetter(ownerHeaders) },
+		);
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		const vetoed = await client.phoneNumber.verify({
+			phoneNumber,
+			code: otp,
+			updatePhoneNumber: true,
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		expect(vetoed.error?.status).toBe(500);
+		const kept = await db.findOne<{ phoneNumber: string | null }>({
+			model: "user",
+			where: [{ field: "id", value: claimant.data!.user.id }],
+		});
+		expect(kept?.phoneNumber).toBe(phoneNumber);
+	});
+
+	it("keeps rejecting a number verified on another account", async () => {
+		const { client, sessionSetter } = await setup();
+		const phoneNumber = "+15550000111";
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		const holder = await client.phoneNumber.verify({ phoneNumber, code: otp });
+		expect(holder.data?.user.phoneNumberVerified).toBe(true);
+		const otherHeaders = new Headers();
+		await client.signUp.email(
+			{
+				email: "phone-other-11@example.test",
+				name: "other",
+				password: "other-password",
+			},
+			{ onSuccess: sessionSetter(otherHeaders) },
+		);
+		await client.phoneNumber.sendOtp({ phoneNumber });
+		const refused = await client.phoneNumber.verify({
+			phoneNumber,
+			code: otp,
+			updatePhoneNumber: true,
+			fetchOptions: { headers: otherHeaders },
+		});
+		expect(refused.error?.code).toBe("PHONE_NUMBER_EXIST");
+	});
+
+	it("does not reset an unverified row through a phone OTP", async () => {
+		const { auth, client, db } = await setup();
+		const phoneNumber = "+15550000102";
+		await client.signUp.email({
+			email: "phone-owner-2@example.test",
+			name: "owner",
+			password: "owner-password",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-owner-2@example.test" }],
+			update: { phoneNumber },
+		});
+		const requested = await client.phoneNumber.requestPasswordReset({
+			phoneNumber,
+		});
+		expect(requested.data?.status).toBe(true);
+		expect(resetOtp).toBe("");
+
+		const ctx = await auth.$context;
+		const stored = await ctx.internalAdapter.findVerificationValue(
+			`phone-number-reset-${phoneNumber}`,
+		);
+		const result = await client.phoneNumber.resetPassword({
+			phoneNumber,
+			otp: stored!.value.split(":")[0]!,
+			newPassword: "new-password",
+		});
+		expect(result.error?.code).toBe("PHONE_NUMBER_PENDING_VERIFICATION");
+		expect(onPasswordReset).not.toHaveBeenCalled();
+		expect(
+			(
+				await client.signIn.email({
+					email: "phone-owner-2@example.test",
+					password: "owner-password",
+				})
+			).error,
+		).toBeNull();
+		expect(
+			(
+				await client.signIn.email({
+					email: "phone-owner-2@example.test",
+					password: "new-password",
+				})
+			).data,
+		).toBeNull();
+	});
+});
+
+describe("sessionless phone verification after a correct password", () => {
+	let otp = "";
+	const setup = async () => {
+		const instance = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				plugins: [
+					phoneNumber({
+						requireVerification: true,
+						sendOTP({ code }) {
+							otp = code;
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [phoneNumberClient()] },
+				disableTestUser: true,
+			},
+		);
+		return instance;
+	};
+
+	it("binds the OTP completion to the credential check", async () => {
+		const { auth, client, db } = await setup();
+		const phoneNumber = "+15550000103";
+		const signup = await client.signUp.email({
+			email: "phone-owner-3@example.test",
+			name: "owner",
+			password: "owner-password",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-owner-3@example.test" }],
+			update: { phoneNumber },
+		});
+		expect(signup.error).toBeNull();
+		const wrong = await client.signIn.phoneNumber({
+			phoneNumber,
+			password: "wrong-password",
+		});
+		expect(wrong.error?.code).toBe("INVALID_PHONE_NUMBER_OR_PASSWORD");
+		expect(otp).toBe("");
+
+		const response = await auth.api.signInPhoneNumber({
+			body: { phoneNumber, password: "owner-password" },
+			asResponse: true,
+		});
+		expect(response.status).toBe(401);
+		const cookies = parseSetCookieHeader(
+			response.headers.get("set-cookie") ?? "",
+		);
+		const proof = cookies.get("better-auth.phone_credential_proof")?.value;
+		expect(proof).toBeTruthy();
+		const verified = await client.phoneNumber.verify({
+			phoneNumber,
+			code: otp,
+			fetchOptions: {
+				headers: new Headers({
+					cookie: `better-auth.phone_credential_proof=${proof}`,
+				}),
+			},
+		});
+		expect(verified.error).toBeNull();
+		expect(verified.data?.user.id).toBe(signup.data?.user.id);
+	});
+
+	it("does not let a credential proof select another pending account", async () => {
+		const { auth, client, db } = await setup();
+		const firstPhone = "+15550000104";
+		const secondPhone = "+15550000105";
+		for (const [phoneNumber, email] of [
+			[firstPhone, "phone-owner-4@example.test"],
+			[secondPhone, "phone-owner-5@example.test"],
+		] as const) {
+			await client.signUp.email({
+				email,
+				name: "owner",
+				password: "owner-password",
+			});
+			await db.update({
+				model: "user",
+				where: [{ field: "email", value: email }],
+				update: { phoneNumber },
+			});
+		}
+		const response = await auth.api.signInPhoneNumber({
+			body: { phoneNumber: firstPhone, password: "owner-password" },
+			asResponse: true,
+		});
+		const cookies = parseSetCookieHeader(
+			response.headers.get("set-cookie") ?? "",
+		);
+		const proof = cookies.get("better-auth.phone_credential_proof")?.value;
+		expect(proof).toBeTruthy();
+		await client.phoneNumber.sendOtp({ phoneNumber: secondPhone });
+		const refused = await client.phoneNumber.verify({
+			phoneNumber: secondPhone,
+			code: otp,
+			fetchOptions: {
+				headers: new Headers({
+					cookie: `better-auth.phone_credential_proof=${proof}`,
+				}),
+			},
+		});
+		expect(refused.error?.code).toBe("PHONE_NUMBER_PENDING_VERIFICATION");
+	});
+});
+
+describe("phone verification with a custom OTP provider", () => {
+	const callbackOnVerification = vi.fn();
+	const setup = async () => {
+		const instance = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				plugins: [
+					phoneNumber({
+						sendOTP() {},
+						verifyOTP() {
+							return true;
+						},
+						callbackOnVerification,
+						signUpOnVerification: {
+							getTempEmail(phoneNumber) {
+								return `phone-${phoneNumber.slice(1)}@example.test`;
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [phoneNumberClient()] },
+				disableTestUser: true,
+			},
+		);
+		return instance;
+	};
+
+	it("does not promote a pending row even with disableSession", async () => {
+		const { client, db } = await setup();
+		const phoneNumber = "+15550000106";
+		await client.signUp.email({
+			email: "phone-owner-6@example.test",
+			name: "owner",
+			password: "owner-password",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-owner-6@example.test" }],
+			update: { phoneNumber },
+		});
+		const refused = await client.phoneNumber.verify({
+			phoneNumber,
+			code: "synthetic-code",
+			disableSession: true,
+		});
+		expect(refused.error?.code).toBe("PHONE_NUMBER_PENDING_VERIFICATION");
+		expect(callbackOnVerification).not.toHaveBeenCalled();
+	});
+
+	it("lets the owner verify a pending row without creating another session", async () => {
+		const { client, db, sessionSetter } = await setup();
+		callbackOnVerification.mockClear();
+		const phoneNumber = "+15550000107";
+		const ownerHeaders = new Headers();
+		const signup = await client.signUp.email(
+			{
+				email: "phone-owner-7@example.test",
+				name: "owner",
+				password: "owner-password",
+			},
+			{ onSuccess: sessionSetter(ownerHeaders) },
+		);
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "phone-owner-7@example.test" }],
+			update: { phoneNumber },
+		});
+		expect(signup.error).toBeNull();
+
+		const verified = await client.phoneNumber.verify({
+			phoneNumber,
+			code: "synthetic-code",
+			disableSession: true,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		expect(verified.error).toBeNull();
+		expect(verified.data?.token).toBeNull();
+		expect(verified.data?.user.id).toBe(signup.data?.user.id);
+		expect(verified.data?.user.phoneNumberVerified).toBe(true);
+		expect(callbackOnVerification).toHaveBeenCalledOnce();
+	});
+
+	it("preserves new-user and verified-user completion with a custom provider", async () => {
+		const { client } = await setup();
+		callbackOnVerification.mockClear();
+		const phoneNumber = "+15550000108";
+		const created = await client.phoneNumber.verify({
+			phoneNumber,
+			code: "synthetic-code",
+			disableSession: true,
+		});
+		expect(created.error).toBeNull();
+		expect(created.data?.token).toBeNull();
+		expect(created.data?.user.phoneNumberVerified).toBe(true);
+
+		const signedIn = await client.phoneNumber.verify({
+			phoneNumber,
+			code: "synthetic-code",
+		});
+		expect(signedIn.error).toBeNull();
+		expect(signedIn.data?.token).toBeTruthy();
+		expect(signedIn.data?.user.id).toBe(created.data?.user.id);
+		expect(callbackOnVerification).toHaveBeenCalledTimes(2);
 	});
 });
 
@@ -2206,7 +2752,7 @@ describe("phone-number sign-in password length", async () => {
 		async ({ hash, password }: { hash: string; password: string }) =>
 			hash === `hashed:${password}`,
 	);
-	const { auth } = await getTestInstance({
+	const { auth, db } = await getTestInstance({
 		emailAndPassword: {
 			enabled: true,
 			password: { hash, verify },
@@ -2215,15 +2761,17 @@ describe("phone-number sign-in password length", async () => {
 	});
 
 	it("should reject a password longer than maxPasswordLength before hashing", async () => {
-		const { user } = await auth.api.signUpEmail({
+		await auth.api.signUpEmail({
 			body: {
 				email: "long-password@test.com",
 				password: "password",
 				name: "Long Password",
 			},
 		});
-		await (await auth.$context).internalAdapter.updateUser(user.id, {
-			phoneNumber: "+251911121314",
+		await db.update({
+			model: "user",
+			where: [{ field: "email", value: "long-password@test.com" }],
+			update: { phoneNumber: "+251911121314" },
 		});
 		hash.mockClear();
 		verify.mockClear();
@@ -2242,5 +2790,587 @@ describe("phone-number sign-in password length", async () => {
 
 		expect(hash).not.toHaveBeenCalled();
 		expect(verify).not.toHaveBeenCalled();
+	});
+});
+
+describe("updateUser with a request that has no body", async () => {
+	const { auth } = await getTestInstance(
+		{
+			plugins: [
+				phoneNumber({
+					async sendOTP() {},
+				}),
+			],
+		},
+		{
+			disableTestUser: true,
+		},
+	);
+
+	it.each([undefined, "null", '"phoneNumber"'])(
+		"should answer with 400 when the body is %s",
+		async (body) => {
+			const response = await auth.handler(
+				new Request("http://localhost:3000/api/auth/update-user", {
+					method: "POST",
+					headers: body
+						? {
+								"content-type": "application/json",
+							}
+						: undefined,
+					body,
+				}),
+			);
+
+			expect(response.status).toBe(400);
+		},
+	);
+});
+
+describe("phone-number verification rows", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10449
+	 */
+	it.for([
+		["send-otp", "phone-number-otp-"],
+		["request-password-reset", "phone-number-reset-"],
+		["sign-in", "phone-number-otp-"],
+	] as const)(
+		"keeps one row per identifier when %s is requested again",
+		async ([route, prefix]) => {
+			const { client, db } = await getTestInstance(
+				{
+					plugins: [
+						phoneNumber({
+							async sendOTP() {},
+							async sendPasswordResetOTP() {},
+							requireVerification: route === "sign-in",
+						}),
+					],
+				},
+				{ clientOptions: { plugins: [phoneNumberClient()] } },
+			);
+			const number = "+15550000001";
+			const password = "password123";
+			const signUp = await client.signUp.email({
+				email: "rows@example.com",
+				password,
+				name: "rows",
+			});
+			await db.update({
+				model: "user",
+				where: [{ field: "id", value: signUp.data!.user.id }],
+				update: { phoneNumber: number },
+			});
+			const request = () => {
+				if (route === "send-otp") {
+					return client.phoneNumber.sendOtp({ phoneNumber: number });
+				}
+				if (route === "request-password-reset") {
+					return client.phoneNumber.requestPasswordReset({
+						phoneNumber: number,
+					});
+				}
+				return client.signIn.phoneNumber({ phoneNumber: number, password });
+			};
+			await request();
+			await request();
+
+			const rows = await db.findMany({
+				model: "verification",
+				where: [{ field: "identifier", value: `${prefix}${number}` }],
+			});
+			expect(rows).toHaveLength(1);
+		},
+	);
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10449
+	 */
+	it("reports an unregistered number when sign-up on verification is off", async () => {
+		let code = "";
+		const { client } = await getTestInstance(
+			{
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code: sent }) {
+							code = sent;
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [phoneNumberClient()] } },
+		);
+		const number = "+15550000002";
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+
+		const res = await client.phoneNumber.verify({ phoneNumber: number, code });
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("PHONE_NUMBER_NOT_EXIST");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11105
+	 */
+	it("accepts the newest code sent while a wrong guess is checked", async () => {
+		const number = "+15550000003";
+		const codes: string[] = [];
+		let sendDuringCheck = false;
+		const { client, auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					verification: {
+						delete: {
+							// Runs once the wrong guess has consumed the stored code.
+							async after() {
+								if (!sendDuringCheck) return;
+								sendDuringCheck = false;
+								vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
+								await auth.api.sendPhoneNumberOTP({
+									body: { phoneNumber: number },
+								});
+								vi.setSystemTime(new Date("2026-01-01T00:00:03.000Z"));
+							},
+						},
+					},
+				},
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							codes.push(code);
+						},
+						signUpOnVerification: {
+							getTempEmail: (phoneNumber) => `${phoneNumber}@example.com`,
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [phoneNumberClient()] } },
+		);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+		await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } });
+
+		sendDuringCheck = true;
+		vi.setSystemTime(new Date("2026-01-01T00:00:01.000Z"));
+		const guess = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: codes[0] === "000000" ? "111111" : "000000",
+		});
+
+		expect(codes).toHaveLength(2);
+		expect(guess.error?.code).toBe("INVALID_OTP");
+		const latest = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: codes[1]!,
+		});
+		expect(latest.data?.status).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11105
+	 */
+	it("accepts the newest code sent while a wrong guess is checked in secondary storage", async () => {
+		const number = "+15550000006";
+		const codes: string[] = [];
+		const values = new Map<string, string>();
+		let onConsume: (() => Promise<void>) | undefined;
+		const secondaryStorage: SecondaryStorage = {
+			get: (key) => values.get(key) ?? null,
+			async getAndDelete(key) {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				const consumed = onConsume;
+				onConsume = undefined;
+				// Runs once the wrong guess has consumed the stored code.
+				await consumed?.();
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
+		const { client, auth } = await getTestInstance(
+			{
+				secondaryStorage,
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							codes.push(code);
+						},
+						signUpOnVerification: {
+							getTempEmail: (phoneNumber) => `${phoneNumber}@example.com`,
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [phoneNumberClient()] } },
+		);
+		await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } });
+
+		onConsume = async () => {
+			await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } });
+		};
+		const guess = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: codes[0] === "000000" ? "111111" : "000000",
+		});
+
+		expect(codes).toHaveLength(2);
+		expect(guess.error?.code).toBe("INVALID_OTP");
+		const stored = await (
+			await auth.$context
+		).internalAdapter.findVerificationValue(`phone-number-otp-${number}`);
+		expect(stored?.value).toBe(`${codes[1]}:0`);
+		const latest = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: codes[1]!,
+		});
+		expect(latest.data?.status).toBe(true);
+	});
+
+	/**
+	 * Secondary-only verification is omitted from the adapter schema and must
+	 * not derive an id that looks that model up. Prisma is used here because
+	 * it currently performs that lookup.
+	 */
+	it("sends otp when the adapter schema omits secondary-only verification", async () => {
+		const number = "+15550000007";
+		const values = new Map<string, string>();
+		let otp = "";
+		const secondaryStorage: SecondaryStorage = {
+			get: (key) => values.get(key) ?? null,
+			getAndDelete: (key) => {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
+		const { auth } = await getTestInstance(
+			{
+				database: prismaAdapter({ $transaction: vi.fn() } as never, {
+					provider: "sqlite",
+				}),
+				secondaryStorage,
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							otp = code;
+						},
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+
+		const res = await auth.api.sendPhoneNumberOTP({
+			body: { phoneNumber: number },
+		});
+
+		expect(res.message).toBe("code sent");
+		expect(otp).toHaveLength(6);
+		expect(values.has(`verification:phone-number-otp-${number}`)).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11105
+	 */
+	it("keeps a code sent while an exhausted code is checked", async () => {
+		const number = "+15550000004";
+		const codes: string[] = [];
+		let sendDuringCheck = false;
+		const { client, auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					verification: {
+						delete: {
+							async before() {
+								if (!sendDuringCheck) return;
+								sendDuringCheck = false;
+								await auth.api.sendPhoneNumberOTP({
+									body: { phoneNumber: number },
+								});
+							},
+						},
+					},
+				},
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							codes.push(code);
+						},
+						signUpOnVerification: {
+							getTempEmail: (phoneNumber) => `${phoneNumber}@example.com`,
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [phoneNumberClient()] } },
+		);
+		await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } });
+		const wrong = codes[0] === "000000" ? "111111" : "000000";
+		for (let i = 0; i < 3; i++) {
+			const res = await client.phoneNumber.verify({
+				phoneNumber: number,
+				code: wrong,
+			});
+			expect(res.error?.code).toBe("INVALID_OTP");
+		}
+
+		sendDuringCheck = true;
+		const exhausted = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: wrong,
+		});
+
+		expect(codes).toHaveLength(2);
+		expect(exhausted.error?.code).toBe("INVALID_OTP");
+		const latest = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: codes[1]!,
+		});
+		expect(latest.data?.status).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11105
+	 */
+	it("keeps every delivered code valid when concurrent sends collide", async () => {
+		const number = "+15550000005";
+		let arrivals = 0;
+		let openBarrier: () => void = () => {};
+		const barrier = new Promise<void>((resolve) => {
+			openBarrier = resolve;
+		});
+		const codes: string[] = [];
+		const { client, auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					verification: {
+						create: {
+							// Hold the first two inserts until both requests reach them.
+							async before() {
+								arrivals++;
+								if (arrivals === 2) openBarrier();
+								if (arrivals <= 2) await barrier;
+							},
+						},
+					},
+				},
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							codes.push(code);
+						},
+						signUpOnVerification: {
+							getTempEmail: (phoneNumber) => `${phoneNumber}@example.com`,
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [phoneNumberClient()] } },
+		);
+
+		await Promise.all([
+			auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } }),
+			auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } }),
+		]);
+
+		expect(codes).toHaveLength(2);
+		expect(codes[1]).toBe(codes[0]);
+		const res = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: codes[0]!,
+		});
+		expect(res.data?.status).toBe(true);
+	});
+});
+
+describe("phone number OTP issuance vetoed by a verification hook", () => {
+	const phoneNumberValue = "+251911121314";
+
+	async function setup() {
+		const sendOTP = vi.fn();
+		const sendPasswordResetOTP = vi.fn();
+		const { auth, testUser } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					create: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [phoneNumber({ sendOTP, sendPasswordResetOTP })],
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.findUserByEmail(testUser.email);
+		await ctx.internalAdapter.updateUser(user!.user.id, {
+			phoneNumber: phoneNumberValue,
+			phoneNumberVerified: true,
+		});
+		return { auth, sendOTP, sendPasswordResetOTP };
+	}
+
+	it("refuses to send a verification code that was not stored", async () => {
+		const { auth, sendOTP } = await setup();
+
+		const res = await auth.api.sendPhoneNumberOTP({
+			body: { phoneNumber: phoneNumberValue },
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(500);
+		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
+		expect(sendOTP).not.toHaveBeenCalled();
+	});
+
+	it("refuses to send a replacement code that was not stored after a colliding send", async () => {
+		const sendOTP = vi.fn();
+		let collide = true;
+		const { auth } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					create: {
+						// Store a used-up code under the same id before this send's create.
+						async before(verification) {
+							if (!collide) return;
+							collide = false;
+							const ctx = await auth.$context;
+							await ctx.internalAdapter.createVerificationValue({
+								...verification,
+								value: "000000:3",
+							});
+						},
+					},
+					update: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [phoneNumber({ sendOTP })],
+		});
+
+		const res = await auth.api.sendPhoneNumberOTP({
+			body: { phoneNumber: phoneNumberValue },
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(500);
+		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
+		expect(sendOTP).not.toHaveBeenCalled();
+	});
+
+	it("does not send a password reset code that was not stored, and does not reveal the account", async () => {
+		const { auth, sendPasswordResetOTP } = await setup();
+		const request = (phoneNumber: string) =>
+			auth.api.requestPasswordResetPhoneNumber({
+				body: { phoneNumber },
+				asResponse: true,
+			});
+
+		const known = await request(phoneNumberValue);
+		const unknown = await request("+251900000000");
+
+		expect(known.status).toBe(200);
+		expect(unknown.status).toBe(200);
+		expect(await known.json()).toEqual(await unknown.json());
+		expect(sendPasswordResetOTP).not.toHaveBeenCalled();
+	});
+
+	it("refuses to send a sign-in verification code that was not stored", async () => {
+		const sendOTP = vi.fn();
+		const { auth, testUser } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					create: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [phoneNumber({ sendOTP, requireVerification: true })],
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.findUserByEmail(testUser.email);
+		await ctx.internalAdapter.updateUser(user!.user.id, {
+			phoneNumber: phoneNumberValue,
+			phoneNumberVerified: false,
+		});
+
+		const res = await auth.api.signInPhoneNumber({
+			body: { phoneNumber: phoneNumberValue, password: testUser.password },
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(500);
+		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
+		expect(res.headers.get("set-cookie")).toBeNull();
+		expect(sendOTP).not.toHaveBeenCalled();
+	});
+
+	it("refuses to send a sign-in verification code without a stored credential proof", async () => {
+		const sendOTP = vi.fn();
+		const { auth, testUser } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					create: {
+						async before(verification) {
+							if (
+								verification.identifier.startsWith("phone-credential-proof:")
+							) {
+								return false;
+							}
+						},
+					},
+				},
+			},
+			plugins: [phoneNumber({ sendOTP, requireVerification: true })],
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.findUserByEmail(testUser.email);
+		await ctx.internalAdapter.updateUser(user!.user.id, {
+			phoneNumber: phoneNumberValue,
+			phoneNumberVerified: false,
+		});
+
+		const res = await auth.api.signInPhoneNumber({
+			body: { phoneNumber: phoneNumberValue, password: testUser.password },
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(500);
+		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
+		expect(res.headers.get("set-cookie") ?? "").not.toContain(
+			"phone_credential_proof",
+		);
+		expect(sendOTP).not.toHaveBeenCalled();
 	});
 });

@@ -3,6 +3,7 @@ import { logger } from "@better-auth/core/env";
 import { APIError } from "better-auth/api";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type {
+	AccessTokenFormat,
 	OAuthClientResource,
 	OAuthOptions,
 	OAuthResource,
@@ -41,6 +42,25 @@ const _jwsAlgorithmsCoverageOk: _JwsAlgorithmsCoverage = true;
 void _jwsAlgorithmsCoverageOk;
 
 const JWS_ALGORITHM_SET = new Set<string>(JWS_ALGORITHMS);
+
+/**
+ * Access-token formats a resource can request.
+ *
+ * @internal
+ */
+export const ACCESS_TOKEN_FORMATS = [
+	"jwt",
+	"opaque",
+] as const satisfies readonly AccessTokenFormat[];
+
+const ACCESS_TOKEN_FORMAT_SET = new Set<string>(ACCESS_TOKEN_FORMATS);
+
+/** @internal */
+export function isAccessTokenFormat(
+	value: unknown,
+): value is AccessTokenFormat {
+	return typeof value === "string" && ACCESS_TOKEN_FORMAT_SET.has(value);
+}
 
 /**
  * Upper bound on how many entries are accepted in a JWT's `aud` claim during
@@ -171,6 +191,13 @@ export interface ResolvedResourcePolicy {
 	signingAlgorithm: JWSAlgorithms | null;
 	signingKeyId: string | null;
 	/**
+	 * Format of the issued access token. Every requested resource must resolve
+	 * to the same format (its own, else {@link OAuthOptions.resourceDefaults},
+	 * else `"jwt"`); a mix raises `invalid_target`. Requests without a resource
+	 * get an opaque token regardless, because a JWT access token needs `aud`.
+	 */
+	accessTokenFormat: AccessTokenFormat;
+	/**
 	 * Merged custom claims across requested resources, returned RAW: reserved
 	 * RFC 9068 names are NOT stripped here. Feed this into
 	 * `resolveAccessTokenClaims`, which owns the single strip; do not place it on
@@ -187,8 +214,9 @@ export interface ResolvedResourcePolicy {
 	 * resource's `allowedScopes`. When no requested resource defines an
 	 * allowlist, equals `requestedScopes` unchanged.
 	 *
-	 * - A resource with `allowedScopes: null` is treated as "no restriction"
-	 *   for that resource (other resources' allowlists still apply).
+	 * - A resource with `allowedScopes` set to `null`, `undefined`, or `[]`
+	 *   is treated as "no restriction" for that resource (other resources'
+	 *   allowlists still apply).
 	 * - A resource whose allowlist excludes every requested scope causes
 	 *   {@link resolveResourcePolicy} to throw `invalid_scope`.
 	 * - Otherwise this is the filtered scope set the token endpoint should
@@ -202,48 +230,8 @@ export interface ResolvedResourcePolicy {
  * implicit `aud` value when `openid` is in scope — not looked up against
  * `oauthResource` rows.
  */
-const userInfoResource = (baseURL: string) => `${baseURL}/oauth2/userinfo`;
-
-/**
- * Re-parses a request's raw `application/x-www-form-urlencoded` body to
- * recover every value of the repeated `resource` parameter (RFC 8707 §2).
- *
- * Workaround for better-call's form-body parser (better-call ≤1.3.5), which
- * collapses repeated form keys with last-write-wins. A client sending
- * `resource=https://a&resource=https://b` would otherwise arrive in the
- * handler as `{ resource: "https://b" }`, silently narrowing the issued
- * token's `aud` to a single resource.
- *
- * Returns the full ordered list when the body is form-encoded and contains
- * any `resource` entries; `undefined` otherwise. Caller MUST enable
- * `cloneRequest: true` on the endpoint — the body stream is read here a
- * second time, and that only works when better-call cloned the request
- * before its own parse.
- *
- * Note: the URL-encoded body path is the only one affected. The query-string
- * path (e.g. `/oauth2/authorize?resource=…&resource=…`) is parsed by the
- * router itself, which DOES array-promote duplicate keys correctly.
- *
- * @internal
- */
-export async function extractRepeatedResourceFromForm(
-	request: Request,
-): Promise<string[] | undefined> {
-	const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
-	if (!contentType.includes("application/x-www-form-urlencoded")) {
-		return undefined;
-	}
-	let text: string;
-	try {
-		text = await request.clone().text();
-	} catch {
-		return undefined;
-	}
-	if (!text) return undefined;
-	const params = new URLSearchParams(text);
-	const values = params.getAll("resource").filter((value) => value.length > 0);
-	return values.length > 0 ? values : undefined;
-}
+export const userInfoResource = (baseURL: string) =>
+	`${baseURL}/oauth2/userinfo`;
 
 /**
  * Normalizes a `resource` parameter into an array. Accepts the RFC 8707
@@ -261,6 +249,27 @@ function normalizeResourceParam(resource: unknown): string[] | undefined {
 		return result.length > 0 ? result : undefined;
 	}
 	return undefined;
+}
+
+export const EMPTY_ALLOWED_SCOPES_MESSAGE =
+	"`allowedScopes` cannot be empty. Omit it (or pass null) to allow every requested scope, or set `disabled: true` to stop issuing tokens for this resource.";
+
+/**
+ * Normalizes an `allowedScopes` value so `null`, `undefined`, and `[]` all
+ * resolve as "no restriction" (`undefined`).
+ *
+ * `[]` is the stored form of an unrestricted resource, so keep that case: new
+ * rows are written as `[]`, and rows stored before the deny→allow flip
+ * (including SQL `NULL` list columns read back as `[]`) resolve the same way.
+ * It is rejected as input: both the config seed path and the admin schemas
+ * refuse an explicit `[]`.
+ *
+ * @internal
+ */
+function normalizeAllowedScopes(
+	value: readonly string[] | null | undefined,
+): readonly string[] | undefined {
+	return Array.isArray(value) && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -313,7 +322,8 @@ export async function isAudienceClaimAllowed(
  *    confirm the client is linked to every requested resource via
  *    `oauthClientResource`. Unlinked → `invalid_target`.
  * 4. Intersect `requestedScopes` with each resource's `allowedScopes`.
- *    Empty intersection → `invalid_scope`.
+ *    Empty intersection → `invalid_scope`. Resources with a null, undefined,
+ *    or empty allowlist contribute no narrowing.
  * 5. Pick the minimum `accessTokenTtl` across requested resources.
  * 6. Pick signing config — only honored for single-resource requests
  *    (a JWT can only have one signature).
@@ -351,6 +361,7 @@ export async function resolveResourcePolicy(
 			refreshTokenTtl: null,
 			signingAlgorithm: null,
 			signingKeyId: null,
+			accessTokenFormat: "opaque",
 			rawCustomClaims: {},
 			dpopBoundAccessTokensRequired: false,
 			effectiveScopes: [...params.requestedScopes],
@@ -407,15 +418,15 @@ export async function resolveResourcePolicy(
 	//     fails closed with `invalid_scope` for that resource (the caller
 	//     would otherwise mint a token with no scopes for a resource that
 	//     refuses all of them).
-	//   - Resources with a null allowlist contribute no narrowing (treated as
-	//     "any requested scope is acceptable here").
+	//   - Resources with a null, undefined, or empty allowlist contribute no
+	//     narrowing (treated as "any requested scope is acceptable here").
 	let effectiveScopes: string[] = [...params.requestedScopes];
 	for (const row of resolved) {
-		// FIXME(#11725): treat a stored [] as unset once [] is rejected on input.
-		if (row.allowedScopes === null || row.allowedScopes === undefined) {
+		const allowedScopes = normalizeAllowedScopes(row.allowedScopes);
+		if (!allowedScopes) {
 			continue;
 		}
-		const allowed = new Set(row.allowedScopes);
+		const allowed = new Set(allowedScopes);
 		const intersection = effectiveScopes.filter((s) => allowed.has(s));
 		if (intersection.length === 0) {
 			throw new APIError("BAD_REQUEST", {
@@ -482,6 +493,27 @@ export async function resolveResourcePolicy(
 	const signingKeyId: string | null =
 		uniqueSigningKids.values().next().value ?? null;
 
+	// RFC 8707 §2.2: one token cannot be both self-contained and a reference,
+	// so a request whose resources disagree on the format is refused. Without
+	// the JWT plugin every token is opaque, so the formats cannot disagree.
+	const defaultFormat = opts.resourceDefaults?.accessTokenFormat ?? "jwt";
+	const formats = new Set<AccessTokenFormat>(
+		resolved.map((row) =>
+			opts.disableJwtPlugin
+				? "opaque"
+				: (row.accessTokenFormat ?? defaultFormat),
+		),
+	);
+	if (formats.size > 1) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_target",
+			error_description:
+				"requested resources need different access token formats; request them separately",
+		});
+	}
+	const accessTokenFormat: AccessTokenFormat =
+		formats.values().next().value ?? defaultFormat;
+
 	// Per-resource custom claims: merge in declared order (later resources win
 	// on key collisions). Returned raw; `resolveAccessTokenClaims` strips
 	// reserved RFC 9068 names from the merged access-token claim set, so the
@@ -508,6 +540,7 @@ export async function resolveResourcePolicy(
 		refreshTokenTtl,
 		signingAlgorithm,
 		signingKeyId,
+		accessTokenFormat,
 		rawCustomClaims: mergedClaims,
 		dpopBoundAccessTokensRequired,
 		effectiveScopes,
@@ -723,7 +756,15 @@ export function collectResourceInputs(
 	const inputs: OAuthResourceInput[] = [];
 	if (opts.resources?.length) {
 		for (const entry of opts.resources) {
-			inputs.push(typeof entry === "string" ? { identifier: entry } : entry);
+			if (typeof entry === "string") {
+				inputs.push({ identifier: entry });
+			} else {
+				inputs.push({
+					...entry,
+					allowedScopes:
+						entry.allowedScopes === null ? null : entry.allowedScopes,
+				});
+			}
 		}
 	}
 	return inputs;
@@ -732,7 +773,9 @@ export function collectResourceInputs(
 /**
  * Builds the row payload sent to the adapter for a seed insert. All policy
  * columns default to `null` (= inherit plugin default at issuance time)
- * when the input doesn't specify a value.
+ * when the input doesn't specify a value, except `allowedScopes` which
+ * defaults to `[]` so adapters with non-nullable list columns (like Prisma on
+ * PostgreSQL) can persist it.
  */
 function buildSeedRow(input: OAuthResourceInput, now: Date) {
 	return {
@@ -740,11 +783,10 @@ function buildSeedRow(input: OAuthResourceInput, now: Date) {
 		name: defaultName(input),
 		accessTokenTtl: input.accessTokenTtl ?? null,
 		refreshTokenTtl: input.refreshTokenTtl ?? null,
+		accessTokenFormat: input.accessTokenFormat ?? null,
 		signingAlgorithm: input.signingAlgorithm ?? null,
 		signingKeyId: input.signingKeyId ?? null,
-		// FIXME(#11725): same null limit as buildResourceRow in
-		// oauthResource/endpoints.ts.
-		allowedScopes: input.allowedScopes ?? null,
+		allowedScopes: input.allowedScopes ?? [],
 		customClaims: input.customClaims ?? null,
 		dpopBoundAccessTokensRequired: input.dpopBoundAccessTokensRequired ?? false,
 		disabled: input.disabled ?? false,
@@ -759,7 +801,7 @@ function buildSeedRow(input: OAuthResourceInput, now: Date) {
  * Builds the partial update payload when re-seeding an existing row.
  *
  * - `overwrite` mode replaces every policy column with the input value
- *   (omitted fields fall back to `null` to clear stale state).
+ *   (omitted fields fall back to `null`, or `[]` for `allowedScopes`, to clear stale state).
  * - `merge` mode updates only fields present in the input — admin edits to
  *   other fields are preserved.
  */
@@ -781,12 +823,15 @@ function buildSeedUpdate(
 		update.accessTokenTtl = input.accessTokenTtl;
 	if (input.refreshTokenTtl !== undefined)
 		update.refreshTokenTtl = input.refreshTokenTtl;
+	if (input.accessTokenFormat !== undefined)
+		update.accessTokenFormat = input.accessTokenFormat;
 	if (input.signingAlgorithm !== undefined)
 		update.signingAlgorithm = input.signingAlgorithm;
 	if (input.signingKeyId !== undefined)
 		update.signingKeyId = input.signingKeyId;
 	if (input.allowedScopes !== undefined)
-		update.allowedScopes = input.allowedScopes;
+		update.allowedScopes =
+			input.allowedScopes === null ? [] : input.allowedScopes;
 	if (input.customClaims !== undefined)
 		update.customClaims = input.customClaims;
 	if (input.dpopBoundAccessTokensRequired !== undefined) {
@@ -862,6 +907,16 @@ function getSeededOptions(ctx: AuthContext): WeakSet<object> {
 }
 
 /**
+ * `resources` entries seeded in this process, for
+ * {@link OAuthOptions.resourceSeedScope} `"process"`. Keyed per entry by what
+ * its seed writes, so instances built per request (each with its own adapter)
+ * share the mark, an entry one instance's `identifierValidator` skipped is
+ * still seeded by another, and a failed seed retries only what didn't finish.
+ * An entry the validator rejects is never marked, so each call checks it again.
+ */
+let seededEntries = new Set<string>();
+
+/**
  * Resets the lazy-seed state. Used by tests to force re-seeding between
  * cases — should not be called from production code.
  *
@@ -869,6 +924,7 @@ function getSeededOptions(ctx: AuthContext): WeakSet<object> {
  */
 export function resetSeedStateForTests(): void {
 	seededOptions = new WeakMap<object, WeakSet<object>>();
+	seededEntries = new Set<string>();
 }
 
 /**
@@ -894,14 +950,17 @@ export function resetSeedStateForTests(): void {
  * {@link seedResourcesOnce}, which stays incomplete after a failure so the
  * next resource access retries (e.g. after migrations run).
  *
- * Idempotent: safe to call multiple times.
+ * Idempotent: safe to call multiple times. `isComplete` reports an entry
+ * another seed already finished, which is skipped; `onSeeded` hears each
+ * entry this call finishes.
  *
  * @internal
  */
 export async function seedResources(
 	ctx: AuthContext,
 	opts: OAuthOptions<Scope[]>,
-	isComplete?: () => boolean,
+	isComplete?: (input: OAuthResourceInput) => boolean,
+	onSeeded?: (input: OAuthResourceInput) => void,
 ): Promise<void> {
 	const inputs = collectResourceInputs(opts);
 	if (inputs.length === 0) return;
@@ -910,6 +969,7 @@ export async function seedResources(
 	const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
 
 	for (const rawInput of inputs) {
+		if (isComplete?.(rawInput)) continue;
 		// Apply the same RFC 8707 §2 identifier validation as the admin CRUD
 		// path. A typo in `resources` config should not silently produce a row
 		// the AS will later refuse to issue against — but it shouldn't brick
@@ -918,6 +978,19 @@ export async function seedResources(
 		if (!check.ok) {
 			logger.warn(
 				`oauth-provider: skipping resource seed for ${rawInput.identifier} — ${check.reason}`,
+			);
+			continue;
+		}
+		// Falling back to the default format would hand self-contained tokens
+		// to a resource configured for reference tokens, so skip the entry: a
+		// new resource is not created, and an existing row keeps its stored
+		// format.
+		if (
+			rawInput.accessTokenFormat != null &&
+			!isAccessTokenFormat(rawInput.accessTokenFormat)
+		) {
+			logger.warn(
+				`oauth-provider: skipping resource seed for ${rawInput.identifier} — unsupported accessTokenFormat "${rawInput.accessTokenFormat}", must be one of ${ACCESS_TOKEN_FORMATS.join(", ")}`,
 			);
 			continue;
 		}
@@ -952,6 +1025,7 @@ export async function seedResources(
 					model: modelName,
 					data: buildSeedRow(input, now),
 				});
+				onSeeded?.(rawInput);
 				continue;
 			} catch (err) {
 				// A concurrent boot inserted the row between our findOne and create.
@@ -966,16 +1040,20 @@ export async function seedResources(
 
 		// Reached for existing rows, and for a row a concurrent boot inserted,
 		// so `merge` and `overwrite` still apply this config.
-		if (mode === "insertOnly") continue;
+		if (mode === "insertOnly") {
+			onSeeded?.(rawInput);
+			continue;
+		}
 		// Skip once another seed in this process has finished, so a late write
 		// does not undo an edit made since then.
-		if (isComplete?.()) return;
+		if (isComplete?.(rawInput)) continue;
 
 		await ctx.adapter.update({
 			model: modelName,
 			where,
 			update: buildSeedUpdate(input, mode, now),
 		});
+		onSeeded?.(rawInput);
 	}
 }
 
@@ -992,6 +1070,19 @@ export async function seedResourcesOnce(
 	ctx: AuthContext,
 	opts: OAuthOptions<Scope[]>,
 ): Promise<void> {
+	if (opts.resourceSeedScope === "process") {
+		const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
+		const mode = opts.resourceSeedMode ?? "insertOnly";
+		const key = (input: OAuthResourceInput) =>
+			JSON.stringify([modelName, mode, input]);
+		await seedResources(
+			ctx,
+			opts,
+			(input) => seededEntries.has(key(input)),
+			(input) => seededEntries.add(key(input)),
+		);
+		return;
+	}
 	const seeded = getSeededOptions(ctx);
 	if (seeded.has(opts)) return;
 	await seedResources(ctx, opts, () => seeded.has(opts));

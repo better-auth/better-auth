@@ -36,6 +36,24 @@ export type BearerMethodsSupported = "header" | "body";
 export type Confirmation = { jkt: string } | { "x5t#S256": string };
 
 /**
+ * RFC 8693 §4.1 actor claim (`act`) of a delegated access token. `sub` names
+ * the current actor; a nested `act` names the actor before it. The
+ * authorization server is the sole authority over this value: it is token
+ * material, never a contributed claim.
+ */
+export interface OAuthActorClaim {
+	sub: string;
+	/**
+	 * The actor's kind. `"service"` marks `sub` as a client ID, which a pairwise
+	 * client sees unchanged. Any other value, or none, marks `sub` as a user ID,
+	 * which a pairwise client sees as its pairwise subject for that user.
+	 */
+	sub_profile?: "service" | "user" | (string & {});
+	act?: OAuthActorClaim;
+	[claim: string]: unknown;
+}
+
+/**
  * Token presentation scheme returned in `token_type`. A DPoP-bound token uses
  * `"DPoP"` (RFC 9449 §5); everything else (including mTLS-bound) uses
  * `"Bearer"`, since the mTLS constraint lives at the TLS layer.
@@ -239,6 +257,48 @@ export interface AuthServerMetadata {
 	 * @see https://datatracker.ietf.org/doc/html/rfc9449
 	 */
 	dpop_signing_alg_values_supported?: JWSAlgorithms[];
+	/**
+	 * URL of the pushed authorization request endpoint. Present only when
+	 * pushed authorization requests are enabled.
+	 *
+	 * @see https://datatracker.ietf.org/doc/html/rfc9126#section-5
+	 */
+	pushed_authorization_request_endpoint?: string;
+	/**
+	 * Whether the authorization server accepts authorization requests only
+	 * through pushed authorization requests.
+	 *
+	 * @see https://datatracker.ietf.org/doc/html/rfc9126#section-5
+	 */
+	require_pushed_authorization_requests?: boolean;
+	/**
+	 * Authorization details types this server accepts, contributed by an
+	 * extension such as CIBA.
+	 *
+	 * @see https://datatracker.ietf.org/doc/html/rfc9396#section-10
+	 */
+	authorization_details_types_supported?: string[];
+	/**
+	 * Boolean value specifying whether the OP supports HTTP-based (front-channel)
+	 * logout, with true indicating support.
+	 *
+	 * Registered in the "OAuth Authorization Server Metadata" IANA registry
+	 * under OpenID Connect Front-Channel Logout 1.0, so this may appear at both
+	 * `.well-known/oauth-authorization-server` and `.well-known/openid-configuration`.
+	 *
+	 * @default false
+	 * @see https://openid.net/specs/openid-connect-frontchannel-1_0.html#OPLogout
+	 */
+	frontchannel_logout_supported?: boolean;
+	/**
+	 * Boolean value specifying whether the OP can pass `iss` (issuer) and `sid`
+	 * (session ID) query parameters to identify the RP session with the OP when
+	 * the `frontchannel_logout_uri` is used.
+	 *
+	 * @default false
+	 * @see https://openid.net/specs/openid-connect-frontchannel-1_0.html#OPLogout
+	 */
+	frontchannel_logout_session_supported?: boolean;
 }
 
 /**
@@ -383,6 +443,25 @@ export interface OAuthClient {
 	 * @see https://openid.net/specs/openid-connect-backchannel-1_0.html#RPMetadata
 	 */
 	backchannel_logout_session_required?: boolean;
+	/**
+	 * RP URL that the OP renders in a hidden iframe on its logout page so the
+	 * RP can log itself out when the end-user's OP session ends at
+	 * `/oauth2/end-session`. Must share the scheme, host, and port of one of
+	 * the client's `redirect_uris`.
+	 *
+	 * @see https://openid.net/specs/openid-connect-frontchannel-1_0.html#RPLogout
+	 */
+	frontchannel_logout_uri?: string;
+	/**
+	 * When true, the RP requires `iss` and `sid` query parameters on its
+	 * `frontchannel_logout_uri`. The OP includes both whenever it notifies a
+	 * front-channel client, so this flag is stored but does not change
+	 * delivery.
+	 *
+	 * @default false
+	 * @see https://openid.net/specs/openid-connect-frontchannel-1_0.html#RPLogout
+	 */
+	frontchannel_logout_session_required?: boolean;
 	token_endpoint_auth_method?: TokenEndpointAuthMethod;
 	grant_types?: GrantType[];
 	response_types?: "code"[];
@@ -417,11 +496,25 @@ export interface OAuthClient {
 	 */
 	dpop_bound_access_tokens?: boolean;
 	/**
+	 * RFC 9126 §6 client metadata. When true, the authorization server accepts
+	 * authorization requests from this client only through a pushed
+	 * authorization request.
+	 */
+	require_pushed_authorization_requests?: boolean;
+	/**
 	 * Subject identifier type for this client.
 	 *
 	 * @see https://openid.net/specs/openid-connect-core-1_0.html#SubjectIDTypes
 	 */
 	subject_type?: "public" | "pairwise";
+	/**
+	 * Algorithm for signing this client's ID tokens and back-channel logout
+	 * tokens. Must be one of `id_token_signing_alg_values_supported`. Omitted
+	 * clients use the provider's primary signing key.
+	 *
+	 * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+	 */
+	id_token_signed_response_alg?: string;
 	//---- Server Metadata ----//
 	reference_id?: string;
 }
@@ -459,7 +552,7 @@ export interface ResourceServerMetadata {
 	resource_policy_uri?: string;
 	resource_tos_uri?: string;
 	tls_client_certificate_bound_access_tokens?: boolean;
-	authorization_details_types_supported?: string;
+	authorization_details_types_supported?: string[];
 	/* cspell:disable-next-line */
 	dpop_signing_alg_values_supported?: JWSAlgorithms[];
 	/* cspell:disable-next-line */

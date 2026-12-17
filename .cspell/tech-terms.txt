@@ -85,3 +85,7 @@ styl
 vbscript
 unvalidated
 describedby
+addin
+unenv
+trixie
+ltrimstr

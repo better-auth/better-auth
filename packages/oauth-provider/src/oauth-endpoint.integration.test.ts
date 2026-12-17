@@ -137,6 +137,74 @@ describe("RFC envelope compliance across OAuth endpoints", async () => {
 		},
 	);
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-3.2
+	 */
+	describe("repeated token parameters", () => {
+		function postWithBasicAuth(path: string, params: [string, string][]) {
+			if (!oauthClient?.client_id || !oauthClient.client_secret) {
+				throw new Error("OAuth client was not created");
+			}
+			return captureJsonResponse(path, {
+				method: "POST",
+				body: new URLSearchParams(params),
+				headers: {
+					"content-type": "application/x-www-form-urlencoded",
+					authorization: `Basic ${Buffer.from(
+						`${oauthClient.client_id}:${oauthClient.client_secret}`,
+					).toString("base64")}`,
+				},
+			});
+		}
+
+		it.each([
+			["/oauth2/introspect", "token"],
+			["/oauth2/introspect", "token_type_hint"],
+			["/oauth2/revoke", "token"],
+			["/oauth2/revoke", "token_type_hint"],
+		])("%s rejects a repeated %s parameter", async (path, name) => {
+			const { status, body } = await postWithBasicAuth(path, [
+				["token", "opaque-token"],
+				["token_type_hint", "access_token"],
+				[name, name === "token" ? "other-token" : "refresh_token"],
+			]);
+
+			expect(status).toBe(400);
+			expect(body).toEqual({
+				error: "invalid_request",
+				error_description: `${name} must not be repeated`,
+			});
+		});
+
+		it.each([
+			[
+				"before",
+				[
+					["token", ""],
+					["token", "opaque-token"],
+				],
+			],
+			[
+				"after",
+				[
+					["token", "opaque-token"],
+					["token", ""],
+				],
+			],
+		] as [string, [string, string][]][])(
+			"treats an empty value %s a valid one as omitted",
+			async (_label, params) => {
+				const { status, body } = await postWithBasicAuth(
+					"/oauth2/introspect",
+					params,
+				);
+
+				expect(status).toBe(200);
+				expect(body).toEqual({ active: false });
+			},
+		);
+	});
+
 	describe("oauth2Token (JSON delivery)", () => {
 		it("missing grant_type → invalid_request", async () => {
 			const { status, body } = await postForm("/oauth2/token", {});
@@ -263,6 +331,94 @@ describe("RFC envelope compliance across OAuth endpoints", async () => {
 				/response_type/,
 			);
 		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+		 */
+		it.each([
+			["response_type", "code"],
+			["state", "other-state"],
+			["scope", "profile"],
+		])(
+			"form POST with a repeated %s → invalid_request (RFC 6749 §3.1)",
+			async (name, value) => {
+				if (!oauthClient?.client_id) throw new Error("beforeAll didn't run");
+				const body = new URLSearchParams({
+					client_id: oauthClient.client_id,
+					redirect_uri: redirectUri,
+					response_type: "code",
+					scope: "openid",
+					state: "post-state",
+					code_challenge: "a".repeat(43),
+					code_challenge_method: "S256",
+				});
+				body.append(name, value);
+				const { status, location } = await captureRedirect(
+					"/oauth2/authorize",
+					{
+						method: "POST",
+						body,
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+					},
+				);
+				expect(status).toBeGreaterThanOrEqual(300);
+				expect(status).toBeLessThan(400);
+				const redirectLocation = expectRedirectLocation(location);
+				expect(redirectLocation.startsWith(redirectUri)).toBe(true);
+				const errorUrl = new URL(redirectLocation);
+				expect(errorUrl.searchParams.get("code")).toBeNull();
+				expect(errorUrl.searchParams.get("error")).toBe("invalid_request");
+				expect(errorUrl.searchParams.get("error_description")).toBe(
+					`${name} must not appear more than once`,
+				);
+			},
+		);
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+		 */
+		it.each([
+			["redirect_uri", "https://evil.example.com/callback"],
+			["client_id", "unknown-client"],
+		])(
+			"form POST with a repeated %s → server error page",
+			async (name, decoy) => {
+				if (!oauthClient?.client_id) throw new Error("beforeAll didn't run");
+				const body = new URLSearchParams({
+					client_id: oauthClient.client_id,
+					redirect_uri: redirectUri,
+					response_type: "code",
+					scope: "openid",
+					state: "post-state",
+					code_challenge: "a".repeat(43),
+					code_challenge_method: "S256",
+				});
+				// The registered value comes last, where a last-value parser looks.
+				const registered = body.get(name) ?? "";
+				body.delete(name);
+				body.append(name, decoy);
+				body.append(name, registered);
+				const { status, location } = await captureRedirect(
+					"/oauth2/authorize",
+					{
+						method: "POST",
+						body,
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+					},
+				);
+				expect(status).toBeGreaterThanOrEqual(300);
+				expect(status).toBeLessThan(400);
+				const redirectLocation = expectRedirectLocation(location);
+				expect(redirectLocation.startsWith(redirectUri)).toBe(false);
+				expect(redirectLocation).not.toContain("evil.example.com");
+				const errorUrl = new URL(redirectLocation);
+				expect(errorUrl.searchParams.get("code")).toBeNull();
+				expect(errorUrl.searchParams.get("error")).toBe("invalid_request");
+				expect(errorUrl.searchParams.get("error_description")).toBe(
+					`${name} must not appear more than once`,
+				);
+			},
+		);
 
 		it("missing response_type with trusted redirect_uri → invalid_request", async () => {
 			if (!oauthClient?.client_id) throw new Error("beforeAll didn't run");

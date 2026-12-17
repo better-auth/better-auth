@@ -3,12 +3,17 @@ import {
 	signPrivateKeyJwtClientAssertion,
 } from "@better-auth/core/oauth2";
 import type { SchemaClient, Scope } from "@better-auth/oauth-provider";
-import { oauthProvider } from "@better-auth/oauth-provider";
+import {
+	extendOAuthProvider,
+	oauthProvider,
+} from "@better-auth/oauth-provider";
 import { oauthProviderClient } from "@better-auth/oauth-provider/client";
 import { createAuthClient } from "better-auth/client";
 import { toNodeHandler } from "better-auth/node";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
+import type { BetterAuthPlugin } from "better-auth/types";
+import { APIError } from "better-call";
 import type { Listener } from "listhen";
 import { listen } from "listhen";
 import {
@@ -44,11 +49,12 @@ function buildAuthorizeUrl(
 function stubMetadataFetch(
 	url: string,
 	document: Record<string, unknown>,
+	beforeResponse?: () => Promise<void>,
 ): void {
 	const originalFetch = globalThis.fetch.bind(globalThis);
 	vi.stubGlobal(
 		"fetch",
-		vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+		vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const requested =
 				typeof input === "string"
 					? input
@@ -56,12 +62,11 @@ function stubMetadataFetch(
 						? input.href
 						: input.url;
 			if (requested === url) {
-				return Promise.resolve(
-					new Response(JSON.stringify(document), {
-						status: 200,
-						headers: { "content-type": "application/json" },
-					}),
-				);
+				await beforeResponse?.();
+				return new Response(JSON.stringify(document), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
 			}
 			return originalFetch(input, init);
 		}),
@@ -268,6 +273,8 @@ describe("CIMD - token exchange flow", async () => {
 		const assertion = await signPrivateKeyJwtClientAssertion({
 			clientId: clientMetadataUrl,
 			tokenEndpoint,
+			// The jwt plugin has no configured issuer, so the base URL is the issuer.
+			audience: `${authServerBaseUrl}/api/auth`,
 			privateKeyJwk,
 			kid: keyId,
 			algorithm: "RS256",
@@ -417,6 +424,8 @@ describe("CIMD - token exchange flow", async () => {
 		const assertion = await signPrivateKeyJwtClientAssertion({
 			clientId: privateClientMetadataUrl,
 			tokenEndpoint,
+			// The jwt plugin has no configured issuer, so the base URL is the issuer.
+			audience: `${authServerBaseUrl}/api/auth`,
 			privateKeyJwk,
 			kid: keyId,
 			algorithm: "RS256",
@@ -544,6 +553,8 @@ describe("CIMD - token exchange flow", async () => {
 		const assertion = await signPrivateKeyJwtClientAssertion({
 			clientId: uppercaseClientMetadataUrl,
 			tokenEndpoint,
+			// The jwt plugin has no configured issuer, so the base URL is the issuer.
+			audience: `${authServerBaseUrl}/api/auth`,
 			privateKeyJwk,
 			kid: keyId,
 			algorithm: "RS256",
@@ -855,6 +866,7 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 				disabled: true,
 				skipConsent: true,
 				enableEndSession: true,
+				metadata: JSON.stringify({ note: "admin" }),
 			},
 		});
 
@@ -887,6 +899,13 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 			enableEndSession: true,
 			clientCredentialsScopes: ["service:read"],
 		});
+		// Without extension fields, a refresh leaves metadata as the admin set it.
+		const refreshedMetadata: unknown = afterRefresh?.metadata;
+		expect(
+			typeof refreshedMetadata === "string"
+				? JSON.parse(refreshedMetadata)
+				: refreshedMetadata,
+		).toEqual({ note: "admin" });
 		expect(onClientRefreshed).toHaveBeenCalledWith(
 			expect.objectContaining({
 				client: expect.objectContaining({
@@ -906,21 +925,59 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 		);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11649
+	 */
+	it("keeps the pairwise sector a client was stored with across a refresh", async () => {
+		const sectorClientUrl =
+			"https://mcp-client-refresh.example.com/sector-client.json";
+		stubMetadataFetch(sectorClientUrl, {
+			...metadataDocument,
+			client_id: sectorClientUrl,
+		});
+		const { headers } = await signInWithTestUser();
+		const ctx = await authorizationServer.$context;
+		const authorize = () =>
+			customFetchImpl(
+				buildAuthorizeUrl(authServerBaseUrl, sectorClientUrl, redirectUri),
+				{ headers },
+			);
+		const sectorOf = async () =>
+			(
+				await ctx.adapter.findOne<SchemaClient<Scope[]>>({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: sectorClientUrl }],
+				})
+			)?.sectorIdentifier ?? null;
+
+		await authorize();
+		expect(await sectorOf()).toBe(`client/${sectorClientUrl}`);
+		await authorize();
+		expect(await sectorOf()).toBe(`client/${sectorClientUrl}`);
+
+		// A client stored before sectors were recorded keeps the host rule.
+		await ctx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: sectorClientUrl }],
+			update: { sectorIdentifier: null },
+		});
+		await authorize();
+		expect(await sectorOf()).toBeNull();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/11830
+	 */
 	it("keeps admin changes made while the refresh fetch is in flight", async () => {
 		const inFlightUrl =
 			"https://mcp-client-refresh-race.example.com/client-metadata.json";
 		const document = { ...metadataDocument, client_id: inFlightUrl };
 		stubMetadataFetch(inFlightUrl, document);
 		const { headers } = await signInWithTestUser();
-		const authedClient = createAuthClient({
-			plugins: [oauthProviderClient()],
-			baseURL: authServerBaseUrl,
-			fetchOptions: { customFetchImpl, headers },
-		});
 		const authorize = () =>
-			authedClient.$fetch(
+			customFetchImpl(
 				buildAuthorizeUrl(authServerBaseUrl, inFlightUrl, redirectUri),
-				{ method: "GET", onError() {} },
+				{ headers },
 			);
 		await authorize();
 
@@ -1089,5 +1146,493 @@ describe("CIMD - metadata document URL policy", async () => {
 			},
 		);
 		expect(redirect).toContain("/consent");
+	});
+});
+
+describe("CIMD - extension client metadata", async () => {
+	const authServerBaseUrl = "http://localhost:3104";
+	const clientMetadataUrl =
+		"https://mcp-client-extension.example.com/client-metadata.json";
+	const redirectUri = "http://localhost:5104/callback";
+	const metadataDocument = {
+		client_id: clientMetadataUrl,
+		client_name: "Extension Metadata Client",
+		redirect_uris: [redirectUri],
+		token_endpoint_auth_method: "none",
+		application_type: "native",
+		grant_types: ["authorization_code"],
+		response_types: ["code"],
+	};
+
+	const {
+		auth: authorizationServer,
+		signInWithTestUser,
+		customFetchImpl,
+	} = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt(),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+			cimd({
+				metadataRevalidationInterval: 0,
+				metadataFetchPolicy: { minimumFetchInterval: 0 },
+				fetchClientMetadataResource: (input, init) =>
+					globalThis.fetch(input, init),
+			}),
+			{
+				id: "client-metadata-extension",
+				init(ctx) {
+					extendOAuthProvider(ctx, {
+						clientMetadata: {
+							fields: ["example_mode"],
+							validate: ({ metadata }) => {
+								const mode = metadata.example_mode;
+								if (mode !== undefined && mode !== "ok" && mode !== "alt") {
+									throw new APIError("BAD_REQUEST", {
+										error: "invalid_client_metadata",
+										error_description: "example_mode must be ok or alt",
+									});
+								}
+								// An admin-owned key the declared field must agree with.
+								const allowed = metadata.allowed_modes;
+								if (
+									Array.isArray(allowed) &&
+									mode !== undefined &&
+									!allowed.includes(mode)
+								) {
+									throw new APIError("BAD_REQUEST", {
+										error: "invalid_client_metadata",
+										error_description: "example_mode is not in allowed_modes",
+									});
+								}
+							},
+						},
+					});
+				},
+			} satisfies BetterAuthPlugin,
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const authedClient = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	async function authorize(): Promise<string> {
+		let redirect = "";
+		await authedClient.$fetch(
+			buildAuthorizeUrl(authServerBaseUrl, clientMetadataUrl, redirectUri),
+			{
+				method: "GET",
+				onError(ctx) {
+					redirect = ctx.response.headers.get("Location") || "";
+				},
+			},
+		);
+		return redirect;
+	}
+
+	async function storedMetadata() {
+		const ctx = await authorizationServer.$context;
+		const client = await ctx.adapter.findOne<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: clientMetadataUrl }],
+		});
+		const metadata: unknown = client?.metadata;
+		return typeof metadata === "string" ? JSON.parse(metadata) : metadata;
+	}
+
+	it("stores declared fields from the document and replaces them on refresh", async () => {
+		stubMetadataFetch(clientMetadataUrl, {
+			...metadataDocument,
+			example_mode: "ok",
+			unknown_field: "ignored",
+		});
+		expect(await authorize()).toContain("/consent");
+		expect(await storedMetadata()).toEqual({ example_mode: "ok" });
+
+		// An admin-set key survives a refresh; the document owns example_mode.
+		const ctx = await authorizationServer.$context;
+		await ctx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: clientMetadataUrl }],
+			update: {
+				metadata: JSON.stringify({ example_mode: "ok", note: "admin" }),
+			},
+		});
+		vi.unstubAllGlobals();
+		stubMetadataFetch(clientMetadataUrl, metadataDocument);
+		expect(await authorize()).toContain("/consent");
+		expect(await storedMetadata()).toEqual({ note: "admin" });
+	});
+
+	it("keeps an admin change made while the refresh fetch is in flight", async () => {
+		stubMetadataFetch(clientMetadataUrl, {
+			...metadataDocument,
+			example_mode: "ok",
+		});
+		expect(await authorize()).toContain("/consent");
+
+		// The refresh reads the client before fetching; an admin writes during
+		// the fetch, and the refresh must not restore the value it read earlier.
+		const ctx = await authorizationServer.$context;
+		const originalFetch = globalThis.fetch.bind(globalThis);
+		vi.unstubAllGlobals();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const requested =
+					typeof input === "string"
+						? input
+						: input instanceof URL
+							? input.href
+							: input.url;
+				if (requested !== clientMetadataUrl) return originalFetch(input, init);
+				await ctx.adapter.update({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: clientMetadataUrl }],
+					update: {
+						metadata: JSON.stringify({
+							example_mode: "ok",
+							note: "during fetch",
+						}),
+					},
+				});
+				return new Response(JSON.stringify(metadataDocument), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}),
+		);
+		expect(await authorize()).toContain("/consent");
+		expect(await storedMetadata()).toEqual({ note: "during fetch" });
+	});
+
+	it("accepts a refresh that only the current row makes valid", async () => {
+		stubMetadataFetch(clientMetadataUrl, {
+			...metadataDocument,
+			example_mode: "ok",
+		});
+		expect(await authorize()).toContain("/consent");
+		const ctx = await authorizationServer.$context;
+		await ctx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: clientMetadataUrl }],
+			update: {
+				metadata: JSON.stringify({ example_mode: "ok", allowed_modes: ["ok"] }),
+			},
+		});
+
+		// During the fetch an admin widens allowed_modes while the document
+		// switches to "alt". The row read before the fetch would reject "alt".
+		const originalFetch = globalThis.fetch.bind(globalThis);
+		vi.unstubAllGlobals();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const requested =
+					typeof input === "string"
+						? input
+						: input instanceof URL
+							? input.href
+							: input.url;
+				if (requested !== clientMetadataUrl) return originalFetch(input, init);
+				await ctx.adapter.update({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: clientMetadataUrl }],
+					update: {
+						metadata: JSON.stringify({
+							example_mode: "ok",
+							allowed_modes: ["ok", "alt"],
+						}),
+					},
+				});
+				return new Response(
+					JSON.stringify({ ...metadataDocument, example_mode: "alt" }),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}),
+		);
+		expect(await authorize()).toContain("/consent");
+		expect(await storedMetadata()).toEqual({
+			example_mode: "alt",
+			allowed_modes: ["ok", "alt"],
+		});
+	});
+
+	it("validates the merged metadata a refresh saves, not the earlier read", async () => {
+		stubMetadataFetch(clientMetadataUrl, {
+			...metadataDocument,
+			example_mode: "ok",
+		});
+		expect(await authorize()).toContain("/consent");
+
+		// During the fetch an admin narrows allowed_modes while the document
+		// switches to "alt". Each change is valid alone; together they are not.
+		const ctx = await authorizationServer.$context;
+		const originalFetch = globalThis.fetch.bind(globalThis);
+		vi.unstubAllGlobals();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const requested =
+					typeof input === "string"
+						? input
+						: input instanceof URL
+							? input.href
+							: input.url;
+				if (requested !== clientMetadataUrl) return originalFetch(input, init);
+				await ctx.adapter.update({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: clientMetadataUrl }],
+					update: {
+						metadata: JSON.stringify({
+							example_mode: "ok",
+							allowed_modes: ["ok"],
+						}),
+					},
+				});
+				return new Response(
+					JSON.stringify({ ...metadataDocument, example_mode: "alt" }),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}),
+		);
+		const response = await authedClient.$fetch(
+			buildAuthorizeUrl(authServerBaseUrl, clientMetadataUrl, redirectUri),
+			{ method: "GET" },
+		);
+		expect(JSON.stringify(response)).toContain("invalid_client_metadata");
+		expect(await storedMetadata()).toEqual({
+			example_mode: "ok",
+			allowed_modes: ["ok"],
+		});
+	});
+
+	it("rejects a document with an invalid declared field", async () => {
+		stubMetadataFetch(clientMetadataUrl, {
+			...metadataDocument,
+			example_mode: "bad",
+		});
+		const response = await authedClient.$fetch<{ error?: string }>(
+			buildAuthorizeUrl(authServerBaseUrl, clientMetadataUrl, redirectUri),
+			{ method: "GET" },
+		);
+		expect(JSON.stringify(response)).toContain("invalid_client_metadata");
+	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RedirectionAfterLogout
+ */
+describe("CIMD - RP-initiated logout for metadata document clients", async () => {
+	const authServerBaseUrl = "http://localhost:3109";
+	const redirectUri = "http://127.0.0.1:5109/callback";
+	const documentFor = (clientId: string) => ({
+		client_id: clientId,
+		client_name: "Logout Test Client",
+		redirect_uris: [redirectUri],
+		post_logout_redirect_uris: [`${new URL(clientId).origin}/logged-out`],
+		token_endpoint_auth_method: "none",
+		application_type: "native",
+	});
+	let allowEndSession = true;
+	const endSessionPolicy = vi.fn(() => allowEndSession);
+
+	const {
+		auth: authorizationServer,
+		signInWithTestUser,
+		customFetchImpl,
+	} = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				scopes: ["openid", "profile", "email", "offline_access"],
+				clientRegistrationEnableEndSession: endSessionPolicy,
+			}),
+			cimd({
+				metadataRevalidationInterval: 0,
+				metadataFetchPolicy: { minimumFetchInterval: 0 },
+				fetchClientMetadataResource: (input, init) =>
+					globalThis.fetch(input, init),
+				// Leave post-logout URIs unbound to the document origin so the
+				// provider's own origin rule is what a refresh runs into.
+				originBoundFields: ["client_uri"],
+			}),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const authorize = (clientId: string) =>
+		customFetchImpl(
+			buildAuthorizeUrl(authServerBaseUrl, clientId, redirectUri),
+			{
+				headers,
+				redirect: "manual",
+			},
+		);
+	const storedClient = async (clientId: string) => {
+		const ctx = await authorizationServer.$context;
+		return ctx.adapter.findOne<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: clientId }],
+		});
+	};
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		endSessionPolicy.mockClear();
+		allowEndSession = true;
+	});
+
+	it("allows logout for a document client whose post-logout URI uses its client_id origin", async () => {
+		const clientId = "https://mcp-logout.example.com/client.json";
+		stubMetadataFetch(clientId, documentFor(clientId));
+		await authorize(clientId);
+
+		expect((await storedClient(clientId))?.enableEndSession).toBe(true);
+		expect(endSessionPolicy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				registrationSource: "clientMetadataDocument",
+				client: expect.objectContaining({ client_id: clientId }),
+			}),
+		);
+	});
+
+	it("never grants logout on a metadata document refresh", async () => {
+		const clientId = "https://mcp-logout-refresh.example.com/client.json";
+		stubMetadataFetch(clientId, documentFor(clientId));
+		allowEndSession = false;
+		await authorize(clientId);
+		expect((await storedClient(clientId))?.enableEndSession).toBeFalsy();
+
+		allowEndSession = true;
+		endSessionPolicy.mockClear();
+		vi.unstubAllGlobals();
+		stubMetadataFetch(clientId, {
+			...documentFor(clientId),
+			client_name: "Refreshed Logout Client",
+		});
+		await authorize(clientId);
+		const refreshed = await storedClient(clientId);
+		expect(refreshed?.name).toBe("Refreshed Logout Client");
+		expect(refreshed?.enableEndSession).toBeFalsy();
+		expect(endSessionPolicy).not.toHaveBeenCalled();
+	});
+
+	it("rejects a refresh that moves post-logout URIs to another origin", async () => {
+		const clientId = "https://mcp-logout-moved.example.com/client.json";
+		stubMetadataFetch(clientId, documentFor(clientId));
+		await authorize(clientId);
+		expect((await storedClient(clientId))?.enableEndSession).toBe(true);
+
+		vi.unstubAllGlobals();
+		stubMetadataFetch(clientId, {
+			...documentFor(clientId),
+			post_logout_redirect_uris: ["https://attacker.example/landing"],
+		});
+		const refresh = await authorize(clientId);
+		expect(refresh.headers.get("location") ?? (await refresh.text())).toContain(
+			"invalid_client_metadata",
+		);
+		expect((await storedClient(clientId))?.postLogoutRedirectUris).toEqual([
+			"https://mcp-logout-moved.example.com/logged-out",
+		]);
+	});
+
+	it("checks post-logout URIs when an administrator grants logout during a refresh", async () => {
+		const clientId = "https://mcp-logout-race.example.com/client.json";
+		stubMetadataFetch(clientId, documentFor(clientId));
+		allowEndSession = false;
+		await authorize(clientId);
+		expect((await storedClient(clientId))?.enableEndSession).toBeFalsy();
+
+		vi.unstubAllGlobals();
+		stubMetadataFetch(
+			clientId,
+			{
+				...documentFor(clientId),
+				post_logout_redirect_uris: ["https://attacker.example/landing"],
+			},
+			// Another instance grants logout after this refresh read the client.
+			async () => {
+				const ctx = await authorizationServer.$context;
+				await ctx.adapter.update({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: clientId }],
+					update: { enableEndSession: true },
+				});
+			},
+		);
+		const refresh = await authorize(clientId);
+		expect(refresh.headers.get("location") ?? (await refresh.text())).toContain(
+			"invalid_client_metadata",
+		);
+		const stored = await storedClient(clientId);
+		expect(stored?.enableEndSession).toBe(true);
+		expect(stored?.postLogoutRedirectUris).toEqual([
+			"https://mcp-logout-race.example.com/logged-out",
+		]);
+	});
+
+	it("lets an administrator grant and revoke logout on a document client without changing its metadata", async () => {
+		const clientId = "https://mcp-logout-admin.example.com/client.json";
+		const { application_type: _applicationType, ...document } =
+			documentFor(clientId);
+		stubMetadataFetch(clientId, {
+			...document,
+			redirect_uris: ["http://localhost:5199/callback"],
+		});
+		allowEndSession = false;
+		await authorize(clientId);
+		await authorize(clientId);
+		const readClient = async () => {
+			const stored = await storedClient(clientId);
+			if (!stored) throw new Error(`${clientId} was not stored`);
+			return stored;
+		};
+		const {
+			enableEndSession: _before,
+			updatedAt: _updatedAt,
+			...registered
+		} = await readClient();
+		expect(registered.applicationType).toBeFalsy();
+
+		for (const enable_end_session of [true, false]) {
+			await authorizationServer.api.adminUpdateOAuthClient({
+				headers,
+				body: { client_id: clientId, update: { enable_end_session } },
+			});
+			const { enableEndSession, updatedAt: _, ...rest } = await readClient();
+			expect(enableEndSession).toBe(enable_end_session);
+			expect(rest).toEqual(registered);
+		}
+	});
+
+	it("refuses an administrator's logout grant when a post-logout URI is off the document's origins", async () => {
+		const clientId = "https://mcp-logout-admin-off.example.com/client.json";
+		stubMetadataFetch(clientId, {
+			...documentFor(clientId),
+			post_logout_redirect_uris: ["https://elsewhere.example/landing"],
+		});
+		allowEndSession = false;
+		await authorize(clientId);
+
+		await expect(
+			authorizationServer.api.adminUpdateOAuthClient({
+				headers,
+				body: { client_id: clientId, update: { enable_end_session: true } },
+			}),
+		).rejects.toMatchObject({
+			body: { error: "invalid_client_metadata" },
+		});
+		expect((await storedClient(clientId))?.enableEndSession).toBeFalsy();
 	});
 });

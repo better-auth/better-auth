@@ -19,6 +19,7 @@ export const BASE_ERROR_CODES = defineErrorCodes({
 	FAILED_TO_CREATE_USER: "Failed to create user",
 	FAILED_TO_CREATE_SESSION: "Failed to create session",
 	FAILED_TO_UPDATE_USER: "Failed to update user",
+	FAILED_TO_DELETE_USER: "Failed to delete user",
 	FAILED_TO_GET_SESSION: "Failed to get session",
 	INVALID_PASSWORD: "Invalid password",
 	INVALID_EMAIL: "Invalid email",
@@ -29,6 +30,9 @@ export const BASE_ERROR_CODES = defineErrorCodes({
 	INVALID_TOKEN: "Invalid token",
 	TOKEN_EXPIRED: "Token expired",
 	ID_TOKEN_NOT_SUPPORTED: "id_token not supported",
+	INVALID_ID_TOKEN_NONCE: "Missing, expired, or unknown id_token nonce",
+	ID_TOKEN_NONCE_NOT_ENABLED:
+		"Issued id_token nonces are not enabled for this provider",
 	FAILED_TO_GET_USER_INFO: "Failed to get user info",
 	USER_EMAIL_NOT_FOUND: "User email not found",
 	EMAIL_NOT_VERIFIED: "Email not verified",

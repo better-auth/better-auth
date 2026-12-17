@@ -1,5 +1,57 @@
 # @better-auth/expo
 
+## 1.8.0-beta.13
+
+## 1.8.0-beta.12
+
+## 1.8.0-beta.11
+
+## 1.8.0-beta.10
+
+## 1.8.0-beta.9
+
+## 1.8.0-beta.8
+
+## 1.8.0-beta.7
+
+## 1.8.0-beta.6
+
+## 1.8.0-beta.5
+
+## 1.8.0-beta.4
+
+## 1.8.0-beta.3
+
+## 1.8.0-beta.2
+
+## 1.8.0-beta.1
+
+## 1.8.0-beta.0
+
+### Patch Changes
+
+- Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
+  - better-auth@1.8.0-beta.0
+  - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `@better-auth/expo` now uses the `better-call` copy that `better-auth` installs instead of installing its own, so an Expo app no longer gets a second `better-call` copy.
+
 ## 1.7.23
 
 ## 1.7.22

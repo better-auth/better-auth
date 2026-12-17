@@ -12,6 +12,7 @@ import { generateRandomString } from "better-auth/crypto";
 import { createAuthorizationURL } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
+import type { JWK } from "jose";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
@@ -35,8 +36,6 @@ describe("private_key_jwt authentication", async () => {
 	const customIssuer = "https://issuer.example.com";
 	const rpBaseUrl = "http://localhost:5000";
 	const tokenEndpoint = `${authServerBaseUrl}/api/auth/oauth2/token`;
-	const introspectEndpoint = `${authServerBaseUrl}/api/auth/oauth2/introspect`;
-	const revokeEndpoint = `${authServerBaseUrl}/api/auth/oauth2/revoke`;
 	const redirectUri = `${rpBaseUrl}/callback`;
 	const discoveryMetadataFetch = vi.fn(async () => {
 		throw new Error("managed client must not use a discovery transport");
@@ -144,6 +143,7 @@ describe("private_key_jwt authentication", async () => {
 		clientId?: string;
 		aud?: string | string[];
 		exp?: number;
+		nbf?: number;
 		jti?: string;
 		kid?: string;
 		key?: CryptoKey;
@@ -158,9 +158,13 @@ describe("private_key_jwt authentication", async () => {
 			})
 			.setIssuer(cid)
 			.setSubject(cid)
-			.setAudience(overrides?.aud ?? tokenEndpoint)
+			.setAudience(overrides?.aud ?? customIssuer)
 			.setIssuedAt(now)
 			.setExpirationTime(overrides?.exp ?? now + 120);
+
+		if (overrides?.nbf !== undefined) {
+			builder.setNotBefore(overrides.nbf);
+		}
 
 		if (!overrides?.omitJti) {
 			builder.setJti(overrides?.jti ?? crypto.randomUUID());
@@ -233,10 +237,14 @@ describe("private_key_jwt authentication", async () => {
 		clientDiscoveryId: string;
 		fetchClientMetadataResource: ClientMetadataResourceFetch;
 		jwksUri: string;
+		assertionClockTolerance?: number;
 	}) {
 		const opts = {
 			loginPage: "/login",
 			consentPage: "/consent",
+			...(input.assertionClockTolerance != null
+				? { assertionClockTolerance: input.assertionClockTolerance }
+				: {}),
 			extensions: [
 				{
 					clientDiscovery: {
@@ -277,6 +285,8 @@ describe("private_key_jwt authentication", async () => {
 		return {
 			ctx: { context } as unknown as GenericEndpointContext,
 			opts,
+			// The jwt plugin has no configured issuer, so the base URL is the issuer.
+			issuer: context.baseURL,
 		};
 	}
 
@@ -285,17 +295,22 @@ describe("private_key_jwt authentication", async () => {
 		clientId: string;
 		key: CryptoKey;
 		keyId: string;
+		nbf?: number;
+		exp?: number;
 	}) {
 		const now = Math.floor(Date.now() / 1000);
-		return new SignJWT({})
+		const builder = new SignJWT({})
 			.setProtectedHeader({ alg: "RS256", kid: input.keyId })
 			.setIssuer(input.clientId)
 			.setSubject(input.clientId)
 			.setAudience(input.audience)
 			.setIssuedAt(now)
-			.setExpirationTime(now + 120)
-			.setJti(crypto.randomUUID())
-			.sign(input.key);
+			.setExpirationTime(input.exp ?? now + 120)
+			.setJti(crypto.randomUUID());
+		if (input.nbf != null) {
+			builder.setNotBefore(input.nbf);
+		}
+		return builder.sign(input.key);
 	}
 
 	it("isolates discovery-owned JWKS caches between provider instances", async () => {
@@ -343,7 +358,7 @@ describe("private_key_jwt authentication", async () => {
 				providerA.ctx,
 				providerA.opts,
 				await signDiscoveredClientAssertion({
-					audience: audienceA,
+					audience: providerA.issuer,
 					clientId,
 					key: keyPairA.privateKey as CryptoKey,
 					keyId,
@@ -358,7 +373,7 @@ describe("private_key_jwt authentication", async () => {
 				providerB.ctx,
 				providerB.opts,
 				await signDiscoveredClientAssertion({
-					audience: audienceB,
+					audience: providerB.issuer,
 					clientId,
 					key: keyPairB.privateKey as CryptoKey,
 					keyId,
@@ -371,6 +386,694 @@ describe("private_key_jwt authentication", async () => {
 
 		expect(transportA).toHaveBeenCalledTimes(1);
 		expect(transportB).toHaveBeenCalledTimes(1);
+	});
+
+	describe("jwks_uri fetch sharing", () => {
+		async function setup(name: string) {
+			const clientId = `https://${name}.example.com/client.json`;
+			const audience = `https://${name}-provider.example.com/oauth2/token`;
+			const [oldPair, newPair] = await Promise.all([
+				generateKeyPair("RS256", { extractable: true }),
+				generateKeyPair("RS256", { extractable: true }),
+			]);
+			const [oldJwk, newJwk] = await Promise.all([
+				exportJWK(oldPair.publicKey),
+				exportJWK(newPair.publicKey),
+			]);
+			const published: JWK[] = [{ ...oldJwk, kid: "old", alg: "RS256" }];
+			const transport = vi
+				.fn()
+				.mockImplementation(() =>
+					Promise.resolve(Response.json({ keys: published })),
+				);
+			const provider = await createDiscoveredClientVerifier({
+				baseURL: new URL(audience).origin,
+				clientId,
+				clientDiscoveryId: `${name}-discovery`,
+				fetchClientMetadataResource: transport,
+				jwksUri: `https://${name}.example.com/jwks.json`,
+			});
+			const sign = (keyId: string, key: CryptoKey) =>
+				signDiscoveredClientAssertion({
+					audience: provider.issuer,
+					clientId,
+					key,
+					keyId,
+				});
+			const verifyAssertion = (assertion: string) =>
+				verifyClientAssertion(
+					provider.ctx,
+					provider.opts,
+					assertion,
+					CLIENT_ASSERTION_TYPE,
+					clientId,
+					audience,
+				);
+			const verify = async (keyId: string, key: CryptoKey) =>
+				verifyAssertion(await sign(keyId, key));
+			// Signing first makes the assertions reach the provider together.
+			const verifyTogether = async (
+				count: number,
+				keyId: string,
+				key: CryptoKey,
+			) => {
+				const assertions = await Promise.all(
+					Array.from({ length: count }, () => sign(keyId, key)),
+				);
+				return Promise.allSettled(assertions.map(verifyAssertion));
+			};
+			return {
+				clientId,
+				oldKey: oldPair.privateKey as CryptoKey,
+				newKey: newPair.privateKey as CryptoKey,
+				publishNewKey: () =>
+					published.push({ ...newJwk, kid: "new", alg: "RS256" }),
+				transport,
+				sign,
+				verifyAssertion,
+				verify,
+				verifyTogether,
+				delayFetches: (ms: number) => {
+					const fetchJwks = transport.getMockImplementation()!;
+					transport.mockImplementation(async (...args) => {
+						await new Promise((resolve) => setTimeout(resolve, ms));
+						return fetchJwks(...args);
+					});
+				},
+			};
+		}
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("refetches the key set when an assertion names a kid the cache lacks", async () => {
+			const fixture = await setup("share-rotation");
+			await fixture.verify("old", fixture.oldKey);
+			expect(fixture.transport).toHaveBeenCalledTimes(1);
+
+			fixture.publishNewKey();
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+
+			await fixture.verify("new", fixture.newKey);
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		it("does not refetch for a known kid with a bad signature", async () => {
+			const fixture = await setup("share-known-kid");
+			await fixture.verify("old", fixture.oldKey);
+
+			await expect(fixture.verify("old", fixture.newKey)).rejects.toMatchObject(
+				{
+					statusCode: 401,
+					body: {
+						error: "invalid_client",
+						error_description: "client assertion signature verification failed",
+					},
+				},
+			);
+			expect(fixture.transport).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not refetch again within the cooldown", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const fixture = await setup("cooldown-repeat");
+			await fixture.verify("old", fixture.oldKey);
+
+			await expect(
+				fixture.verify("ghost", fixture.oldKey),
+			).rejects.toBeDefined();
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+			await expect(
+				fixture.verify("ghost", fixture.oldKey),
+			).rejects.toBeDefined();
+			await expect(
+				fixture.verify("ghost-2", fixture.oldKey),
+			).rejects.toBeDefined();
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+
+			vi.setSystemTime(Date.now() + 60_000 + 1);
+			await expect(
+				fixture.verify("ghost", fixture.oldKey),
+			).rejects.toBeDefined();
+			expect(fixture.transport).toHaveBeenCalledTimes(3);
+		});
+
+		it("rejects an assertion signed with a key published during the cooldown, then accepts it after", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const fixture = await setup("cooldown-new-key");
+			await fixture.verify("old", fixture.oldKey);
+			await expect(
+				fixture.verify("ghost", fixture.oldKey),
+			).rejects.toBeDefined();
+
+			fixture.publishNewKey();
+			await expect(fixture.verify("new", fixture.newKey)).rejects.toBeDefined();
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+
+			vi.setSystemTime(Date.now() + 60_000 + 1);
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			expect(fixture.transport).toHaveBeenCalledTimes(3);
+		});
+
+		it.each([
+			{
+				name: "fails",
+				response: () => new Response("nope", { status: 500 }),
+			},
+			{
+				name: "returns an invalid key set",
+				response: () => Response.json({ keys: "not-an-array" }),
+			},
+		])(
+			"counts a refetch that $name toward the cooldown",
+			async ({ response }) => {
+				const fixture = await setup("cooldown-failed-refetch");
+				await fixture.verify("old", fixture.oldKey);
+				fixture.transport.mockImplementationOnce(() =>
+					Promise.resolve(response()),
+				);
+
+				await expect(
+					fixture.verify("new", fixture.newKey),
+				).rejects.toBeDefined();
+				expect(fixture.transport).toHaveBeenCalledTimes(2);
+
+				fixture.publishNewKey();
+				await expect(
+					fixture.verify("new", fixture.newKey),
+				).rejects.toBeDefined();
+				expect(fixture.transport).toHaveBeenCalledTimes(2);
+			},
+		);
+
+		it("does not start the cooldown for a known kid with a bad signature", async () => {
+			const fixture = await setup("cooldown-known-kid");
+			await fixture.verify("old", fixture.oldKey);
+			await expect(fixture.verify("old", fixture.newKey)).rejects.toBeDefined();
+			expect(fixture.transport).toHaveBeenCalledTimes(1);
+
+			fixture.publishNewKey();
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		it("shares one fetch across concurrent assertions on a cold cache", async () => {
+			const fixture = await setup("share-cold");
+			fixture.delayFetches(50);
+
+			const results = await fixture.verifyTogether(5, "old", fixture.oldKey);
+			expect(results.map((r) => r.status)).toEqual(Array(5).fill("fulfilled"));
+			expect(fixture.transport).toHaveBeenCalledTimes(1);
+		});
+
+		it("shares one refetch across concurrent assertions with a new kid", async () => {
+			const fixture = await setup("share-refetch");
+			await fixture.verify("old", fixture.oldKey);
+			fixture.publishNewKey();
+			fixture.delayFetches(50);
+
+			const results = await fixture.verifyTogether(5, "new", fixture.newKey);
+			expect(results.map((r) => r.status)).toEqual(Array(5).fill("fulfilled"));
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		it("fails simultaneous assertions after one unsuccessful unknown-key refetch", async () => {
+			const fixture = await setup("share-failed");
+			await fixture.verify("old", fixture.oldKey);
+			fixture.publishNewKey();
+			fixture.transport.mockImplementation(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				return new Response("nope", { status: 500 });
+			});
+
+			const results = await fixture.verifyTogether(3, "new", fixture.newKey);
+			expect(results.map((r) => r.status)).toEqual(Array(3).fill("rejected"));
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/11609
+		 */
+		it("aborts the key set request after refusing an unread error response", async () => {
+			const fixture = await setup("abort-refused");
+			const signals: (AbortSignal | undefined)[] = [];
+			fixture.transport.mockImplementation(async (_input, init) => {
+				signals.push(init?.signal ?? undefined);
+				return new Response(new ReadableStream<Uint8Array>(), { status: 500 });
+			});
+
+			await expect(fixture.verify("old", fixture.oldKey)).rejects.toBeDefined();
+			expect(signals.length).toBeGreaterThan(0);
+			expect(signals.every((signal) => signal?.aborted === true)).toBe(true);
+		});
+
+		it("lets a joiner make its own fetch when the shared fetch fails", async () => {
+			const fixture = await setup("share-transient");
+			fixture.publishNewKey();
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			fixture.transport.mockImplementationOnce(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				return new Response("blip", { status: 500 });
+			});
+			fixture.transport.mockImplementation(fetchJwks);
+
+			const results = await fixture.verifyTogether(3, "new", fixture.newKey);
+			// The assertion that started the failed fetch fails as it would without
+			// sharing; the joiners succeed on one shared retry.
+			expect(results.map((r) => r.status).sort()).toEqual([
+				"fulfilled",
+				"fulfilled",
+				"rejected",
+			]);
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		it("does not join a fetch that started before the assertion arrived", async () => {
+			const fixture = await setup("share-published-after");
+			await fixture.verify("old", fixture.oldKey);
+			// A fetch in flight returns the key set as it was when the fetch began.
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			fixture.transport.mockImplementation(async (...args) => {
+				const response = await fetchJwks(...args);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return response;
+			});
+
+			const ghost = fixture.verify("ghost", fixture.oldKey);
+			const ghostResult = expect(ghost).rejects.toBeDefined();
+			await vi.waitFor(() =>
+				expect(fixture.transport).toHaveBeenCalledTimes(2),
+			);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			fixture.publishNewKey();
+			await expect(fixture.verify("new", fixture.newKey)).rejects.toMatchObject(
+				{ status: "UNAUTHORIZED" },
+			);
+			await ghostResult;
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		/**
+		 * @see https://datatracker.ietf.org/doc/html/rfc7517#section-5
+		 */
+		it("does not join a fetch that started in the same millisecond as the assertion", async () => {
+			const fixture = await setup("share-same-millisecond");
+			await fixture.verify("old", fixture.oldKey);
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			let fetchStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				fetchStarted = resolve;
+			});
+			fixture.transport.mockImplementation(async (...args) => {
+				const response = await fetchJwks(...args);
+				fetchStarted();
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return response;
+			});
+			// Frozen, so the fetch and the next assertion share one millisecond.
+			vi.useFakeTimers({ toFake: ["Date"] });
+
+			const ghost = fixture.verify("ghost", fixture.oldKey);
+			const ghostResult = expect(ghost).rejects.toBeDefined();
+			await started;
+			fixture.publishNewKey();
+			await expect(fixture.verify("new", fixture.newKey)).rejects.toMatchObject(
+				{ status: "UNAUTHORIZED" },
+			);
+			await ghostResult;
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		/**
+		 * @see https://datatracker.ietf.org/doc/html/rfc7517#section-5
+		 */
+		it("answers with the newer key set when an older overlapping fetch finishes last", async () => {
+			const fixture = await setup("share-stale-finish");
+			vi.useFakeTimers({ toFake: ["Date"] });
+			await fixture.verify("old", fixture.oldKey);
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			let releaseOlderFetch!: () => void;
+			const olderFetchHeld = new Promise<void>((resolve) => {
+				releaseOlderFetch = resolve;
+			});
+			fixture.transport.mockImplementationOnce(async (...args) => {
+				const response = await fetchJwks(...args);
+				await olderFetchHeld;
+				return response;
+			});
+
+			const [first, second] = await Promise.all([
+				fixture.sign("new", fixture.newKey),
+				fixture.sign("new", fixture.newKey),
+			]);
+			const slowResults = Promise.allSettled([
+				fixture.verifyAssertion(first),
+				fixture.verifyAssertion(second),
+			]);
+			await vi.waitFor(() =>
+				expect(fixture.transport).toHaveBeenCalledTimes(2),
+			);
+			vi.setSystemTime(Date.now() + 60_000);
+			fixture.publishNewKey();
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			releaseOlderFetch();
+
+			const results = await slowResults;
+			expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+			expect(fixture.transport).toHaveBeenCalledTimes(3);
+		});
+
+		it("lets a joiner make its own fetch when the shared fetch returns an invalid key set", async () => {
+			const fixture = await setup("share-invalid");
+			fixture.publishNewKey();
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			fixture.transport.mockImplementationOnce(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				return Response.json({ keys: "malformed" });
+			});
+			fixture.transport.mockImplementation(fetchJwks);
+
+			const results = await fixture.verifyTogether(3, "new", fixture.newKey);
+			expect(results.map((r) => r.status).sort()).toEqual([
+				"fulfilled",
+				"fulfilled",
+				"rejected",
+			]);
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+		});
+
+		it("replaces a fetch that outlived its timeout", async () => {
+			const fixture = await setup("share-dead-fetch");
+			await fixture.verify("old", fixture.oldKey);
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			let fetchStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				fetchStarted = resolve;
+			});
+			// A fetch whose request was canceled never settles.
+			fixture.transport.mockImplementationOnce(() => {
+				fetchStarted();
+				return new Promise(() => {});
+			});
+
+			fixture.publishNewKey();
+			const stuck = fixture.verify("new", fixture.newKey);
+			const stuckResult = expect(stuck).rejects.toBeDefined();
+			await started;
+			await vi.advanceTimersByTimeAsync(6_000);
+			await stuckResult;
+
+			// A timed-out refetch still consumes the cooldown.
+			await expect(fixture.verify("new", fixture.newKey)).rejects.toBeDefined();
+			await vi.advanceTimersByTimeAsync(54_000);
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			expect(fixture.transport).toHaveBeenCalledTimes(3);
+		});
+	});
+
+	it("keeps cached key sets when other clients' jwks_uri fetches fail at capacity", async () => {
+		const audience = "https://evict-provider.example.com/oauth2/token";
+		const okClientIds = Array.from(
+			{ length: 500 },
+			(_, index) => `https://evict-ok-${index}.example.com/client.json`,
+		);
+		const failingClientIds = Array.from(
+			{ length: 20 },
+			(_, index) => `https://evict-fail-${index}.example.com/client.json`,
+		);
+		const oldestJwksUri = "https://evict-ok-0.example.com/jwks.json";
+		const keyPair = await generateKeyPair("ES256", { extractable: true });
+		const publicJwk = await exportJWK(keyPair.publicKey);
+		const transport = vi.fn(async (url: string | URL | Request) => {
+			if (String(url).startsWith("https://evict-ok-")) {
+				return Response.json({
+					keys: [{ ...publicJwk, kid: "k", alg: "ES256" }],
+				});
+			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			return new Response("unavailable", { status: 503 });
+		});
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			extensions: [
+				{
+					clientDiscovery: {
+						id: "evict-discovery",
+						matches: (candidateClientId: string) =>
+							candidateClientId.startsWith("https://evict-"),
+						resolve: (
+							_ctx: GenericEndpointContext,
+							_clientId: string,
+							existingClient: SchemaClient<Scope[]> | null,
+						) => existingClient,
+						fetchClientMetadataResource: transport,
+					},
+				},
+			],
+		} satisfies OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			baseURL: new URL(audience).origin,
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		const context = await instance.auth.$context;
+		const ctx = { context } as unknown as GenericEndpointContext;
+		for (const clientId of [...okClientIds, ...failingClientIds]) {
+			await context.adapter.create<SchemaClient<Scope[]>>({
+				model: "oauthClient",
+				data: {
+					clientId,
+					clientDiscoveryId: "evict-discovery",
+					name: "Discovered private_key_jwt client",
+					redirectUris: ["https://client.example.com/callback"],
+					tokenEndpointAuthMethod: "private_key_jwt",
+					applicationType: "web",
+					grantTypes: ["authorization_code"],
+					responseTypes: ["code"],
+					jwksUri: clientId.replace("client.json", "jwks.json"),
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+		const verify = async (clientId: string) => {
+			const now = Math.floor(Date.now() / 1000);
+			return verifyClientAssertion(
+				ctx,
+				opts,
+				await new SignJWT({})
+					.setProtectedHeader({ alg: "ES256", kid: "k" })
+					.setIssuer(clientId)
+					.setSubject(clientId)
+					.setAudience(context.baseURL)
+					.setIssuedAt(now)
+					.setExpirationTime(now + 120)
+					.setJti(crypto.randomUUID())
+					.sign(keyPair.privateKey),
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				audience,
+			);
+		};
+
+		// Fill the cache to its limit with key sets.
+		for (const clientId of okClientIds) {
+			await verify(clientId);
+		}
+		// Slow failures in flight at the same time must not push key sets out.
+		const failures = await Promise.allSettled(failingClientIds.map(verify));
+		expect(failures.map((r) => r.status)).toEqual(Array(20).fill("rejected"));
+		await verify(okClientIds[0]!);
+
+		const oldestFetches = transport.mock.calls.filter(
+			([url]) => String(url) === oldestJwksUri,
+		);
+		expect(oldestFetches).toHaveLength(1);
+	}, 60_000);
+
+	describe("jwks_uri key set cache bound", { timeout: 60_000 }, () => {
+		async function setup(clientCount: number) {
+			const origin = "https://lru-provider.example.com";
+			const tokenUrl = `${origin}/api/auth/oauth2/token`;
+			const clientIdAt = (index: number) =>
+				`https://lru-${index}.example.com/client.json`;
+			const jwksUriAt = (index: number) =>
+				`https://lru-${index}.example.com/jwks.json`;
+			const [keyPair, rotatedKeyPair] = await Promise.all([
+				generateKeyPair("ES256", { extractable: true }),
+				generateKeyPair("ES256", { extractable: true }),
+			]);
+			const [publicJwk, rotatedPublicJwk] = await Promise.all([
+				exportJWK(keyPair.publicKey),
+				exportJWK(rotatedKeyPair.publicKey),
+			]);
+			const rotated = new Set<string>();
+			const held = new Map<string, Promise<void>>();
+			const transport = vi.fn(async (url: string | URL | Request) => {
+				const jwksUri = String(url);
+				const hold = held.get(jwksUri);
+				held.delete(jwksUri);
+				await hold;
+				const keys: JWK[] = [{ ...publicJwk, kid: "k", alg: "ES256" }];
+				if (rotated.has(jwksUri)) {
+					keys.push({ ...rotatedPublicJwk, kid: "rotated", alg: "ES256" });
+				}
+				return Response.json({ keys });
+			});
+			const instance = await getTestInstance({
+				baseURL: origin,
+				plugins: [
+					jwt(),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						extensions: [
+							{
+								clientDiscovery: {
+									id: "lru-discovery",
+									matches: (candidateClientId: string) =>
+										candidateClientId.startsWith("https://lru-"),
+									resolve: (
+										_ctx: GenericEndpointContext,
+										_clientId: string,
+										existingClient: SchemaClient<Scope[]> | null,
+									) => existingClient,
+									fetchClientMetadataResource: transport,
+								},
+							},
+						],
+					}),
+				],
+			});
+			const context = await instance.auth.$context;
+			for (let index = 0; index < clientCount; index++) {
+				await context.adapter.create<SchemaClient<Scope[]>>({
+					model: "oauthClient",
+					data: {
+						clientId: clientIdAt(index),
+						clientDiscoveryId: "lru-discovery",
+						name: "Discovered private_key_jwt client",
+						redirectUris: ["https://client.example.com/callback"],
+						tokenEndpointAuthMethod: "private_key_jwt",
+						applicationType: "web",
+						grantTypes: ["client_credentials"],
+						responseTypes: [],
+						clientCredentialsScopes: ["read"],
+						jwksUri: jwksUriAt(index),
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+			const requestToken = async (
+				index: number,
+				options?: { rotatedKey?: boolean },
+			) => {
+				const clientId = clientIdAt(index);
+				const now = Math.floor(Date.now() / 1000);
+				const assertion = await new SignJWT({})
+					.setProtectedHeader({
+						alg: "ES256",
+						kid: options?.rotatedKey ? "rotated" : "k",
+					})
+					.setIssuer(clientId)
+					.setSubject(clientId)
+					.setAudience(context.baseURL)
+					.setIssuedAt(now)
+					.setExpirationTime(now + 120)
+					.setJti(crypto.randomUUID())
+					.sign(
+						options?.rotatedKey
+							? rotatedKeyPair.privateKey
+							: keyPair.privateKey,
+					);
+				const response = await instance.auth.handler(
+					new Request(tokenUrl, {
+						method: "POST",
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							grant_type: "client_credentials",
+							client_id: clientId,
+							client_assertion_type: CLIENT_ASSERTION_TYPE,
+							client_assertion: assertion,
+						}),
+					}),
+				);
+				expect(response.status).toBe(200);
+			};
+			const requestTokens = async (from: number, to: number) => {
+				for (let index = from; index < to; index++) {
+					await requestToken(index);
+				}
+			};
+			return {
+				requestToken,
+				requestTokens,
+				fetchesFor: (index: number) =>
+					transport.mock.calls.filter(
+						([url]) => String(url) === jwksUriAt(index),
+					).length,
+				rotateKey: (index: number) => rotated.add(jwksUriAt(index)),
+				holdNextFetch: (index: number) => {
+					let release!: () => void;
+					held.set(
+						jwksUriAt(index),
+						new Promise<void>((resolve) => {
+							release = resolve;
+						}),
+					);
+					return release;
+				},
+			};
+		}
+
+		it("keeps an in-use key set cached when new clients fill the cache", async () => {
+			const fixture = await setup(501);
+			// Fill the cache to its limit; client 0's key set is the first stored.
+			await fixture.requestTokens(0, 500);
+			await fixture.requestToken(0);
+			expect(fixture.fetchesFor(0)).toBe(1);
+
+			// A new client overflows the cache, which must evict a set nobody used
+			// since it was stored rather than client 0's.
+			await fixture.requestToken(500);
+			await fixture.requestToken(0);
+			expect(fixture.fetchesFor(0)).toBe(1);
+			await fixture.requestToken(1);
+			expect(fixture.fetchesFor(1)).toBe(2);
+		});
+
+		it("treats a refetched key set as just used when other sets were stored during the refetch", async () => {
+			const fixture = await setup(1000);
+			await fixture.requestTokens(0, 500);
+
+			fixture.rotateKey(0);
+			const release = fixture.holdNextFetch(0);
+			const rotation = fixture.requestToken(0, { rotatedKey: true });
+			await vi.waitFor(() => expect(fixture.fetchesFor(0)).toBe(2));
+			// Stored while client 0's refetch is in flight, so ahead of its result.
+			await fixture.requestTokens(500, 510);
+			release();
+			await rotation;
+
+			// 490 new sets evict the 489 stored before client 0's assertion arrived,
+			// then one more.
+			await fixture.requestTokens(510, 1000);
+			await fixture.requestToken(0, { rotatedKey: true });
+			expect(fixture.fetchesFor(0)).toBe(2);
+		});
 	});
 
 	it.each([
@@ -512,7 +1215,7 @@ describe("private_key_jwt authentication", async () => {
 					provider.ctx,
 					provider.opts,
 					await signDiscoveredClientAssertion({
-						audience,
+						audience: provider.issuer,
 						clientId,
 						key: rsaPrivateKey,
 						keyId: "remote-validation-key",
@@ -530,7 +1233,7 @@ describe("private_key_jwt authentication", async () => {
 					provider.ctx,
 					provider.opts,
 					await signDiscoveredClientAssertion({
-						audience,
+						audience: provider.issuer,
 						clientId,
 						key: rsaPrivateKey,
 						keyId: "remote-validation-key",
@@ -559,11 +1262,14 @@ describe("private_key_jwt authentication", async () => {
 		expect(tokens.data?.token_type).toBe("Bearer");
 	});
 
-	it("should accept the configured issuer as a token audience", async () => {
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc10070#section-4
+	 */
+	it("should reject the token endpoint as a token audience", async () => {
 		const codeVerifier = generateRandomString(32);
 		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
 		const assertion = await signAssertion({
-			aud: customIssuer,
+			aud: tokenEndpoint,
 		});
 
 		const tokens = await exchangeCodeForTokens({
@@ -572,8 +1278,8 @@ describe("private_key_jwt authentication", async () => {
 			assertion,
 		});
 
-		expect(tokens.data?.access_token).toBeDefined();
-		expect(tokens.data?.token_type).toBe("Bearer");
+		expect(tokens.error?.status).toBe(401);
+		expect(tokens.data?.access_token).toBeUndefined();
 	});
 
 	it("should exchange code using a trusted jwks_uri", async () => {
@@ -618,12 +1324,16 @@ describe("private_key_jwt authentication", async () => {
 			"https://trusted.example.com/.well-known/jwks.json",
 			expect.objectContaining({
 				headers: { accept: "application/json" },
-				redirect: "error",
+				redirect: "manual",
 			}),
 		);
 		expect(discoveryMetadataFetch).not.toHaveBeenCalled();
 	});
 
+	/**
+	 * A 401 must carry a challenge, and a browser client must be able to read it.
+	 * @see https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2
+	 */
 	it("should reject assertion signed with wrong key", async () => {
 		const wrongKeyPair = await generateKeyPair("RS256", {
 			extractable: true,
@@ -633,6 +1343,7 @@ describe("private_key_jwt authentication", async () => {
 		const assertion = await signAssertion({
 			key: wrongKeyPair.privateKey as CryptoKey,
 		});
+		let responseHeaders: Headers | undefined;
 
 		const result = await client.$fetch("/oauth2/token", {
 			method: "POST",
@@ -647,10 +1358,19 @@ describe("private_key_jwt authentication", async () => {
 				code_verifier: codeVerifier,
 			}),
 			headers: { "content-type": "application/x-www-form-urlencoded" },
+			onError(context) {
+				responseHeaders = context.response.headers;
+			},
 		});
 
-		expect(result.error?.status).toBeGreaterThanOrEqual(400);
-		expect(result.error?.status).toBeLessThan(500);
+		expect(result.error?.status).toBe(401);
+		expect(result.error).toMatchObject({ error: "invalid_client" });
+		expect(responseHeaders?.get("WWW-Authenticate")).toBe(
+			'Basic realm="oauth"',
+		);
+		expect(responseHeaders?.get("Access-Control-Expose-Headers")).toBe(
+			"WWW-Authenticate",
+		);
 	});
 
 	/**
@@ -675,7 +1395,315 @@ describe("private_key_jwt authentication", async () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12005
+	 */
+	it("rejects a not-before claim a few seconds in the future when clock tolerance is unset", async () => {
+		const codeVerifier = generateRandomString(32);
+		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
+		const now = Math.floor(Date.now() / 1000);
+		const assertion = await signAssertion({ nbf: now + 5 });
+
+		const result = await client.$fetch("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code,
+				redirect_uri: redirectUri,
+				client_id: assertionClient.client_id,
+				client_assertion_type:
+					"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+				client_assertion: assertion,
+				code_verifier: codeVerifier,
+			}),
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+		});
+
+		expect(result.error).toMatchObject({
+			error: "invalid_client",
+			error_description: "client assertion signature verification failed",
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12005
+	 * @see https://datatracker.ietf.org/doc/html/rfc7519#section-4.1.5
+	 */
+	it("accepts nbf within assertionClockTolerance and rejects nbf outside it", async () => {
+		const clientId = "https://clock-tolerance.example.com/client.json";
+		const jwksUri = "https://clock-tolerance.example.com/jwks.json";
+		const clientDiscoveryId = "clock-tolerance-discovery";
+		const keyId = "clock-tolerance-key";
+		const keyPair = await generateKeyPair("RS256", { extractable: true });
+		const publicJwk = await exportJWK(keyPair.publicKey);
+		const transport = vi.fn().mockResolvedValue(
+			Response.json({
+				keys: [{ ...publicJwk, kid: keyId, alg: "RS256", use: "sig" }],
+			}),
+		);
+		const provider = await createDiscoveredClientVerifier({
+			baseURL: "https://clock-tolerance.example.com",
+			clientId,
+			clientDiscoveryId,
+			fetchClientMetadataResource: transport,
+			jwksUri,
+			assertionClockTolerance: 30,
+		});
+		const endpoint = "https://clock-tolerance.example.com/oauth2/token";
+		const now = Math.floor(Date.now() / 1000);
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				await signDiscoveredClientAssertion({
+					audience: provider.issuer,
+					clientId,
+					key: keyPair.privateKey as CryptoKey,
+					keyId,
+					nbf: now + 5,
+				}),
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				endpoint,
+			),
+		).resolves.toMatchObject({ clientId });
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				await signDiscoveredClientAssertion({
+					audience: provider.issuer,
+					clientId,
+					key: keyPair.privateKey as CryptoKey,
+					keyId,
+					nbf: now + 60,
+				}),
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				endpoint,
+			),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion signature verification failed",
+			},
+		});
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				await signDiscoveredClientAssertion({
+					audience: provider.issuer,
+					clientId,
+					key: keyPair.privateKey as CryptoKey,
+					keyId,
+					exp: now - 5,
+				}),
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				endpoint,
+			),
+		).resolves.toMatchObject({ clientId });
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				await signDiscoveredClientAssertion({
+					audience: provider.issuer,
+					clientId,
+					key: keyPair.privateKey as CryptoKey,
+					keyId,
+					exp: now - 60,
+				}),
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				endpoint,
+			),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion signature verification failed",
+			},
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12005
+	 * @see https://datatracker.ietf.org/doc/html/rfc7523#section-3
+	 */
+	it("keeps the jti tombstone until exp plus assertionClockTolerance", async () => {
+		const assertionClockTolerance = 30;
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			assertionClockTolerance,
+		} satisfies OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			baseURL: authServerBaseUrl,
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		const ctx = {
+			context: await instance.auth.$context,
+		} as GenericEndpointContext;
+		// The jwt plugin has no configured issuer, so the base URL is the issuer.
+		const issuer = ctx.context.baseURL;
+		const now = Math.floor(Date.now() / 1000);
+		const expWithin = now - 5;
+		await consumeClientAssertion(ctx, opts, {
+			namespace: "private_key_jwt:clock-tolerance-client",
+			payload: {
+				aud: issuer,
+				exp: expWithin,
+				jti: crypto.randomUUID(),
+			},
+			acceptedAudiences: [issuer],
+		});
+		const rows = await ctx.context.adapter.findMany<{ expiresAt: Date }>({
+			model: "oauthClientAssertion",
+		});
+		expect(rows).toHaveLength(1);
+		expect(new Date(rows[0]!.expiresAt).getTime()).toBe(
+			(expWithin + assertionClockTolerance) * 1000,
+		);
+
+		await expect(
+			consumeClientAssertion(ctx, opts, {
+				namespace: "private_key_jwt:clock-tolerance-client",
+				payload: {
+					aud: issuer,
+					exp: now - 60,
+					jti: crypto.randomUUID(),
+				},
+				acceptedAudiences: [issuer],
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion has expired",
+			},
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12005
+	 * @see https://datatracker.ietf.org/doc/html/rfc7523#section-3
+	 */
+	it("applies assertionClockTolerance to iat within the lifetime cap", async () => {
+		const assertionClockTolerance = 30;
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			assertionClockTolerance,
+		} satisfies OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			baseURL: authServerBaseUrl,
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		const ctx = {
+			context: await instance.auth.$context,
+		} as GenericEndpointContext;
+		// The jwt plugin has no configured issuer, so the base URL is the issuer.
+		const issuer = ctx.context.baseURL;
+		const now = Math.floor(Date.now() / 1000);
+		const consume = (iat: number) =>
+			consumeClientAssertion(ctx, opts, {
+				namespace: "private_key_jwt:clock-tolerance-iat-client",
+				payload: {
+					aud: issuer,
+					exp: now + 60,
+					iat,
+					jti: crypto.randomUUID(),
+				},
+				acceptedAudiences: [issuer],
+			});
+
+		// 310 seconds old: past assertionMaxLifetime (300) but inside the tolerance.
+		await expect(consume(now - 310)).resolves.toBeUndefined();
+		await expect(consume(now - 400)).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description:
+					"client assertion iat is too far in the past (max 300s)",
+			},
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12005
+	 * @see https://datatracker.ietf.org/doc/html/rfc7519#section-4.1.4
+	 */
+	it("caps assertionClockTolerance at 60 seconds", async () => {
+		const clientId = "https://clock-tolerance-cap.example.com/client.json";
+		const jwksUri = "https://clock-tolerance-cap.example.com/jwks.json";
+		const clientDiscoveryId = "clock-tolerance-cap-discovery";
+		const keyId = "clock-tolerance-cap-key";
+		const keyPair = await generateKeyPair("RS256", { extractable: true });
+		const publicJwk = await exportJWK(keyPair.publicKey);
+		const provider = await createDiscoveredClientVerifier({
+			baseURL: "https://clock-tolerance-cap.example.com",
+			clientId,
+			clientDiscoveryId,
+			fetchClientMetadataResource: vi.fn().mockResolvedValue(
+				Response.json({
+					keys: [{ ...publicJwk, kid: keyId, alg: "RS256", use: "sig" }],
+				}),
+			),
+			jwksUri,
+			assertionClockTolerance: 3600,
+		});
+		const endpoint = "https://clock-tolerance-cap.example.com/oauth2/token";
+		const now = Math.floor(Date.now() / 1000);
+		const verify = async (nbf: number) =>
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				await signDiscoveredClientAssertion({
+					audience: provider.issuer,
+					clientId,
+					key: keyPair.privateKey as CryptoKey,
+					keyId,
+					nbf,
+				}),
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				endpoint,
+			);
+
+		await expect(verify(now + 50)).resolves.toMatchObject({ clientId });
+		await expect(verify(now + 120)).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion signature verification failed",
+			},
+		});
+
+		await expect(
+			consumeClientAssertion(provider.ctx, provider.opts, {
+				namespace: "private_key_jwt:clock-tolerance-cap-client",
+				payload: {
+					aud: provider.issuer,
+					exp: now - 120,
+					jti: crypto.randomUUID(),
+				},
+				acceptedAudiences: [provider.issuer],
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion has expired",
+			},
+		});
+	});
+
+	// The next five tests pin the status split: a failed signature or JWT claim
+	// check is 401 with a Basic challenge, and a failure found while consuming
+	// the assertion (lifetime, jti, replay) is 400 with no challenge.
 	it("should reject expired assertion", async () => {
+		let responseHeaders: Headers | undefined;
 		const now = Math.floor(Date.now() / 1000);
 		const codeVerifier = generateRandomString(32);
 		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
@@ -694,13 +1722,58 @@ describe("private_key_jwt authentication", async () => {
 				code_verifier: codeVerifier,
 			}),
 			headers: { "content-type": "application/x-www-form-urlencoded" },
+			onError(context) {
+				responseHeaders = context.response.headers;
+			},
 		});
 
-		expect(result.error?.status).toBeGreaterThanOrEqual(400);
-		expect(result.error?.status).toBeLessThan(500);
+		expect(result.error?.status).toBe(401);
+		expect(result.error).toMatchObject({
+			error: "invalid_client",
+			error_description: "client assertion signature verification failed",
+		});
+		expect(responseHeaders?.get("WWW-Authenticate")).toBe(
+			'Basic realm="oauth"',
+		);
+	});
+
+	it("should reject assertion that is not yet valid", async () => {
+		let responseHeaders: Headers | undefined;
+		const now = Math.floor(Date.now() / 1000);
+		const codeVerifier = generateRandomString(32);
+		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
+		const assertion = await signAssertion({ nbf: now + 3600 });
+
+		const result = await client.$fetch("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code,
+				redirect_uri: redirectUri,
+				client_id: assertionClient.client_id,
+				client_assertion_type:
+					"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+				client_assertion: assertion,
+				code_verifier: codeVerifier,
+			}),
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			onError(context) {
+				responseHeaders = context.response.headers;
+			},
+		});
+
+		expect(result.error?.status).toBe(401);
+		expect(result.error).toMatchObject({
+			error: "invalid_client",
+			error_description: "client assertion signature verification failed",
+		});
+		expect(responseHeaders?.get("WWW-Authenticate")).toBe(
+			'Basic realm="oauth"',
+		);
 	});
 
 	it("should reject assertion with exp too far in the future", async () => {
+		let responseHeaders: Headers | undefined;
 		const now = Math.floor(Date.now() / 1000);
 		const codeVerifier = generateRandomString(32);
 		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
@@ -720,13 +1793,22 @@ describe("private_key_jwt authentication", async () => {
 				code_verifier: codeVerifier,
 			}),
 			headers: { "content-type": "application/x-www-form-urlencoded" },
+			onError(context) {
+				responseHeaders = context.response.headers;
+			},
 		});
 
-		expect(result.error?.status).toBeGreaterThanOrEqual(400);
-		expect(result.error?.status).toBeLessThan(500);
+		expect(result.error?.status).toBe(400);
+		expect(result.error).toMatchObject({
+			error: "invalid_client",
+			error_description:
+				"client assertion exp is too far in the future (max 300s)",
+		});
+		expect(responseHeaders?.get("WWW-Authenticate")).toBeNull();
 	});
 
 	it("should reject assertion without jti", async () => {
+		let responseHeaders: Headers | undefined;
 		const codeVerifier = generateRandomString(32);
 		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
 		const assertion = await signAssertion({ omitJti: true });
@@ -744,13 +1826,21 @@ describe("private_key_jwt authentication", async () => {
 				code_verifier: codeVerifier,
 			}),
 			headers: { "content-type": "application/x-www-form-urlencoded" },
+			onError(context) {
+				responseHeaders = context.response.headers;
+			},
 		});
 
-		expect(result.error?.status).toBeGreaterThanOrEqual(400);
-		expect(result.error?.status).toBeLessThan(500);
+		expect(result.error?.status).toBe(400);
+		expect(result.error).toMatchObject({
+			error: "invalid_client",
+			error_description: "client assertion must include jti claim",
+		});
+		expect(responseHeaders?.get("WWW-Authenticate")).toBeNull();
 	});
 
 	it("should reject reused jti (replay prevention)", async () => {
+		let responseHeaders: Headers | undefined;
 		const jti = crypto.randomUUID();
 
 		// First request should succeed
@@ -795,10 +1885,17 @@ describe("private_key_jwt authentication", async () => {
 				code_verifier: cv2,
 			}),
 			headers: { "content-type": "application/x-www-form-urlencoded" },
+			onError(context) {
+				responseHeaders = context.response.headers;
+			},
 		});
 
-		expect(result2.error?.status).toBeGreaterThanOrEqual(400);
-		expect(result2.error?.status).toBeLessThan(500);
+		expect(result2.error?.status).toBe(400);
+		expect(result2.error).toMatchObject({
+			error: "invalid_client",
+			error_description: "client assertion jti has already been used",
+		});
+		expect(responseHeaders?.get("WWW-Authenticate")).toBeNull();
 	});
 
 	it("should reject concurrent reuse of the same jti", async () => {
@@ -865,7 +1962,7 @@ describe("private_key_jwt authentication", async () => {
 					exp: Math.floor(Date.now() / 1000) + 120,
 					jti,
 				},
-				expectedAudience: tokenEndpoint,
+				acceptedAudiences: [tokenEndpoint],
 			};
 			return Promise.allSettled(
 				Array.from({ length: attempts }, () =>
@@ -1019,7 +2116,7 @@ describe("private_key_jwt authentication", async () => {
 			.setProtectedHeader({ alg: "RS256", kid: "test-key-1" })
 			.setIssuer(assertionClient.client_id)
 			.setSubject(assertionClient.client_id)
-			.setAudience(tokenEndpoint)
+			.setAudience(customIssuer)
 			.setIssuedAt(now - 600)
 			.setExpirationTime(now + 60)
 			.setJti(crypto.randomUUID())
@@ -1040,8 +2137,12 @@ describe("private_key_jwt authentication", async () => {
 			headers: { "content-type": "application/x-www-form-urlencoded" },
 		});
 
-		expect(result.error?.status).toBeGreaterThanOrEqual(400);
-		expect(result.error?.status).toBeLessThan(500);
+		expect(result.error).toMatchObject({
+			error: "invalid_client",
+			error_description: expect.stringContaining(
+				"client assertion iat is too far in the past",
+			),
+		});
 	});
 
 	it("should enforce auth method — secret client cannot use assertion", async () => {
@@ -1070,11 +2171,8 @@ describe("private_key_jwt authentication", async () => {
 	});
 
 	it.each([
-		{
-			name: "issuer audience array",
-			audience: [customIssuer, "https://unrelated.example.com/introspect"],
-		},
-		{ name: "endpoint audience", audience: introspectEndpoint },
+		{ name: "issuer audience", audience: customIssuer },
+		{ name: "issuer audience array", audience: [customIssuer] },
 	])(
 		"should introspect an access token using private_key_jwt with $name",
 		async ({ audience }) => {
@@ -1110,7 +2208,7 @@ describe("private_key_jwt authentication", async () => {
 
 	it.each([
 		{ name: "issuer audience", audience: customIssuer },
-		{ name: "endpoint audience", audience: revokeEndpoint },
+		{ name: "issuer audience array", audience: [customIssuer] },
 	])(
 		"should revoke a refresh token using private_key_jwt with $name",
 		async ({ audience }) => {

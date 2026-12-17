@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
@@ -19,42 +20,6 @@ import { DEVICE_AUTHORIZATION_CODE_MAX_LENGTH } from "./schema";
 /* cspell:disable-next-line */
 const defaultCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
-const UNIQUE_CONSTRAINT_ERROR_IDENTIFIERS = new Set([
-	"11000",
-	"1062",
-	"2067",
-	"23505",
-	"2601",
-	"2627",
-	"ER_DUP_ENTRY",
-	"P2002",
-	"SQLITE_CONSTRAINT_UNIQUE",
-]);
-
-function isUniqueConstraintError(error: unknown) {
-	if (typeof error !== "object" || error === null) return false;
-
-	const details = error as Record<string, unknown>;
-	const identifiers = [
-		details.code,
-		details.errcode,
-		details.errno,
-		details.number,
-	];
-	if (
-		identifiers.some((identifier) =>
-			UNIQUE_CONSTRAINT_ERROR_IDENTIFIERS.has(String(identifier)),
-		)
-	) {
-		return true;
-	}
-
-	const message = details.message;
-	return (
-		typeof message === "string" &&
-		/unique(?: key)? constraint|duplicate (?:entry|key)|e11000/i.test(message)
-	);
-}
 
 const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+$`, "i");
 
@@ -81,7 +46,7 @@ function normalizeUserCode(userCode: string) {
 /**
  * Preserve exact custom user codes, and normalize only default-alphabet codes.
  */
-async function findDeviceCodeByUserCode(
+export async function findDeviceCodeByUserCode(
 	ctx: GenericEndpointContext,
 	userCode: string,
 ) {
@@ -105,6 +70,130 @@ async function findDeviceCodeByUserCode(
 	}
 
 	return findByUserCode(normalizedUserCode);
+}
+
+const expiredUserCode = () =>
+	new APIError("BAD_REQUEST", {
+		error: "expired_token",
+		error_description:
+			DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_USER_CODE.message,
+	});
+
+const deviceCodeAlreadyProcessed = () =>
+	new APIError("BAD_REQUEST", {
+		error: "invalid_request",
+		error_description:
+			DEVICE_AUTHORIZATION_ERROR_CODES.DEVICE_CODE_ALREADY_PROCESSED.message,
+	});
+
+/** Throws unless the device code is unexpired and still awaiting a decision. */
+export function assertDeviceCodePending(deviceCode: DeviceCode) {
+	if (deviceCode.expiresAt < new Date()) {
+		throw expiredUserCode();
+	}
+	if (deviceCode.status !== "pending") {
+		throw deviceCodeAlreadyProcessed();
+	}
+}
+
+/**
+ * Records `userId`'s approval or denial of a pending, unexpired device code,
+ * binding an unclaimed code to that user in the same write. The write is
+ * guarded, so a decision that loses a race with another decision, or outlasts
+ * the code, fails instead of overwriting it.
+ */
+export async function decideDeviceCode(
+	ctx: GenericEndpointContext,
+	input: {
+		deviceCode: DeviceCode;
+		userId: string;
+		decision: "approved" | "denied";
+		/**
+		 * Fields to persist with the decision, such as grant-owned fields or a
+		 * scope the user narrowed on a consent page.
+		 */
+		fields?: Record<string, unknown> | undefined;
+	},
+) {
+	const { deviceCode, userId, decision } = input;
+	if (deviceCode.userId && deviceCode.userId !== userId) {
+		throw new APIError("FORBIDDEN", {
+			error: "access_denied",
+			error_description: `You are not authorized to ${decision === "approved" ? "approve" : "deny"} this device authorization`,
+		});
+	}
+	const decided = await ctx.context.adapter.incrementOne<DeviceCode>({
+		model: "deviceCode",
+		where: [
+			{ field: "id", value: deviceCode.id },
+			{ field: "status", value: "pending" },
+			{ field: "userId", operator: "eq", value: deviceCode.userId ?? null },
+			{ field: "expiresAt", operator: "gt", value: new Date() },
+		],
+		increment: {},
+		set: { ...input.fields, userId, status: decision },
+	});
+	if (!decided) {
+		// The guard treats a code as expired from `expiresAt` on.
+		throw deviceCode.expiresAt <= new Date()
+			? expiredUserCode()
+			: deviceCodeAlreadyProcessed();
+	}
+}
+
+/**
+ * Finds the code a standalone endpoint (`/device`, `/device/approve`,
+ * `/device/deny`) acts on, refusing codes that a grant approves itself.
+ */
+async function findStandaloneDeviceCode(
+	ctx: GenericEndpointContext,
+	grant: DeviceAuthorizationGrant | undefined,
+	userCode: string,
+) {
+	const deviceCode = await findDeviceCodeByUserCode(ctx, userCode);
+	if (!deviceCode) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_request",
+			error_description:
+				DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_USER_CODE.message,
+		});
+	}
+	await grant?.assertStandaloneUse({ ctx, deviceCode, use: "approve" });
+	return deviceCode;
+}
+
+/** Handles `/device/approve` and `/device/deny` for a code the user claimed. */
+async function recordDeviceCodeDecision(
+	ctx: GenericEndpointContext,
+	grant: DeviceAuthorizationGrant | undefined,
+	userCode: string,
+	decision: "approved" | "denied",
+) {
+	const session = await getAuthoritativeSessionFromCtx(ctx);
+	if (!session) {
+		throw new APIError("UNAUTHORIZED", {
+			error: "unauthorized",
+			error_description:
+				DEVICE_AUTHORIZATION_ERROR_CODES.AUTHENTICATION_REQUIRED.message,
+		});
+	}
+
+	const deviceCodeRecord = await findStandaloneDeviceCode(ctx, grant, userCode);
+	assertDeviceCodePending(deviceCodeRecord);
+
+	if (!deviceCodeRecord.userId) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_request",
+			error_description:
+				DEVICE_AUTHORIZATION_ERROR_CODES.DEVICE_CODE_NOT_CLAIMED.message,
+		});
+	}
+
+	await decideDeviceCode(ctx, {
+		deviceCode: deviceCodeRecord,
+		userId: session.user.id,
+		decision,
+	});
 }
 
 const deviceCodeBodySchema = z.object({
@@ -182,25 +271,6 @@ type GrantRequestErrorCodes<
 }
 	? ErrorCodes
 	: readonly [];
-
-type GrantVerificationContext<
-	Grant extends DeviceAuthorizationGrant | undefined,
-> =
-	Grant extends DeviceAuthorizationGrant<
-		infer _RequestFields,
-		infer VerificationContext
-	>
-		? VerificationContext
-		: Record<never, never>;
-
-type DeviceVerificationResponse<
-	Grant extends DeviceAuthorizationGrant | undefined,
-> = {
-	user_code: string;
-	status: string;
-	client_id?: string | undefined;
-	scope?: string | undefined;
-} & Partial<GrantVerificationContext<Grant>>;
 
 export const deviceCode = <Grant extends DeviceAuthorizationGrant | undefined>(
 	opts: DeviceAuthorizationOptions,
@@ -422,7 +492,7 @@ Follow [rfc8628#section-3.2](https://datatracker.ietf.org/doc/html/rfc8628#secti
 						},
 					});
 				} catch (error) {
-					if (!isUniqueConstraintError(error)) throw error;
+					if (!isUniqueViolation(error)) throw error;
 					continue;
 				}
 
@@ -502,16 +572,33 @@ export interface DeviceCodeRedemptionResult<
 	user: User;
 }
 
-/**
- * Runs the RFC 8628 polling and one-time claim state machine shared by every
- * token issuer. Issuers supply ownership checks and grant-specific validation,
- * but cannot bypass expiry, polling, denial, or atomic consumption.
- */
-export async function redeemDeviceCode<
+export interface DeviceCodeRedemptionPreparation<
 	DeviceCodeFields extends Record<string, unknown>,
 	AuthorizationContext,
 	RedemptionContext,
->(input: {
+> extends Omit<
+		DeviceCodeRedemptionResult<
+			DeviceCodeFields,
+			AuthorizationContext,
+			RedemptionContext
+		>,
+		"claimedDeviceCode"
+	> {
+	/** The approved device code as read, before it is claimed. */
+	deviceCode: DeviceCode & DeviceCodeFields & { userId: string };
+	/**
+	 * Claims the device code with one atomic consume and returns it. Fails with
+	 * `invalid_grant` when a concurrent request claimed it first, or
+	 * `expired_token` when it expired.
+	 */
+	claim: () => Promise<DeviceCode & DeviceCodeFields & { userId: string }>;
+}
+
+interface DeviceCodeRedemptionInput<
+	DeviceCodeFields extends Record<string, unknown>,
+	AuthorizationContext,
+	RedemptionContext,
+> {
 	ctx: GenericEndpointContext;
 	deviceCode: string;
 	authorizeRedemption: (
@@ -523,8 +610,57 @@ export async function redeemDeviceCode<
 		deviceCode: DeviceCode & DeviceCodeFields,
 		authorizationContext: AuthorizationContext,
 	) => RedemptionContext | Promise<RedemptionContext>;
-}): Promise<
+}
+
+/**
+ * Runs the RFC 8628 polling and one-time claim state machine shared by every
+ * token issuer. Issuers supply ownership checks and grant-specific validation,
+ * but cannot bypass expiry, polling, denial, or atomic consumption.
+ */
+export async function redeemDeviceCode<
+	DeviceCodeFields extends Record<string, unknown>,
+	AuthorizationContext,
+	RedemptionContext,
+>(
+	input: DeviceCodeRedemptionInput<
+		DeviceCodeFields,
+		AuthorizationContext,
+		RedemptionContext
+	>,
+): Promise<
 	DeviceCodeRedemptionResult<
+		DeviceCodeFields,
+		AuthorizationContext,
+		RedemptionContext
+	>
+> {
+	const redemption = await prepareDeviceCodeRedemption(input);
+	return {
+		claimedDeviceCode: await redemption.claim(),
+		authorizationContext: redemption.authorizationContext,
+		redemptionContext: redemption.redemptionContext,
+		user: redemption.user,
+	};
+}
+
+/**
+ * Runs everything in {@link redeemDeviceCode} that can refuse a poll, and
+ * leaves the claim to the caller. For an issuer whose own last check has to run
+ * before the code is spent: it must call `claim` once, after that check and
+ * before it issues anything.
+ */
+export async function prepareDeviceCodeRedemption<
+	DeviceCodeFields extends Record<string, unknown>,
+	AuthorizationContext,
+	RedemptionContext,
+>(
+	input: DeviceCodeRedemptionInput<
+		DeviceCodeFields,
+		AuthorizationContext,
+		RedemptionContext
+	>,
+): Promise<
+	DeviceCodeRedemptionPreparation<
 		DeviceCodeFields,
 		AuthorizationContext,
 		RedemptionContext
@@ -545,6 +681,19 @@ export async function redeemDeviceCode<
 	}
 
 	const authorization = await input.authorizeRedemption(deviceCodeRecord);
+	// Expiry is terminal, so it takes precedence over slow_down.
+	if (deviceCodeRecord.expiresAt < new Date()) {
+		await input.ctx.context.adapter.delete({
+			model: "deviceCode",
+			where: [{ field: "id", value: deviceCodeRecord.id }],
+		});
+		throw new APIError("BAD_REQUEST", {
+			error: "expired_token",
+			error_description:
+				DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_DEVICE_CODE.message,
+		});
+	}
+
 	if (deviceCodeRecord.lastPolledAt && deviceCodeRecord.pollingInterval) {
 		const timeSinceLastPoll =
 			Date.now() - new Date(deviceCodeRecord.lastPolledAt).getTime();
@@ -562,18 +711,6 @@ export async function redeemDeviceCode<
 		where: [{ field: "id", value: deviceCodeRecord.id }],
 		update: { lastPolledAt: new Date() },
 	});
-
-	if (deviceCodeRecord.expiresAt < new Date()) {
-		await input.ctx.context.adapter.delete({
-			model: "deviceCode",
-			where: [{ field: "id", value: deviceCodeRecord.id }],
-		});
-		throw new APIError("BAD_REQUEST", {
-			error: "expired_token",
-			error_description:
-				DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_DEVICE_CODE.message,
-		});
-	}
 
 	if (deviceCodeRecord.status === "pending") {
 		throw new APIError("BAD_REQUEST", {
@@ -616,33 +753,44 @@ export async function redeemDeviceCode<
 				DEVICE_AUTHORIZATION_ERROR_CODES.USER_NOT_FOUND.message,
 		});
 	}
-	// Keep every fallible validation and lookup before this destructive claim.
-	// Credential side effects remain after it so concurrent polls cannot both
-	// issue from the same code.
-	const claimedDeviceCode = await input.ctx.context.adapter.consumeOne<
-		DeviceCode & DeviceCodeFields
-	>({
-		model: "deviceCode",
-		where: [
-			{ field: "id", value: deviceCodeRecord.id },
-			authorization.ownershipWhere,
-			{ field: "status", value: "approved" },
-		],
-	});
-	if (!claimedDeviceCode?.userId) {
-		throw new APIError("BAD_REQUEST", {
-			error: "invalid_grant",
-			error_description:
-				DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_DEVICE_CODE.message,
-		});
-	}
-
 	return {
-		claimedDeviceCode: claimedDeviceCode as DeviceCode &
+		deviceCode: deviceCodeRecord as DeviceCode &
 			DeviceCodeFields & { userId: string },
 		authorizationContext: authorization.context,
 		redemptionContext,
 		user,
+		// Keep every fallible validation and lookup before this destructive claim.
+		// Credential side effects remain after it so concurrent polls cannot both
+		// issue from the same code.
+		claim: async () => {
+			const claimedDeviceCode = await input.ctx.context.adapter.consumeOne<
+				DeviceCode & DeviceCodeFields
+			>({
+				model: "deviceCode",
+				where: [
+					{ field: "id", value: deviceCodeRecord.id },
+					authorization.ownershipWhere,
+					{ field: "status", value: "approved" },
+					{ field: "expiresAt", operator: "gt", value: new Date() },
+				],
+			});
+			if (!claimedDeviceCode?.userId) {
+				if (deviceCodeRecord.expiresAt <= new Date()) {
+					throw new APIError("BAD_REQUEST", {
+						error: "expired_token",
+						error_description:
+							DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_DEVICE_CODE.message,
+					});
+				}
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_grant",
+					error_description:
+						DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_DEVICE_CODE.message,
+				});
+			}
+			return claimedDeviceCode as DeviceCode &
+				DeviceCodeFields & { userId: string };
+		},
 	};
 }
 
@@ -738,9 +886,10 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 							error_description: "Client ID mismatch",
 						});
 					}
-					await grant?.assertSessionRedemption({
+					await grant?.assertStandaloneUse({
 						ctx,
 						deviceCode: deviceCodeRecord,
+						use: "redeem",
 					});
 					return {
 						ownershipWhere: { field: "clientId", value: client_id },
@@ -783,11 +932,7 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 		},
 	);
 
-export const deviceVerify = <
-	Grant extends DeviceAuthorizationGrant | undefined,
->(
-	grant: Grant,
-) =>
+export const deviceVerify = (grant: DeviceAuthorizationGrant | undefined) =>
 	createAuthEndpoint(
 		"/device",
 		{
@@ -836,7 +981,6 @@ export const deviceVerify = <
 												description:
 													"The requested scopes, returned only to the authenticated user who owns this request",
 											},
-											...grant?.verificationOpenAPIProperties,
 										},
 									},
 								},
@@ -848,22 +992,14 @@ export const deviceVerify = <
 		},
 		async (ctx) => {
 			const { user_code } = ctx.query;
-			const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, user_code);
-
-			if (!deviceCodeRecord) {
-				throw new APIError("BAD_REQUEST", {
-					error: "invalid_request",
-					error_description:
-						DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_USER_CODE.message,
-				});
-			}
+			const deviceCodeRecord = await findStandaloneDeviceCode(
+				ctx,
+				grant,
+				user_code,
+			);
 
 			if (deviceCodeRecord.expiresAt < new Date()) {
-				throw new APIError("BAD_REQUEST", {
-					error: "expired_token",
-					error_description:
-						DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_USER_CODE.message,
-				});
+				throw expiredUserCode();
 			}
 
 			const session = await getAuthoritativeSessionFromCtx(ctx);
@@ -907,13 +1043,7 @@ export const deviceVerify = <
 			const canReviewRequest =
 				session?.user.id !== undefined &&
 				deviceCodeRecord.userId === session.user.id;
-			const grantContext = (
-				canReviewRequest
-					? grant?.getVerificationContext(deviceCodeRecord)
-					: undefined
-			) as GrantVerificationContext<Grant> | undefined;
-			const response = {
-				...(canReviewRequest ? grantContext : undefined),
+			return ctx.json({
 				user_code: user_code,
 				status: deviceCodeRecord.status,
 				...(canReviewRequest
@@ -922,50 +1052,58 @@ export const deviceVerify = <
 							scope: deviceCodeRecord.scope,
 						}
 					: {}),
-			} as DeviceVerificationResponse<Grant>;
-			return ctx.json(response);
+			});
 		},
 	);
 
-export const deviceApprove = createAuthEndpoint(
-	"/device/approve",
-	{
-		method: "POST",
-		body: z.object({
-			userCode: z.string().meta({
-				description: "The user code to approve",
-			}),
-		}),
-		error: z.object({
-			error: z
-				.enum([
-					"invalid_request",
-					"expired_token",
-					"device_code_already_processed",
-					"unauthorized",
-					"access_denied",
-				])
-				.meta({
-					description: "Error code",
+/** `/device/approve` and `/device/deny`, which differ only in the decision. */
+export const deviceDecisionEndpoint = <
+	Path extends "/device/approve" | "/device/deny",
+>(
+	path: Path,
+	grant: DeviceAuthorizationGrant | undefined,
+) => {
+	const decision = path === "/device/approve" ? "approved" : "denied";
+	const action = decision === "approved" ? "Approve" : "Deny";
+	return createAuthEndpoint(
+		path,
+		{
+			method: "POST",
+			body: z.object({
+				userCode: z.string().meta({
+					description: `The user code to ${action.toLowerCase()}`,
 				}),
-			error_description: z.string().meta({
-				description: "Detailed error description",
 			}),
-		}),
-		requireHeaders: true,
-		metadata: {
-			openapi: {
-				description: "Approve device authorization",
-				responses: {
-					200: {
-						description: "Success",
-						content: {
-							"application/json": {
-								schema: {
-									type: "object",
-									properties: {
-										success: {
-											type: "boolean",
+			error: z.object({
+				error: z
+					.enum([
+						"invalid_request",
+						"expired_token",
+						"unauthorized",
+						"access_denied",
+					])
+					.meta({
+						description: "Error code",
+					}),
+				error_description: z.string().meta({
+					description: "Detailed error description",
+				}),
+			}),
+			requireHeaders: true,
+			metadata: {
+				openapi: {
+					description: `${action} device authorization`,
+					responses: {
+						200: {
+							description: "Success",
+							content: {
+								"application/json": {
+									schema: {
+										type: "object",
+										properties: {
+											success: {
+												type: "boolean",
+											},
 										},
 									},
 								},
@@ -975,208 +1113,20 @@ export const deviceApprove = createAuthEndpoint(
 				},
 			},
 		},
-	},
-	async (ctx) => {
-		const session = await getAuthoritativeSessionFromCtx(ctx);
-		if (!session) {
-			throw new APIError("UNAUTHORIZED", {
-				error: "unauthorized",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.AUTHENTICATION_REQUIRED.message,
+		async (ctx) => {
+			await recordDeviceCodeDecision(ctx, grant, ctx.body.userCode, decision);
+			return ctx.json({
+				success: true,
 			});
-		}
-
-		const { userCode } = ctx.body;
-		const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, userCode);
-
-		if (!deviceCodeRecord) {
-			throw new APIError("BAD_REQUEST", {
-				error: "invalid_request",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_USER_CODE.message,
-			});
-		}
-
-		if (deviceCodeRecord.expiresAt < new Date()) {
-			throw new APIError("BAD_REQUEST", {
-				error: "expired_token",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_USER_CODE.message,
-			});
-		}
-
-		if (deviceCodeRecord.status !== "pending") {
-			throw new APIError("BAD_REQUEST", {
-				error: "invalid_request",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.DEVICE_CODE_ALREADY_PROCESSED
-						.message,
-			});
-		}
-
-		if (!deviceCodeRecord.userId) {
-			throw new APIError("BAD_REQUEST", {
-				error: "invalid_request",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.DEVICE_CODE_NOT_CLAIMED.message,
-			});
-		}
-
-		if (deviceCodeRecord.userId !== session.user.id) {
-			throw new APIError("FORBIDDEN", {
-				error: "access_denied",
-				error_description:
-					"You are not authorized to approve this device authorization",
-			});
-		}
-
-		// Update device code with approved status and user ID
-		await ctx.context.adapter.update({
-			model: "deviceCode",
-			where: [
-				{
-					field: "id",
-					value: deviceCodeRecord.id,
-				},
-			],
-			update: {
-				status: "approved",
-				userId: session.user.id,
-			},
-		});
-
-		return ctx.json({
-			success: true,
-		});
-	},
-);
-
-export const deviceDeny = createAuthEndpoint(
-	"/device/deny",
-	{
-		method: "POST",
-		body: z.object({
-			userCode: z.string().meta({
-				description: "The user code to deny",
-			}),
-		}),
-		error: z.object({
-			error: z
-				.enum([
-					"invalid_request",
-					"expired_token",
-					"unauthorized",
-					"access_denied",
-				])
-				.meta({
-					description: "Error code",
-				}),
-			error_description: z.string().meta({
-				description: "Detailed error description",
-			}),
-		}),
-		requireHeaders: true,
-		metadata: {
-			openapi: {
-				description: "Deny device authorization",
-				responses: {
-					200: {
-						description: "Success",
-						content: {
-							"application/json": {
-								schema: {
-									type: "object",
-									properties: {
-										success: {
-											type: "boolean",
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
 		},
-	},
-	async (ctx) => {
-		const session = await getAuthoritativeSessionFromCtx(ctx);
-		if (!session) {
-			throw new APIError("UNAUTHORIZED", {
-				error: "unauthorized",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.AUTHENTICATION_REQUIRED.message,
-			});
-		}
-
-		const { userCode } = ctx.body;
-		const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, userCode);
-
-		if (!deviceCodeRecord) {
-			throw new APIError("BAD_REQUEST", {
-				error: "invalid_request",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_USER_CODE.message,
-			});
-		}
-
-		if (deviceCodeRecord.expiresAt < new Date()) {
-			throw new APIError("BAD_REQUEST", {
-				error: "expired_token",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_USER_CODE.message,
-			});
-		}
-
-		if (deviceCodeRecord.status !== "pending") {
-			throw new APIError("BAD_REQUEST", {
-				error: "invalid_request",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.DEVICE_CODE_ALREADY_PROCESSED
-						.message,
-			});
-		}
-
-		if (!deviceCodeRecord.userId) {
-			throw new APIError("BAD_REQUEST", {
-				error: "invalid_request",
-				error_description:
-					DEVICE_AUTHORIZATION_ERROR_CODES.DEVICE_CODE_NOT_CLAIMED.message,
-			});
-		}
-
-		if (deviceCodeRecord.userId !== session.user.id) {
-			throw new APIError("FORBIDDEN", {
-				error: "access_denied",
-				error_description:
-					"You are not authorized to deny this device authorization",
-			});
-		}
-
-		await ctx.context.adapter.update({
-			model: "deviceCode",
-			where: [
-				{
-					field: "id",
-					value: deviceCodeRecord.id,
-				},
-			],
-			update: {
-				status: "denied",
-				userId: session.user.id,
-			},
-		});
-
-		return ctx.json({
-			success: true,
-		});
-	},
-);
+	);
+};
 
 /**
- * @internal
+ * Builds the `verification_uri` and `verification_uri_complete` for a user code,
+ * resolving a relative `verificationUri` against the auth base URL.
  */
-const buildVerificationUris = (
+export const buildVerificationUris = (
 	verificationUri: string | undefined,
 	baseURL: string,
 	userCode: string,

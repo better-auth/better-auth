@@ -6,6 +6,65 @@ import {
 	validateAuthorizationCode,
 } from "../oauth2";
 
+interface DropboxTeamSharingPolicies {
+	shared_folder_member_policy: {
+		".tag": "team" | "anyone" | "team_and_approved" | "other";
+	};
+	shared_folder_join_policy: {
+		".tag": "from_team_only" | "from_anyone" | "other";
+	};
+	shared_link_create_policy: {
+		".tag":
+			| "default_public"
+			| "default_team_only"
+			| "team_only"
+			| "default_no_one"
+			| "other";
+	};
+	group_creation_policy: { ".tag": "admins_and_members" | "admins_only" };
+	shared_folder_link_restriction_policy: {
+		".tag": "members" | "anyone" | "other";
+	};
+	enforce_link_password_policy: { ".tag": "optional" | "required" | "other" };
+	default_link_expiration_days_policy: {
+		".tag":
+			| "none"
+			| "day_1"
+			| "day_3"
+			| "day_7"
+			| "day_30"
+			| "day_90"
+			| "day_180"
+			| "year_1"
+			| "other";
+	};
+	shared_link_default_permissions_policy: {
+		".tag": "default" | "edit" | "view" | "other";
+	};
+}
+
+interface DropboxTeam {
+	id: string;
+	name: string;
+	sharing_policies: DropboxTeamSharingPolicies;
+	office_addin_policy: { ".tag": "disabled" | "enabled" | "other" };
+	top_level_content_policy: { ".tag": "everyone" | "admin_only" | "other" };
+}
+
+type DropboxRootInfo =
+	| {
+			".tag": "team";
+			root_namespace_id: string;
+			home_namespace_id: string;
+			home_path: string;
+	  }
+	| {
+			".tag": "user";
+			root_namespace_id: string;
+			home_namespace_id: string;
+			home_path?: string;
+	  };
+
 export interface DropboxProfile {
 	account_id: string;
 	name: {
@@ -17,7 +76,16 @@ export interface DropboxProfile {
 	};
 	email: string;
 	email_verified: boolean;
-	profile_photo_url: string;
+	profile_photo_url?: string;
+	disabled: boolean;
+	country?: string;
+	locale: string;
+	referral_link: string;
+	team?: DropboxTeam | null;
+	team_member_id?: string;
+	is_paired: boolean;
+	account_type: { ".tag": "basic" | "pro" | "business" };
+	root_info: DropboxRootInfo;
 }
 
 export interface DropboxOptions extends ProviderOptions<DropboxProfile> {
@@ -64,7 +132,7 @@ export const dropbox = (options: DropboxOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		refreshAccessToken: options.refreshAccessToken
@@ -77,7 +145,7 @@ export const dropbox = (options: DropboxOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -85,7 +153,8 @@ export const dropbox = (options: DropboxOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<DropboxProfile>(
-				"https://api.dropboxapi.com/2/users/get_current_account",
+				options.userInfoEndpoint ??
+					"https://api.dropboxapi.com/2/users/get_current_account",
 				{
 					method: "POST",
 					headers: {

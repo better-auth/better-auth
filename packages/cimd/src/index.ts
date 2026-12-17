@@ -1,8 +1,11 @@
-import type { ClientDiscovery } from "@better-auth/oauth-provider";
+import type {
+	ClientDiscovery,
+	OAuthProviderExtension,
+} from "@better-auth/oauth-provider";
 import { extendOAuthProvider } from "@better-auth/oauth-provider";
 import type { BetterAuthPlugin } from "better-auth";
 import { CIMD_CLIENT_DISCOVERY_ID } from "./client-store";
-import { createCimdResolver } from "./resolver";
+import { createCimdMetadataResolver, createCimdResolver } from "./resolver";
 import type { CimdOptions } from "./types";
 import { isCimdClientIdUrlCandidate } from "./validate-metadata-document";
 import { PACKAGE_VERSION } from "./version";
@@ -26,12 +29,16 @@ declare module "@better-auth/core" {
 export function createCimdClientDiscovery(
 	options: CimdOptions,
 ): ClientDiscovery {
-	const resolver = createCimdResolver(options);
+	const { resolve, jwksStaleIfError } = createCimdResolver(options);
 	return {
 		id: CIMD_CLIENT_DISCOVERY_ID,
 		matches: isCimdClientIdUrlCandidate,
-		resolve: resolver,
-		fetchClientMetadataResource: options.fetchClientMetadataResource,
+		resolve,
+		fetchClientMetadataResource:
+			options.metadataResolver?.fetchClientMetadataResource ??
+			options.fetchClientMetadataResource,
+		isCrossOriginJwksUriAllowed: options.isCrossOriginJwksUriAllowed,
+		jwksStaleIfError,
 		discoveryMetadata: { client_id_metadata_document_supported: true },
 	};
 }
@@ -49,13 +56,16 @@ export function createCimdClientDiscovery(
  * and {@link https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration#client-id-metadata-documents | the MCP authorization spec}.
  */
 export const cimd = (options: CimdOptions) => {
-	const discovery = createCimdClientDiscovery(options);
+	const extension = {
+		name: "cimd",
+		clientDiscovery: createCimdClientDiscovery(options),
+	} satisfies OAuthProviderExtension;
 
 	return {
 		id: "cimd",
 		version: PACKAGE_VERSION,
 		init(ctx) {
-			extendOAuthProvider(ctx, { clientDiscovery: discovery });
+			extendOAuthProvider(ctx, extension);
 		},
 	} satisfies BetterAuthPlugin;
 };
@@ -65,7 +75,12 @@ export type {
 	CimdClientRefreshedEvent,
 	CimdMetadataFetchPolicy,
 	CimdMetadataProfile,
+	CimdMetadataResolution,
+	CimdMetadataResolver,
+	CimdMetadataResolverOptions,
 	CimdOptions,
+	CimdOwnedResolverOptions,
+	CimdSharedResolverOptions,
 } from "./types";
 export type {
 	CimdMetadataValidationOptions,
@@ -76,3 +91,5 @@ export {
 	validateCimdMetadata,
 	validateClientIdUrl,
 } from "./validate-metadata-document";
+
+export { createCimdMetadataResolver };

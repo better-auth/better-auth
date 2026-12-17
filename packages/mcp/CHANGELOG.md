@@ -1,5 +1,182 @@
 # @better-auth/mcp
 
+## 1.8.0-beta.13
+
+### Patch Changes
+
+- Updated dependencies [[`bb6468d`](https://github.com/better-auth/better-auth/commit/bb6468dfca2df2c459afa80be2f9fba0be9d7c01)]:
+  - @better-auth/oauth-provider@1.8.0-beta.13
+
+## 1.8.0-beta.12
+
+### Patch Changes
+
+- Updated dependencies [[`ca1a3bd`](https://github.com/better-auth/better-auth/commit/ca1a3bd4a59efe55f63ae3f9c19ac80077682fa2), [`e13743b`](https://github.com/better-auth/better-auth/commit/e13743bf0454b6b74753b240092b2d1a735b6cfd), [`19e30f1`](https://github.com/better-auth/better-auth/commit/19e30f1a7ca042737b4d82fb95b08afda8417d15), [`42ca3f2`](https://github.com/better-auth/better-auth/commit/42ca3f251ece8df34e16a94d178b13fd0c8d0f23)]:
+  - @better-auth/oauth-provider@1.8.0-beta.12
+
+## 1.8.0-beta.11
+
+### Minor Changes
+
+- [#12714](https://github.com/better-auth/better-auth/pull/12714) [`59ac3db`](https://github.com/better-auth/better-auth/commit/59ac3db5a4d4c9061a1a71f225dd56e1a47dfcd5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `requireMcpAuth` without an `issuer` option now expects the OAuth provider's issuer, which follows a custom `jwt.issuer`. Before, it expected the base URL, so with a custom `jwt.issuer` it rejected every token unless you passed `issuer`. When it reads this server's records or keys in-process, the default also accepts the issuer as configured, which tokens issued by earlier versions carry. When it checks a signature against keys fetched from a URL (`jwksUrl`, or the JWT plugin's `jwks.remoteUrl` with no OAuth provider in the same process), it expects the discovery issuer alone, as RFC 9068 requires an exact match. An `issuer` you pass is still the only value accepted.
+
+- [#12672](https://github.com/better-auth/better-auth/pull/12672) [`fd9c4e3`](https://github.com/better-auth/better-auth/commit/fd9c4e33c932d96090f8e203cb6eb45246e7f2f6) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `requireMcpAuth` passes the handler the `sub` the access token carries, as in 1.7, instead of the internal user ID that 1.8.0-beta.10 passed. For a client with `subject_type: "pairwise"`, an opaque token's `sub` is now its pairwise subject, as at `/oauth2/introspect`, and a JWT's `sub` is the pairwise subject when the provider sets `accessTokenSubject: "pairwise"`. Other tokens keep the user ID.
+
+  **Breaking for 1.8.0-beta.10 users:** beta.10 passed the user ID even for pairwise tokens. An MCP handler that looks users up by `sub` for pairwise clients must now map the pairwise subject itself, or keep those clients on `subject_type: "public"`.
+
+### Patch Changes
+
+- Updated dependencies [[`e8bec54`](https://github.com/better-auth/better-auth/commit/e8bec545ba5c45ed7954299c0eec22f1dd9bb291), [`ef8cf42`](https://github.com/better-auth/better-auth/commit/ef8cf42641499e7524e01f1a129970b4bcfd7744), [`77d3d68`](https://github.com/better-auth/better-auth/commit/77d3d681f09249909dc6f81c6a0d168529af0921), [`5c0d511`](https://github.com/better-auth/better-auth/commit/5c0d511d3894b584ea46dc52dfe002f7b51023d5), [`08dba6c`](https://github.com/better-auth/better-auth/commit/08dba6c5eed1118a0aa6770c3aab1f3df5e27704), [`3474817`](https://github.com/better-auth/better-auth/commit/347481710d191ee0633efd481cdf42f54d5d6dd5), [`5a70b57`](https://github.com/better-auth/better-auth/commit/5a70b5750e25aa7a08eb89b0b8d34797c3ab4446), [`7db5d57`](https://github.com/better-auth/better-auth/commit/7db5d578a983982f6b9e4a3d6d95841d959e3f08), [`d400387`](https://github.com/better-auth/better-auth/commit/d40038721d385b5245e9d3964c44ea387f472145), [`8c353a9`](https://github.com/better-auth/better-auth/commit/8c353a91c84d7dc878d537c3d72679fe636f0e23), [`728ca38`](https://github.com/better-auth/better-auth/commit/728ca386e05bcf1542e38f99d80e6567b38316a5), [`f1f3756`](https://github.com/better-auth/better-auth/commit/f1f3756f20f69c7420c68600fa581a2b4698a1dd), [`0ec5476`](https://github.com/better-auth/better-auth/commit/0ec5476221cdbd43e6c895734097cf766cb5d2de), [`4dcff54`](https://github.com/better-auth/better-auth/commit/4dcff5447c470b7531310b41326295da6b4e9aae), [`597cb4e`](https://github.com/better-auth/better-auth/commit/597cb4e455225a3d102887298639d8c5eb2ea89b), [`78a6840`](https://github.com/better-auth/better-auth/commit/78a6840b73524292fdfc2400c4c9f1d64b8ee6ce), [`2b50aa7`](https://github.com/better-auth/better-auth/commit/2b50aa7100aeaee8a4d2e0f686e36953ff893cd4), [`558f5b4`](https://github.com/better-auth/better-auth/commit/558f5b48895136025a177d07459e2128ea1d7324), [`21a4a27`](https://github.com/better-auth/better-auth/commit/21a4a27138464d83c10456dc33c6f71ed0e9be34), [`9bf21d1`](https://github.com/better-auth/better-auth/commit/9bf21d13347b3c20606a6a8284d51ab868847671), [`59ac3db`](https://github.com/better-auth/better-auth/commit/59ac3db5a4d4c9061a1a71f225dd56e1a47dfcd5), [`638524c`](https://github.com/better-auth/better-auth/commit/638524ceb1b1558f686b7ebce6b5f24c584f6463), [`2b50aa7`](https://github.com/better-auth/better-auth/commit/2b50aa7100aeaee8a4d2e0f686e36953ff893cd4), [`dcc9d6f`](https://github.com/better-auth/better-auth/commit/dcc9d6fd9aa0d73e9723e3732aa0ad1eb37e95c6), [`4b52db2`](https://github.com/better-auth/better-auth/commit/4b52db215295247803cda8da693c77acfc3b2dd3), [`d2ce298`](https://github.com/better-auth/better-auth/commit/d2ce298ab36ea1136e510329202bd0834e097683), [`08dba6c`](https://github.com/better-auth/better-auth/commit/08dba6c5eed1118a0aa6770c3aab1f3df5e27704), [`f9339b6`](https://github.com/better-auth/better-auth/commit/f9339b63099de2d10a3ee4ee47083141ee1a554c), [`4df74f1`](https://github.com/better-auth/better-auth/commit/4df74f13b9d1e84fb6b46df69179ca79c7a132ac)]:
+  - @better-auth/oauth-provider@1.8.0-beta.11
+
+## 1.8.0-beta.10
+
+### Minor Changes
+
+- [#12597](https://github.com/better-auth/better-auth/pull/12597) [`249a88d`](https://github.com/better-auth/better-auth/commit/249a88d41ca80f3a0c767ffcfc53ca39ba046999) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - When the OAuth provider runs in the same process, `requireMcpAuth` now checks access tokens against its records instead of verifying JWT signatures alone. It accepts opaque access tokens, and it rejects a token that was revoked, whose session ended, or whose client is disabled on the next request.
+
+  The claims passed to the handler carry the user ID in `sub`, even when the token's own `sub` is pairwise. An unrecognized token's challenge now says `error_description="token inactive"`. To keep verifying JWT signatures alone, set `jwksUrl`.
+
+### Patch Changes
+
+- Updated dependencies [[`20176ed`](https://github.com/better-auth/better-auth/commit/20176ed728daca51a15c7a44dff3c4a4d32f5220), [`4913d04`](https://github.com/better-auth/better-auth/commit/4913d04fda4fa5ee08fb55a6bb4029cda910490f), [`f3e2877`](https://github.com/better-auth/better-auth/commit/f3e28778c84151015e33ecae6695b87a3cf2651e), [`f3e2877`](https://github.com/better-auth/better-auth/commit/f3e28778c84151015e33ecae6695b87a3cf2651e), [`be51a39`](https://github.com/better-auth/better-auth/commit/be51a3916f9bd8f646d44954a310ec09176a3358), [`7219b6b`](https://github.com/better-auth/better-auth/commit/7219b6bf45414f01fc2b15f19737ec5554b7ea1c), [`2124c93`](https://github.com/better-auth/better-auth/commit/2124c93bef985136654d869cfecce47c5ea4882a), [`1bdad2f`](https://github.com/better-auth/better-auth/commit/1bdad2f5ed8b064f82aaf803bc105ddd0e827fee), [`20176ed`](https://github.com/better-auth/better-auth/commit/20176ed728daca51a15c7a44dff3c4a4d32f5220), [`5833a83`](https://github.com/better-auth/better-auth/commit/5833a83c54f7d0f995595720f4b56f9714a70152), [`53d1bce`](https://github.com/better-auth/better-auth/commit/53d1bce0d4decf4a579ce0329c1b38cfbde79207), [`0a0101b`](https://github.com/better-auth/better-auth/commit/0a0101b8f149603dba2755e7d16e78877f59b028), [`9cb5cd0`](https://github.com/better-auth/better-auth/commit/9cb5cd0e38ace8c1652bc91f0b3c6e01c21787ec), [`c0be1c1`](https://github.com/better-auth/better-auth/commit/c0be1c1b7c816209cb05f398114c3f1fa84e534c), [`c0be1c1`](https://github.com/better-auth/better-auth/commit/c0be1c1b7c816209cb05f398114c3f1fa84e534c), [`dd55cd5`](https://github.com/better-auth/better-auth/commit/dd55cd57f48e6cebaa750bc6b7ae562daeded1e3), [`e65ee9e`](https://github.com/better-auth/better-auth/commit/e65ee9ed7e41e3f37ba8eb413560f6c4a63e8f70), [`e1aa7a4`](https://github.com/better-auth/better-auth/commit/e1aa7a40c36e09f4188b9b1bdfa4f8347474bb56), [`bf97152`](https://github.com/better-auth/better-auth/commit/bf971528dcd353f9942db2877b05e8242964f23c), [`b6e1383`](https://github.com/better-auth/better-auth/commit/b6e1383afa020911a7d75dfa6ab000402e5018ad), [`9cb5cd0`](https://github.com/better-auth/better-auth/commit/9cb5cd0e38ace8c1652bc91f0b3c6e01c21787ec), [`aa33128`](https://github.com/better-auth/better-auth/commit/aa331287973a0c18e1c8ad64b3aff27f3387ef95), [`d268e42`](https://github.com/better-auth/better-auth/commit/d268e42683214f1655c051236cb4d6f11ee5489e), [`d703d4f`](https://github.com/better-auth/better-auth/commit/d703d4fa4b27e27b5ffd1b49081c527fc4866da5), [`0a0101b`](https://github.com/better-auth/better-auth/commit/0a0101b8f149603dba2755e7d16e78877f59b028), [`23ad504`](https://github.com/better-auth/better-auth/commit/23ad50454291209898a56c9b7671afd1a21fbcba), [`d703d4f`](https://github.com/better-auth/better-auth/commit/d703d4fa4b27e27b5ffd1b49081c527fc4866da5), [`d3a3624`](https://github.com/better-auth/better-auth/commit/d3a362468f8ccaf9ef86ace4a7946f62e08b5812), [`20176ed`](https://github.com/better-auth/better-auth/commit/20176ed728daca51a15c7a44dff3c4a4d32f5220), [`2e65ae2`](https://github.com/better-auth/better-auth/commit/2e65ae2541be7d1554605113983d4870561b255e), [`670b682`](https://github.com/better-auth/better-auth/commit/670b682f4280cd9364143121dceb53f85c6165df), [`4cf8fa4`](https://github.com/better-auth/better-auth/commit/4cf8fa4206ba74bce4a0642f1f4a68983ef11028), [`4b21a39`](https://github.com/better-auth/better-auth/commit/4b21a39e200fb9b06623b8bc183a57a26583bf7b), [`10243fd`](https://github.com/better-auth/better-auth/commit/10243fd48d2bf085c4e297870731b3d20b75e8be), [`9c5d7c2`](https://github.com/better-auth/better-auth/commit/9c5d7c21d696bcb0780e5306f30c080c5d9f706b), [`9c5d7c2`](https://github.com/better-auth/better-auth/commit/9c5d7c21d696bcb0780e5306f30c080c5d9f706b), [`a503a34`](https://github.com/better-auth/better-auth/commit/a503a34ea466fb0c01ae3089c9c7c5ab71c5bfe3), [`4913d04`](https://github.com/better-auth/better-auth/commit/4913d04fda4fa5ee08fb55a6bb4029cda910490f), [`e1fb9ff`](https://github.com/better-auth/better-auth/commit/e1fb9ff2f924fe315718bc458ffbfc99063a6aeb)]:
+  - @better-auth/oauth-provider@1.8.0-beta.10
+
+## 1.8.0-beta.9
+
+### Patch Changes
+
+- Updated dependencies [[`d55aaa4`](https://github.com/better-auth/better-auth/commit/d55aaa46a92225356eb610a887e665209c2eff4c), [`f85e180`](https://github.com/better-auth/better-auth/commit/f85e18016c6a7007cd3698850fad78fa63fa0a71), [`3d9db7a`](https://github.com/better-auth/better-auth/commit/3d9db7a78960f33f56e80a17c7f988e2fe57b097), [`c1c19fe`](https://github.com/better-auth/better-auth/commit/c1c19fe4047f28984219dd6e60d579dc0f517166), [`868ba35`](https://github.com/better-auth/better-auth/commit/868ba355e38b18e825fe39d9766d788c923d3b4a), [`fc81d8e`](https://github.com/better-auth/better-auth/commit/fc81d8ec1c96b4718b1673c0d2147872d29a722e)]:
+  - @better-auth/oauth-provider@1.8.0-beta.9
+
+## 1.8.0-beta.8
+
+### Minor Changes
+
+- [#12376](https://github.com/better-auth/better-auth/pull/12376) [`b91d155`](https://github.com/better-auth/better-auth/commit/b91d155bf775b43186bd2c817446c367bdfab657) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The OAuth provider can require server-provided DPoP nonces (RFC 9449 §8 and §9). A nonce stops a client from using DPoP proofs it signed ahead of time. Set `dpop: { nonce: { required: true } }` on `oauthProvider()` or `mcp()`. The token and UserInfo endpoints then answer a proof without a current nonce with `use_dpop_nonce` and a fresh nonce in the `DPoP-Nonce` header. Successful DPoP responses carry the next nonce. The token endpoint checks the nonce before it redeems an authorization code, device code, or refresh token, so the client's retry still succeeds. Nonces are derived from the auth secret and are not stored, so any instance that shares the secret accepts them.
+
+  Resource servers can require nonces too. Pass `dpop: { nonce: { required: true, secret } }` to `verifyAccessTokenRequest`, answer failures with `createResourceServerChallenge`, and send the next nonce with `createDpopNonce({ secret })` from `better-auth/oauth2`. Responses the library builds with a nonce are marked `Cache-Control: no-store`; mark your own nonce-bearing responses the same way. `requireMcpAuth` and the resource client created with your auth instance default to the auth secret and the provider's nonce lifetime.
+
+### Patch Changes
+
+- Updated dependencies [[`b91d155`](https://github.com/better-auth/better-auth/commit/b91d155bf775b43186bd2c817446c367bdfab657), [`bca6570`](https://github.com/better-auth/better-auth/commit/bca65701bfcf9e416d1850506adbac542eaabde4)]:
+  - @better-auth/oauth-provider@1.8.0-beta.8
+
+## 1.8.0-beta.7
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/oauth-provider@1.8.0-beta.7
+
+## 1.8.0-beta.6
+
+### Patch Changes
+
+- Updated dependencies [[`82b3c47`](https://github.com/better-auth/better-auth/commit/82b3c47121cfd16de7ca7606f898e657a55ebe01), [`ba21f31`](https://github.com/better-auth/better-auth/commit/ba21f310679512006f95d5629956889660f7263b)]:
+  - @better-auth/oauth-provider@1.8.0-beta.6
+
+## 1.8.0-beta.5
+
+### Patch Changes
+
+- Updated dependencies [[`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda)]:
+  - @better-auth/oauth-provider@1.8.0-beta.5
+
+## 1.8.0-beta.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/oauth-provider@1.8.0-beta.4
+
+## 1.8.0-beta.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/oauth-provider@1.8.0-beta.3
+
+## 1.8.0-beta.2
+
+### Patch Changes
+
+- Updated dependencies [[`39235e1`](https://github.com/better-auth/better-auth/commit/39235e1433118ca3359bc7b7cc22979f47f05b12)]:
+  - @better-auth/oauth-provider@1.8.0-beta.2
+
+## 1.8.0-beta.1
+
+### Patch Changes
+
+- Updated dependencies [[`92ec221`](https://github.com/better-auth/better-auth/commit/92ec221d66693e518635c6f3052a29fa7d403183)]:
+  - @better-auth/oauth-provider@1.8.0-beta.1
+
+## 1.8.0-beta.0
+
+### Patch Changes
+
+- Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`94907fd`](https://github.com/better-auth/better-auth/commit/94907fd5ffc10ad8263b77b49dd7539f5fa72651), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`296133c`](https://github.com/better-auth/better-auth/commit/296133cc414ac24283ed8e33501e2e4e501ab5e0), [`cd404a0`](https://github.com/better-auth/better-auth/commit/cd404a0b46abb929ccaea0129ecdff23fb074a8f), [`ed71a21`](https://github.com/better-auth/better-auth/commit/ed71a211e803f9f336ebfa83c4ef96610e621fd1), [`c750fc5`](https://github.com/better-auth/better-auth/commit/c750fc5ad2cccf42d3bc6de9820c510a8cdb2cd4), [`2417879`](https://github.com/better-auth/better-auth/commit/2417879cf6b2cb5c97ab679b83df0038760e045d), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`c750fc5`](https://github.com/better-auth/better-auth/commit/c750fc5ad2cccf42d3bc6de9820c510a8cdb2cd4), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`9f53222`](https://github.com/better-auth/better-auth/commit/9f532221bee7cd99a5c4e6593313dead87bf8f0d), [`c7c8331`](https://github.com/better-auth/better-auth/commit/c7c83314009540df912fb608b746fad3c02214ee), [`0d4609f`](https://github.com/better-auth/better-auth/commit/0d4609f4a904d919353acae7ef04d2e68ff1be15), [`6e5a88e`](https://github.com/better-auth/better-auth/commit/6e5a88e57b0b5253bc49797cede415ff27a82931)]:
+  - better-auth@1.8.0-beta.0
+  - @better-auth/oauth-provider@1.8.0-beta.0
+  - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+### Patch Changes
+
+- Updated dependencies [[`8ef56c6`](https://github.com/better-auth/better-auth/commit/8ef56c6d96cb984c0ba75a0255d2e62a46e57981), [`fd72b12`](https://github.com/better-auth/better-auth/commit/fd72b12a4999e4e69c48b92eab363db6d8bf63d5)]:
+  - @better-auth/oauth-provider@1.7.30
+
+## 1.7.29
+
+### Patch Changes
+
+- Updated dependencies [[`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a), [`1e05684`](https://github.com/better-auth/better-auth/commit/1e05684af9f0f7fc226651d2453283f5b06dc740)]:
+  - @better-auth/oauth-provider@1.7.29
+
+## 1.7.28
+
+### Patch Changes
+
+- Updated dependencies [[`f62411e`](https://github.com/better-auth/better-auth/commit/f62411e874cd4ec88ece36b1612381bd696e3e56), [`2ba7622`](https://github.com/better-auth/better-auth/commit/2ba762276c39db0ed5e5de3e8180fd3f85039921), [`ddec4d7`](https://github.com/better-auth/better-auth/commit/ddec4d7c4630681eb18fec2284fd80ea02f50291), [`dd557b6`](https://github.com/better-auth/better-auth/commit/dd557b6a5739181980aa33a0b2858efb258544ac), [`c870302`](https://github.com/better-auth/better-auth/commit/c87030213b959e86c416896f6c7beeeae080e490), [`c870302`](https://github.com/better-auth/better-auth/commit/c87030213b959e86c416896f6c7beeeae080e490)]:
+  - @better-auth/oauth-provider@1.7.28
+
+## 1.7.27
+
+### Patch Changes
+
+- Updated dependencies [[`89e01c8`](https://github.com/better-auth/better-auth/commit/89e01c84249dcb920464b51d4aaff6a8386c8ef1), [`2a11b26`](https://github.com/better-auth/better-auth/commit/2a11b2687640211b38ba999fdf791e24af5775a0), [`0706b66`](https://github.com/better-auth/better-auth/commit/0706b6660308e2313d1b6dd37acdaa75ad5b5ef0), [`9f4dece`](https://github.com/better-auth/better-auth/commit/9f4dece3684f4a4a16cdd7720f705ab5cae2e15c), [`260b869`](https://github.com/better-auth/better-auth/commit/260b86979594b89a983c24daf90e9ff4efb290b6), [`ca5f6b4`](https://github.com/better-auth/better-auth/commit/ca5f6b4376c08272206f64e3cb8c380cfa749964), [`ca5f6b4`](https://github.com/better-auth/better-auth/commit/ca5f6b4376c08272206f64e3cb8c380cfa749964), [`b89c0d2`](https://github.com/better-auth/better-auth/commit/b89c0d26e777470d0b1f9a0baecbec8cf1842768), [`0c6305e`](https://github.com/better-auth/better-auth/commit/0c6305e21225d58e7e42c71469a6c366fa02e69f), [`7db8d0b`](https://github.com/better-auth/better-auth/commit/7db8d0b563f09b0742d26f9b5aa7cb12d4152708), [`7db8d0b`](https://github.com/better-auth/better-auth/commit/7db8d0b563f09b0742d26f9b5aa7cb12d4152708), [`32b8b6e`](https://github.com/better-auth/better-auth/commit/32b8b6e7448a5715a3588e23c3c62fc5eadeade1), [`3a7e13c`](https://github.com/better-auth/better-auth/commit/3a7e13c5ed47e224d29ce2b64495f95e4b1212c9), [`70a7143`](https://github.com/better-auth/better-auth/commit/70a7143729b3852b656fa1c36c9e2c8cb91797da), [`929e29f`](https://github.com/better-auth/better-auth/commit/929e29f8987cd37287136201e8ad4d2a7b4ca174), [`2a11b26`](https://github.com/better-auth/better-auth/commit/2a11b2687640211b38ba999fdf791e24af5775a0), [`dd04a88`](https://github.com/better-auth/better-auth/commit/dd04a88384d8ac8f935c47872318a3dac000f43b), [`297ef88`](https://github.com/better-auth/better-auth/commit/297ef887c91c3d19876019db7e63f51bb81b2a78), [`297ef88`](https://github.com/better-auth/better-auth/commit/297ef887c91c3d19876019db7e63f51bb81b2a78), [`50f7240`](https://github.com/better-auth/better-auth/commit/50f72404050f327715b0089491118d2c62875b7e)]:
+  - @better-auth/oauth-provider@1.7.27
+
+## 1.7.26
+
+### Patch Changes
+
+- [#12624](https://github.com/better-auth/better-auth/pull/12624) [`7604fd4`](https://github.com/better-auth/better-auth/commit/7604fd45d8587699bdba74705a93e66a01ac4c6b) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The OAuth provider and `requireMcpAuth` no longer cache keys returned by a custom JWT plugin `adapter.getJwks`, so keys it returns for one tenant or request can no longer verify a token presented in another. They now call it on every verification; cache inside the store if reads are expensive. The built-in database store is still cached.
+
+- [#12624](https://github.com/better-auth/better-auth/pull/12624) [`7604fd4`](https://github.com/better-auth/better-auth/commit/7604fd45d8587699bdba74705a93e66a01ac4c6b) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - A custom JWT plugin `adapter.getJwks` again receives the request being verified when the OAuth provider reads signing keys for introspection, revocation, or end-session, and when `requireMcpAuth` verifies a token. Since 1.7.25 it received only the auth context, without `request` or `headers`, so a key store that picks keys by the request's host or headers found none.
+
+- Updated dependencies [[`f242834`](https://github.com/better-auth/better-auth/commit/f2428340b9b58609401d3c4a06b0779684687248), [`d04ea26`](https://github.com/better-auth/better-auth/commit/d04ea262d2c39df5ef76d433dca6a44dfa84ed1e), [`7604fd4`](https://github.com/better-auth/better-auth/commit/7604fd45d8587699bdba74705a93e66a01ac4c6b), [`7604fd4`](https://github.com/better-auth/better-auth/commit/7604fd45d8587699bdba74705a93e66a01ac4c6b), [`eca5b9c`](https://github.com/better-auth/better-auth/commit/eca5b9cc02fe97d32de3130e31fec2bc17269335), [`1904081`](https://github.com/better-auth/better-auth/commit/1904081ba517707eeaa6a0a44c483102ca82c884), [`b9369e5`](https://github.com/better-auth/better-auth/commit/b9369e5c4756d3def4d0796d537b56c6975e4f1a), [`b0cda69`](https://github.com/better-auth/better-auth/commit/b0cda692bc85ce5425c2cbdb43fe26aeef307844)]:
+  - @better-auth/oauth-provider@1.7.26
+
+## 1.7.25
+
+### Patch Changes
+
+- [#12587](https://github.com/better-auth/better-auth/pull/12587) [`75c0821`](https://github.com/better-auth/better-auth/commit/75c0821fa61c8ed0ea20f1027d5ad42d16e0daae) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - DPoP now works on deployments that keep verification values only in secondary storage. Before, every request with a DPoP proof to the OAuth provider, UserInfo, or `requireMcpAuth` failed with a 500 error unless `verification.storeInDatabase: true` was set. Used proofs are now recorded in secondary storage, so a replayed proof is still rejected across instances. `createDpopReplayStore` now also accepts the auth context, as `createDpopReplayStore(await auth.$context)`, and picks the same storage.
+
+- Updated dependencies [[`75c0821`](https://github.com/better-auth/better-auth/commit/75c0821fa61c8ed0ea20f1027d5ad42d16e0daae), [`ad07edd`](https://github.com/better-auth/better-auth/commit/ad07edda1bcb4b5e40368989aa70801839a5926b), [`7fab39e`](https://github.com/better-auth/better-auth/commit/7fab39e988eb0e57378f6138875c1ddc82e44697), [`7fab39e`](https://github.com/better-auth/better-auth/commit/7fab39e988eb0e57378f6138875c1ddc82e44697), [`7fab39e`](https://github.com/better-auth/better-auth/commit/7fab39e988eb0e57378f6138875c1ddc82e44697)]:
+  - @better-auth/oauth-provider@1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Official packages now accept any `better-call` 1.4 patch release from 1.4.5 as a peer.
+
+- Updated dependencies [[`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f), [`d7f831c`](https://github.com/better-auth/better-auth/commit/d7f831cdd4ae3a5ebf591641d34a0b2561316aa8), [`87ede79`](https://github.com/better-auth/better-auth/commit/87ede7984d4df152ae3c0f5a58a2d08299b24281), [`3dcbc10`](https://github.com/better-auth/better-auth/commit/3dcbc1044cf8bf2d51bd73273581a980c5400591)]:
+  - @better-auth/oauth-provider@1.7.24
+
 ## 1.7.23
 
 ### Patch Changes

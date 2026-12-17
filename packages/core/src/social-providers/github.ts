@@ -11,10 +11,10 @@ import { authorizationCodeRequest } from "../oauth2/validate-authorization-code"
 
 export interface GithubProfile {
 	login: string;
-	id: string;
+	id: number;
 	node_id: string;
 	avatar_url: string;
-	gravatar_id: string;
+	gravatar_id: string | null;
 	url: string;
 	html_url: string;
 	followers_url: string;
@@ -28,31 +28,35 @@ export interface GithubProfile {
 	received_events_url: string;
 	type: string;
 	site_admin: boolean;
-	name: string;
-	company: string;
-	blog: string;
-	location: string;
+	name: string | null;
+	company: string | null;
+	blog: string | null;
+	location: string | null;
 	email: string | null;
-	hireable: boolean;
-	bio: string;
-	twitter_username: string;
-	public_repos: string;
-	public_gists: string;
-	followers: string;
-	following: string;
+	hireable: boolean | null;
+	bio: string | null;
+	twitter_username?: string | null;
+	public_repos: number;
+	public_gists: number;
+	followers: number;
+	following: number;
 	created_at: string;
 	updated_at: string;
-	private_gists: string;
-	total_private_repos: string;
-	owned_private_repos: string;
-	disk_usage: string;
-	collaborators: string;
-	two_factor_authentication: boolean;
-	plan: {
+	private_gists?: number;
+	total_private_repos?: number;
+	owned_private_repos?: number;
+	disk_usage?: number;
+	collaborators?: number;
+	two_factor_authentication?: boolean;
+	user_view_type?: string;
+	notification_email?: string | null;
+	business_plus?: boolean;
+	ldap_dn?: string;
+	plan?: {
 		name: string;
-		space: string;
-		private_repos: string;
-		collaborators: string;
+		space: number;
+		private_repos: number;
+		collaborators: number;
 	};
 }
 
@@ -61,6 +65,24 @@ export interface GithubOptions extends ProviderOptions<GithubProfile> {
 }
 export const github = (options: GithubOptions) => {
 	const tokenEndpoint = "https://github.com/login/oauth/access_token";
+	const userInfoEndpoint =
+		options.userInfoEndpoint ?? "https://api.github.com/user";
+	const emailEndpoint = (() => {
+		try {
+			const url = new URL(userInfoEndpoint);
+			const normalizedPathname = url.pathname.endsWith("/")
+				? url.pathname.slice(0, -1)
+				: url.pathname;
+			if (!normalizedPathname.endsWith("/user")) {
+				return undefined;
+			}
+			url.pathname = `${normalizedPathname}/emails`;
+			url.search = "";
+			return url.toString();
+		} catch {
+			return undefined;
+		}
+	})();
 	return {
 		id: "github",
 		name: "GitHub",
@@ -102,7 +124,7 @@ export const github = (options: GithubOptions) => {
 			const { data, error } = await fetchRefusingRedirects<
 				| { access_token: string; token_type: string; scope: string }
 				| { error: string; error_description?: string; error_uri?: string }
-			>(tokenEndpoint, {
+			>(options.tokenEndpoint ?? tokenEndpoint, {
 				method: "POST",
 				body: body,
 				headers: requestHeaders,
@@ -130,7 +152,7 @@ export const github = (options: GithubOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -138,7 +160,7 @@ export const github = (options: GithubOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<GithubProfile>(
-				"https://api.github.com/user",
+				userInfoEndpoint,
 				{
 					headers: {
 						"User-Agent": "better-auth",
@@ -149,19 +171,23 @@ export const github = (options: GithubOptions) => {
 			if (error) {
 				return null;
 			}
-			const { data: emails } = await betterFetch<
-				{
-					email: string;
-					primary: boolean;
-					verified: boolean;
-					visibility: "public" | "private";
-				}[]
-			>("https://api.github.com/user/emails", {
-				headers: {
-					Authorization: `Bearer ${token.accessToken}`,
-					"User-Agent": "better-auth",
-				},
-			});
+			const emails = emailEndpoint
+				? (
+						await betterFetch<
+							{
+								email: string;
+								primary: boolean;
+								verified: boolean;
+								visibility: "public" | "private" | null;
+							}[]
+						>(emailEndpoint, {
+							headers: {
+								Authorization: `Bearer ${token.accessToken}`,
+								"User-Agent": "better-auth",
+							},
+						})
+					).data
+				: undefined;
 
 			if (!profile.email && emails) {
 				profile.email = (emails.find((e) => e.primary) ?? emails[0])

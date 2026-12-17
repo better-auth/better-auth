@@ -19,8 +19,9 @@ import {
 	setAccountCookie,
 } from "../../cookies/session-store";
 import { symmetricEncrypt } from "../../crypto";
-import { derivePurposeKey } from "../../crypto/purpose";
+import { deriveEncryptionKey } from "../../crypto/purpose";
 import { parseAccountOutput } from "../../db/schema";
+import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
@@ -30,6 +31,7 @@ import {
 	getOAuthCallbackPath,
 	setTokenUtil,
 } from "../../oauth2/utils";
+import { consumeIssuedIdTokenNonce } from "./id-token-nonce";
 import {
 	freshSessionMiddleware,
 	getSessionFromCtx,
@@ -284,6 +286,7 @@ export const linkSocialAccount = createAuthEndpoint(
 			}
 
 			const { token, nonce } = c.body.idToken;
+			await consumeIssuedIdTokenNonce(c, provider, nonce);
 			const valid = await verifyProviderIdToken(provider, token, nonce, c);
 			if (!valid) {
 				c.context.logger.warn("Invalid id token", {
@@ -336,8 +339,15 @@ export const linkSocialAccount = createAuthEndpoint(
 				await c.context.internalAdapter.findAccountByKey(accountKey);
 
 			if (linkedAccount?.userId === session.user.id) {
+				const accountFields = await resolveOAuthAccountFields(
+					c,
+					provider,
+					oauthTokens,
+					linkingUserInfo.user,
+				);
 				const updateData = Object.fromEntries(
 					Object.entries({
+						...accountFields,
 						providerId: provider.id,
 						accessToken: await setTokenUtil(
 							c.body.idToken.accessToken,
@@ -398,8 +408,15 @@ export const linkSocialAccount = createAuthEndpoint(
 				});
 			}
 
+			const accountFields = await resolveOAuthAccountFields(
+				c,
+				provider,
+				oauthTokens,
+				linkingUserInfo.user,
+			);
 			try {
 				await c.context.internalAdapter.createAccount({
+					...accountFields,
 					userId: session.user.id,
 					...accountKey,
 					accessToken: await setTokenUtil(
@@ -434,13 +451,15 @@ export const linkSocialAccount = createAuthEndpoint(
 			link: {
 				userId: session.user.id,
 				email: session.user.email,
-				encryptedSessionToken: await symmetricEncrypt({
-					key: derivePurposeKey(
-						c.context.secretConfig,
-						"oauth-link-session-token",
-					),
-					data: session.session.token,
-				}),
+				encryptedSessionToken: isStateful(c)
+					? await symmetricEncrypt({
+							key: deriveEncryptionKey(
+								c.context.secretConfig,
+								"oauth-link-session-token",
+							),
+							data: session.session.token,
+						})
+					: undefined,
 			},
 			additionalData: c.body.additionalData,
 			idTokenNonce,

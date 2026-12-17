@@ -13,7 +13,7 @@ import { createEmailVerificationToken } from "../api";
 import { isStateful } from "../api/routes/session";
 import { setAccountCookie } from "../cookies/session-store";
 import { symmetricDecrypt } from "../crypto";
-import { derivePurposeKey } from "../crypto/purpose";
+import { deriveEncryptionKey } from "../crypto/purpose";
 import { parseAdditionalUserInputFromProviderProfile } from "../db";
 import type { StateData } from "../state";
 import type { Account, User } from "../types";
@@ -46,6 +46,12 @@ interface LinkOAuthAccountOptions {
 	account: OAuthAccountData;
 	profile: Record<string, unknown>;
 	scopes?: string[] | undefined;
+	/**
+	 * Values from the provider's `getAccountFields` hook, already limited to
+	 * declared account fields by `resolveOAuthAccountFields`. Better Auth's own
+	 * account columns always take precedence over them.
+	 */
+	accountFields?: Record<string, unknown> | undefined;
 }
 
 interface LinkOAuthAccountFailure {
@@ -67,16 +73,19 @@ function linkOAuthAccountFailure(
 
 /**
  * Whether the session that started a link is still live when the provider
- * returns. Links whose state carries no session token (started before the
- * token was recorded, or built by a direct caller) are not checked.
+ * returns. Links whose state carries no session token are refused.
  */
 async function isLinkSessionLive(
 	c: GenericEndpointContext,
 	link: LinkOAuthAccountOptions["link"],
 ) {
-	if (!link.encryptedSessionToken || !isStateful(c)) return true;
+	if (!isStateful(c)) return true;
+	if (!link.encryptedSessionToken) return false;
 	const sessionToken = await symmetricDecrypt({
-		key: derivePurposeKey(c.context.secretConfig, "oauth-link-session-token"),
+		key: deriveEncryptionKey(
+			c.context.secretConfig,
+			"oauth-link-session-token",
+		),
 		data: link.encryptedSessionToken,
 	}).catch(() => null);
 	if (!sessionToken) return false;
@@ -92,7 +101,7 @@ export async function linkOAuthAccount(
 	c: GenericEndpointContext,
 	opts: LinkOAuthAccountOptions,
 ): Promise<LinkOAuthAccountResult> {
-	const { link, account, profile, scopes } = opts;
+	const { link, account, profile, scopes, accountFields } = opts;
 	const userInfo = {
 		...opts.userInfo,
 		emailVerified: parseStringBoolean(opts.userInfo.emailVerified) ?? false,
@@ -157,6 +166,7 @@ export async function linkOAuthAccount(
 		const mergedScope = mergeScopes(existingAccount.scope, scopes);
 		const updateData = Object.fromEntries(
 			Object.entries({
+				...accountFields,
 				providerId: account.providerId,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
@@ -172,6 +182,7 @@ export async function linkOAuthAccount(
 		);
 	} else {
 		const newAccount = await c.context.internalAdapter.createAccount({
+			...accountFields,
 			userId: link.userId,
 			...account,
 			accessToken: await setTokenUtil(account.accessToken, c.context),
@@ -211,9 +222,21 @@ export async function handleOAuthUserInfo(
 			| undefined;
 		deferNonDatabaseWrites?: boolean | undefined;
 		requireExactAccountBinding?: boolean | undefined;
+		/**
+		 * Values from the provider's `getAccountFields` hook, already limited to
+		 * declared account fields by `resolveOAuthAccountFields`. Better Auth's
+		 * own account columns always take precedence over them.
+		 */
+		accountFields?: Record<string, unknown> | undefined;
 	},
 ) {
-	const { account, callbackURL, disableSignUp, overrideUserInfo } = opts;
+	const {
+		account,
+		callbackURL,
+		disableSignUp,
+		overrideUserInfo,
+		accountFields,
+	} = opts;
 	const userInfo = {
 		...opts.userInfo,
 		emailVerified: parseStringBoolean(opts.userInfo.emailVerified) ?? false,
@@ -352,6 +375,7 @@ export async function handleOAuthUserInfo(
 					source: { ...source, action: "link-account" },
 				});
 				const createdAccount = await c.context.internalAdapter.linkAccount({
+					...accountFields,
 					providerId: account.providerId,
 					accountId: account.accountId,
 					userId: dbUser.user.id,
@@ -431,36 +455,37 @@ export async function handleOAuthUserInfo(
 			 *
 			 * @see {@link Account.scope}
 			 */
-			const freshTokens =
-				c.context.options.account?.updateAccountOnSignIn !== false
-					? Object.fromEntries(
-							Object.entries({
-								providerId: account.providerId,
-								idToken: account.idToken,
-								accessToken: await setTokenUtil(account.accessToken, c.context),
-								refreshToken: await setTokenUtil(
-									account.refreshToken,
-									c.context,
-								),
-								accessTokenExpiresAt: account.accessTokenExpiresAt,
-								refreshTokenExpiresAt: account.refreshTokenExpiresAt,
-							}).filter(([_, value]) => value !== undefined),
-						)
-					: {};
+			const updateAccountOnSignIn =
+				c.context.options.account?.updateAccountOnSignIn !== false;
+			const freshTokens = updateAccountOnSignIn
+				? Object.fromEntries(
+						Object.entries({
+							providerId: account.providerId,
+							idToken: account.idToken,
+							accessToken: await setTokenUtil(account.accessToken, c.context),
+							refreshToken: await setTokenUtil(account.refreshToken, c.context),
+							accessTokenExpiresAt: account.accessTokenExpiresAt,
+							refreshTokenExpiresAt: account.refreshTokenExpiresAt,
+						}).filter(([_, value]) => value !== undefined),
+					)
+				: {};
+			const freshAccount = updateAccountOnSignIn
+				? { ...accountFields, ...freshTokens }
+				: freshTokens;
 
 			if (c.context.options.account?.storeAccountCookie) {
 				const accountCookie = {
 					...linkedAccount,
-					...freshTokens,
+					...freshAccount,
 				};
 				if (opts.deferNonDatabaseWrites) pendingAccountCookie = accountCookie;
 				else await setAccountCookie(c, accountCookie);
 			}
 
-			if (Object.keys(freshTokens).length > 0) {
+			if (Object.keys(freshAccount).length > 0) {
 				const updatedAccount = await c.context.internalAdapter.updateAccount(
 					linkedAccount.id,
-					freshTokens,
+					freshAccount,
 				);
 				if (!updatedAccount) {
 					return {
@@ -567,6 +592,7 @@ export async function handleOAuthUserInfo(
 				"create",
 			);
 			const accountData = {
+				...accountFields,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
 				idToken: account.idToken,
@@ -649,22 +675,12 @@ export async function handleOAuthUserInfo(
 		(c.context.options.emailVerification?.sendOnSignUp ??
 			requireEmailVerification)
 	) {
-		await dispatchVerificationEmail(
-			c,
-			user,
-			callbackURL,
-			opts.deferNonDatabaseWrites,
-		);
+		await dispatchVerificationEmail(c, user, callbackURL);
 	}
 
 	if (requireEmailVerification && !user.emailVerified) {
 		if (!isRegister && c.context.options.emailVerification?.sendOnSignIn) {
-			await dispatchVerificationEmail(
-				c,
-				user,
-				callbackURL,
-				opts.deferNonDatabaseWrites,
-			);
+			await dispatchVerificationEmail(c, user, callbackURL);
 		}
 		return {
 			error: OAUTH_CALLBACK_ERROR_CODES.EMAIL_NOT_VERIFIED,
@@ -678,7 +694,10 @@ export async function handleOAuthUserInfo(
 		undefined,
 		undefined,
 		undefined,
-		{ deferSecondaryStorageWrites: opts.deferNonDatabaseWrites === true },
+		// Inside a transaction the work can roll back or, on MongoDB, run again,
+		// so the cached copy waits for the commit. Outside one it is written at
+		// once.
+		{ deferSecondaryStorageWrites: true },
 	);
 	if (!session) {
 		return {
@@ -712,7 +731,6 @@ async function dispatchVerificationEmail(
 	c: GenericEndpointContext,
 	user: User,
 	callbackURL: string | undefined,
-	deferUntilAfterTransaction?: boolean | undefined,
 ) {
 	const sendVerificationEmail =
 		c.context.options.emailVerification?.sendVerificationEmail;
@@ -745,11 +763,9 @@ async function dispatchVerificationEmail(
 			c.context.logger.error("Failed to send OAuth verification email", e);
 		}
 	};
-	if (deferUntilAfterTransaction) {
-		await queueAfterTransactionHook(send);
-	} else {
-		await send();
-	}
+	// Inside a transaction the work can roll back or, on MongoDB, run again, so
+	// the email waits for the commit. Outside one, the hook runs at once.
+	await queueAfterTransactionHook(send);
 }
 
 /**

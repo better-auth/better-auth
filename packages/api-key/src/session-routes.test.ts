@@ -1,30 +1,35 @@
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
-import { organization } from "better-auth/plugins/organization";
-import { phoneNumber } from "better-auth/plugins/phone-number";
-import { twoFactor } from "better-auth/plugins/two-factor";
+import { emailOTP } from "better-auth/plugins/email-otp";
+import {
+	TWO_FACTOR_ERROR_CODES,
+	twoFactor,
+} from "better-auth/plugins/two-factor";
 import { getTestInstance } from "better-auth/test";
 import { assert, describe, expect, it } from "vitest";
 import { apiKey } from ".";
 
 /**
- * Sessions synthesized from an API key keep working on routes that read the
- * request's session, and on phone number replacement, which re-reads stored
- * sessions only.
+ * Sessions synthesized from an API key have no session-store row, so routes
+ * that read the request's session must not turn them into session cookies.
  */
 describe("API-key sessions on session routes", () => {
 	async function setup() {
-		let otp = "";
+		let emailCode = "";
 		const instance = await getTestInstance({
+			session: {
+				cookieCache: {
+					enabled: true,
+				},
+			},
 			plugins: [
 				apiKey({
 					enableSessionForAPIKeys: true,
 				}),
-				organization(),
 				twoFactor(),
-				phoneNumber({
-					sendOTP: async ({ code }) => {
-						otp = code;
+				emailOTP({
+					sendVerificationOTP: async ({ otp }) => {
+						emailCode = otp;
 					},
 				}),
 			],
@@ -44,62 +49,69 @@ describe("API-key sessions on session routes", () => {
 			headers,
 			user,
 			apiKeyHeaders,
-			readOTP: () => otp,
+			readEmailOTP: () => emailCode,
 		};
 	}
 
-	it("invites an organization member", async () => {
-		const { auth, headers, apiKeyHeaders } = await setup();
-		const org = await auth.api.createOrganization({
+	it("does not write session cookies when updating the user", async () => {
+		const { auth, user, apiKeyHeaders } = await setup();
+
+		const { headers } = await auth.api.updateUser({
 			body: {
-				name: "Acme",
-				slug: "acme-api-key",
+				name: "Renamed with a key",
+			},
+			headers: apiKeyHeaders,
+			returnHeaders: true,
+		});
+
+		expect(headers.getSetCookie()).toEqual([]);
+		const context = await auth.$context;
+		const stored = await context.internalAdapter.findUserById(user.id);
+		expect(stored).toMatchObject({
+			name: "Renamed with a key",
+		});
+	});
+
+	it("does not write the cookie cache when verifying the email", async () => {
+		const { auth, user, apiKeyHeaders, readEmailOTP } = await setup();
+		await auth.api.sendVerificationOTP({
+			body: {
+				email: user.email,
+				type: "email-verification",
+			},
+		});
+
+		const { headers } = await auth.api.verifyEmailOTP({
+			body: {
+				email: user.email,
+				otp: readEmailOTP(),
+			},
+			headers: apiKeyHeaders,
+			returnHeaders: true,
+		});
+
+		expect(headers.getSetCookie()).toEqual([]);
+		const context = await auth.$context;
+		const stored = await context.internalAdapter.findUserById(user.id);
+		expect(stored).toMatchObject({
+			emailVerified: true,
+		});
+	});
+
+	it("refuses to finish TOTP enrollment and keeps the stored sessions", async () => {
+		const { auth, testUser, user, headers, apiKeyHeaders } = await setup();
+		const enrollment = await auth.api.enableTwoFactor({
+			body: {
+				password: testUser.password,
 			},
 			headers,
 		});
-
-		const invitation = await auth.api.createInvitation({
-			body: {
-				organizationId: org!.id,
-				email: "invitee@example.com",
-				role: "member",
-			},
-			headers: apiKeyHeaders,
-		});
-
-		expect(invitation.email).toBe("invitee@example.com");
-	});
-
-	it("starts TOTP enrollment", async () => {
-		const { auth, testUser, apiKeyHeaders } = await setup();
-
-		const enrollment = await auth.api.enableTwoFactor({
-			body: {
-				password: testUser.password,
-			},
-			headers: apiKeyHeaders,
-		});
-
-		expect(enrollment.method).toBe("totp");
-	});
-
-	it("finishes TOTP enrollment", async () => {
-		const { auth, testUser, user, apiKeyHeaders } = await setup();
-		const enrollment = await auth.api.enableTwoFactor({
-			body: {
-				password: testUser.password,
-			},
-			headers: apiKeyHeaders,
-		});
 		assert(enrollment.method === "totp");
 		const secret = new URL(enrollment.totpURI).searchParams.get("secret")!;
-		const code = await createOTP(base32.decode(secret)).totp();
-
+		const context = await auth.$context;
+		const before = await context.internalAdapter.listSessions(user.id);
 		await expect(
-			auth.api.verifyTOTP({
-				body: {
-					code,
-				},
+			auth.api.getSession({
 				headers: apiKeyHeaders,
 			}),
 		).resolves.toMatchObject({
@@ -108,35 +120,27 @@ describe("API-key sessions on session routes", () => {
 			},
 		});
 
-		const context = await auth.$context;
-		const stored = await context.internalAdapter.findUserById(user.id);
-		expect(stored).toMatchObject({
-			twoFactorEnabled: true,
-		});
-	});
-
-	it("replaces the phone number", async () => {
-		const { auth, user, apiKeyHeaders, readOTP } = await setup();
-		const number = "+15555550123";
-		await auth.api.sendPhoneNumberOTP({
+		await expect(
+			auth.api.verifyTOTP({
+				body: {
+					code: await createOTP(base32.decode(secret)).totp(),
+				},
+				headers: apiKeyHeaders,
+			}),
+		).rejects.toMatchObject({
+			status: "UNAUTHORIZED",
 			body: {
-				phoneNumber: number,
+				code: TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE.code,
 			},
 		});
 
-		await auth.api.verifyPhoneNumber({
-			body: {
-				phoneNumber: number,
-				code: readOTP(),
-				updatePhoneNumber: true,
-			},
-			headers: apiKeyHeaders,
-		});
-
-		const context = await auth.$context;
+		const after = await context.internalAdapter.listSessions(user.id);
+		expect(after.map((session) => session.token)).toEqual(
+			before.map((session) => session.token),
+		);
 		const stored = await context.internalAdapter.findUserById(user.id);
 		expect(stored).toMatchObject({
-			phoneNumber: number,
+			twoFactorEnabled: false,
 		});
 	});
 });

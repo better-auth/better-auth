@@ -6,6 +6,23 @@ import {
 	validateAuthorizationCode,
 } from "../oauth2";
 import { createPlaceholderEmail } from "../utils/email";
+import { appendQueryParams } from "../utils/url";
+
+interface TwitterUrlEntity {
+	start: number;
+	end: number;
+	url: string;
+	expanded_url?: string | null;
+	display_url?: string | null;
+	unwound_url?: string | null;
+	title?: string | null;
+	description?: string | null;
+	status?: number | null;
+	media_key?: string | null;
+	images?:
+		| { url?: string | null; width?: number | null; height?: number | null }[]
+		| null;
+}
 
 export interface TwitterProfile {
 	data: {
@@ -24,67 +41,64 @@ export interface TwitterProfile {
 		 * The location specified in the user's profile, if the user provided one.
 		 * As this is a freeform value, it may not indicate a valid location, but it may be fuzzily evaluated when performing searches with location queries.
 		 *
-		 * To return this field, add `user.fields=location` in the authorization request's query parameter.
+		 * To return this field, add `user.fields=location` in the `/2/users/me` query parameters of a custom `getUserInfo` request.
 		 */
 		location?: string | undefined;
 		/**
 		 * This object and its children fields contain details about text that has a special meaning in the user's description.
 		 *
-		 *To return this field, add `user.fields=entities` in the authorization request's query parameter.
+		 * To return this field, add `user.fields=entities` in the `/2/users/me` query parameters of a custom `getUserInfo` request.
 		 */
 		entities?:
 			| {
 					/** Contains details about the user's profile website. */
-					url: {
+					url?: {
 						/** Contains details about the user's profile website. */
-						urls: Array<{
-							/** The start position (zero-based) of the recognized user's profile website. All start indices are inclusive. */
-							start: number;
-							/** The end position (zero-based) of the recognized user's profile website. This end index is exclusive. */
-							end: number;
-							/** The URL in the format entered by the user. */
-							url: string;
-							/** The fully resolved URL. */
-							expanded_url: string;
-							/** The URL as displayed in the user's profile. */
-							display_url: string;
-						}>;
-					};
+						urls?: TwitterUrlEntity[] | null;
+					} | null;
 					/** Contains details about URLs, Hashtags, Cashtags, or mentions located within a user's description. */
-					description: {
-						hashtags: Array<{
+					description?: {
+						cashtags?: { start: number; end: number; tag: string }[] | null;
+						mentions?:
+							| {
+									start: number;
+									end: number;
+									username: string;
+									id?: string | null;
+							  }[]
+							| null;
+						urls?: TwitterUrlEntity[] | null;
+						hashtags?: Array<{
 							start: number;
 							end: number;
 							tag: string;
-						}>;
-					};
+						}> | null;
+					} | null;
 			  }
 			| undefined;
 		/**
 		 * Indicate if this user is a verified Twitter user.
 		 *
-		 * To return this field, add `user.fields=verified` in the authorization request's query parameter.
+		 * To return this field, add `user.fields=verified` in the `/2/users/me` query parameters of a custom `getUserInfo` request.
 		 */
 		verified?: boolean | undefined;
 		/**
 		 * The text of this user's profile description (also known as bio), if the user provided one.
 		 *
-		 * To return this field, add `user.fields=description` in the authorization request's query parameter.
+		 * To return this field, add `user.fields=description` in the `/2/users/me` query parameters of a custom `getUserInfo` request.
 		 */
 		description?: string | undefined;
 		/**
 		 * The URL specified in the user's profile, if present.
 		 *
-		 * To return this field, add `user.fields=url` in the authorization request's query parameter.
+		 * To return this field, add `user.fields=url` in the `/2/users/me` query parameters of a custom `getUserInfo` request.
 		 */
 		url?: string | undefined;
 		/** The URL to the profile image for this user, as shown on the user's profile. */
 		profile_image_url?: string | undefined;
 		protected?: boolean | undefined;
 		/**
-		 * Unique identifier of this user's pinned Tweet.
-		 *
-		 *  You can obtain the expanded object in `includes.tweets` by adding `expansions=pinned_tweet_id` in the authorization request's query parameter.
+		 * The identifier of the user's pinned post.
 		 */
 		pinned_tweet_id?: string | undefined;
 		created_at?: string | undefined;
@@ -106,6 +120,8 @@ export interface TwitterOption extends ProviderOptions<TwitterProfile> {
 
 export const twitter = (options: TwitterOption) => {
 	const tokenEndpoint = "https://api.x.com/2/oauth2/token";
+	const userInfoEndpoint =
+		options.userInfoEndpoint ?? "https://api.x.com/2/users/me";
 	return {
 		id: "twitter",
 		name: "Twitter",
@@ -134,7 +150,7 @@ export const twitter = (options: TwitterOption) => {
 				authentication: "basic",
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 
@@ -149,7 +165,7 @@ export const twitter = (options: TwitterOption) => {
 							clientSecret: options.clientSecret,
 						},
 						authentication: "basic",
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -158,7 +174,10 @@ export const twitter = (options: TwitterOption) => {
 			}
 			const { data: profile, error: profileError } =
 				await betterFetch<TwitterProfile>(
-					"https://api.x.com/2/users/me?user.fields=profile_image_url",
+					appendQueryParams(
+						userInfoEndpoint,
+						new URLSearchParams({ "user.fields": "profile_image_url" }),
+					),
 					{
 						method: "GET",
 						headers: {
@@ -173,12 +192,18 @@ export const twitter = (options: TwitterOption) => {
 
 			const { data: emailData, error: emailError } = await betterFetch<{
 				data: { confirmed_email: string };
-			}>("https://api.x.com/2/users/me?user.fields=confirmed_email", {
-				method: "GET",
-				headers: {
-					Authorization: `Bearer ${token.accessToken}`,
+			}>(
+				appendQueryParams(
+					userInfoEndpoint,
+					new URLSearchParams({ "user.fields": "confirmed_email" }),
+				),
+				{
+					method: "GET",
+					headers: {
+						Authorization: `Bearer ${token.accessToken}`,
+					},
 				},
-			});
+			);
 			let emailVerified = false;
 			if (!emailError && emailData?.data?.confirmed_email) {
 				profile.data.email = emailData.data.confirmed_email;

@@ -1,13 +1,20 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api";
-import { isSessionOutsideStore } from "../../api/state/session-source";
-import { setSessionCookie } from "../../cookies";
+import { expireCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserInput } from "../../db";
 import { parseUserOutput } from "../../db/schema";
+import {
+	createOrFindVerification,
+	restoreVerification,
+} from "../../db/verification";
 import { HIDE_METADATA } from "../../utils";
 import { getDate } from "../../utils/date";
 import {
@@ -26,6 +33,76 @@ export type RequiredPhoneNumberOptions = PhoneNumberOptions & {
 	code: string;
 	createdAt: string;
 };
+
+const PHONE_CREDENTIAL_PROOF_COOKIE = "phone_credential_proof";
+const PHONE_CREDENTIAL_PROOF_PREFIX = "phone-credential-proof:";
+const PHONE_CREDENTIAL_PROOF_MAX_AGE = 300;
+
+function phoneCredentialProofCookie(
+	ctx: GenericEndpointContext,
+	maxAge = PHONE_CREDENTIAL_PROOF_MAX_AGE,
+) {
+	return ctx.context.createAuthCookie(PHONE_CREDENTIAL_PROOF_COOKIE, {
+		maxAge,
+	});
+}
+
+function phoneCredentialProofValue(userId: string, phoneNumber: string) {
+	return JSON.stringify({
+		userId,
+		phoneNumber,
+	});
+}
+
+async function issuePhoneCredentialProof(
+	ctx: GenericEndpointContext,
+	opts: RequiredPhoneNumberOptions,
+	userId: string,
+	phoneNumber: string,
+) {
+	const identifier = `${PHONE_CREDENTIAL_PROOF_PREFIX}${generateRandomString(32)}`;
+	const maxAge = Math.min(opts.expiresIn, PHONE_CREDENTIAL_PROOF_MAX_AGE);
+	const proof = await ctx.context.internalAdapter.createVerificationValue({
+		identifier,
+		value: phoneCredentialProofValue(userId, phoneNumber),
+		expiresAt: getDate(maxAge, "sec"),
+	});
+	if (!proof) return false;
+	const cookie = phoneCredentialProofCookie(ctx, maxAge);
+	await ctx.setSignedCookie(
+		cookie.name,
+		identifier,
+		ctx.context.secret,
+		cookie.attributes,
+	);
+	return true;
+}
+
+/**
+ * A phone OTP proves control of the number, not ownership of an account that
+ * stores it unverified. The caller must hold that account's session or a
+ * credential proof issued for it by phone sign-in.
+ */
+async function hasPendingPhoneOwnership(
+	ctx: GenericEndpointContext,
+	userId: string,
+	phoneNumber: string,
+) {
+	const session = await getAuthoritativeSessionFromCtx(ctx);
+	if (session) return session.user.id === userId;
+	const cookie = phoneCredentialProofCookie(ctx);
+	const identifier = await ctx.getSignedCookie(cookie.name, ctx.context.secret);
+	if (
+		typeof identifier !== "string" ||
+		!identifier.startsWith(PHONE_CREDENTIAL_PROOF_PREFIX)
+	) {
+		return false;
+	}
+	const proof =
+		await ctx.context.internalAdapter.consumeVerificationValue(identifier);
+	expireCookie(ctx, cookie);
+	return proof?.value === phoneCredentialProofValue(userId, phoneNumber);
+}
 
 const signInPhoneNumberBodySchema = z.object({
 	phoneNumber: z.string().meta({
@@ -125,31 +202,6 @@ export const signInPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 					PHONE_NUMBER_ERROR_CODES.INVALID_PHONE_NUMBER_OR_PASSWORD,
 				);
 			}
-			if (opts.requireVerification) {
-				if (!user.phoneNumberVerified) {
-					const otp = generateOTP(opts.otpLength);
-					await ctx.context.internalAdapter.createVerificationValue({
-						value: otp,
-						identifier: phoneNumberOTPIdentifier(phoneNumber),
-						expiresAt: getDate(opts.expiresIn, "sec"),
-					});
-					if (opts.sendOTP) {
-						await ctx.context.runInBackgroundOrAwait(
-							opts.sendOTP(
-								{
-									phoneNumber,
-									code: otp,
-								},
-								ctx,
-							),
-						);
-					}
-					throw APIError.from(
-						"UNAUTHORIZED",
-						PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_NOT_VERIFIED,
-					);
-				}
-			}
 			const credentialAccount =
 				await ctx.context.internalAdapter.findCredentialAccount(user.id);
 			if (!credentialAccount) {
@@ -176,6 +228,49 @@ export const signInPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 				throw APIError.from(
 					"UNAUTHORIZED",
 					PHONE_NUMBER_ERROR_CODES.INVALID_PHONE_NUMBER_OR_PASSWORD,
+				);
+			}
+			if (opts.requireVerification && !user.phoneNumberVerified) {
+				if (!opts.sendOTP) {
+					ctx.context.logger.warn("sendOTP not implemented");
+					throw APIError.from(
+						"NOT_IMPLEMENTED",
+						PHONE_NUMBER_ERROR_CODES.SEND_OTP_NOT_IMPLEMENTED,
+					);
+				}
+				const otp = await issuePhoneNumberOTP(
+					ctx,
+					opts,
+					phoneNumberOTPIdentifier(phoneNumber),
+				);
+				if (!otp) {
+					throw APIError.from(
+						"INTERNAL_SERVER_ERROR",
+						BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+					);
+				}
+				// Without the proof, the code could not verify this unverified
+				// number, so it is not sent.
+				if (
+					!(await issuePhoneCredentialProof(ctx, opts, user.id, phoneNumber))
+				) {
+					throw APIError.from(
+						"INTERNAL_SERVER_ERROR",
+						BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+					);
+				}
+				await ctx.context.runInBackgroundOrAwait(
+					opts.sendOTP(
+						{
+							phoneNumber,
+							code: otp,
+						},
+						ctx,
+					),
+				);
+				throw APIError.from(
+					"UNAUTHORIZED",
+					PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_NOT_VERIFIED,
 				);
 			}
 			const session = await ctx.context.internalAdapter.createSession(
@@ -286,12 +381,17 @@ export const sendPhoneNumberOTP = (opts: RequiredPhoneNumberOptions) =>
 				}
 			}
 
-			const code = generateOTP(opts.otpLength);
-			await ctx.context.internalAdapter.createVerificationValue({
-				value: `${code}:0`,
-				identifier: phoneNumberOTPIdentifier(ctx.body.phoneNumber),
-				expiresAt: getDate(opts.expiresIn, "sec"),
-			});
+			const code = await issuePhoneNumberOTP(
+				ctx,
+				opts,
+				phoneNumberOTPIdentifier(ctx.body.phoneNumber),
+			);
+			if (!code) {
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+				);
+			}
 			const sendOTPResult = opts.sendOTP(
 				{
 					phoneNumber: ctx.body.phoneNumber,
@@ -541,20 +641,14 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 
 			if (ctx.body.updatePhoneNumber) {
 				// Replacing the number changes a sign-in method, so a session revoked
-				// in the store must not pass on its cookie cache alone. A session
-				// built from an API key has no store row; the key is verified on
-				// every request instead.
-				const requestSession = ctx.context.session;
-				const session =
-					requestSession &&
-					(await isSessionOutsideStore(requestSession.session.token))
-						? requestSession
-						: await getAuthoritativeSessionFromCtx(ctx);
+				// in the store must not pass on its cookie cache alone.
+				const session = await getAuthoritativeSessionFromCtx(ctx);
 				if (!session) {
 					throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.USER_NOT_FOUND);
 				}
-				const existingUser =
-					await ctx.context.adapter.findMany<UserWithPhoneNumber>({
+				const user = await runWithTransaction(ctx.context.adapter, async () => {
+					const adapter = await getCurrentAdapter(ctx.context.adapter);
+					const existingUser = await adapter.findMany<UserWithPhoneNumber>({
 						model: "user",
 						where: [
 							{
@@ -563,26 +657,53 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 							},
 						],
 					});
-				if (existingUser.length) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_EXIST,
-					);
-				}
-				const user =
-					await ctx.context.internalAdapter.updateUser<UserWithPhoneNumber>(
-						session.user.id,
-						{
-							[opts.phoneNumber]: ctx.body.phoneNumber,
-							[opts.phoneNumberVerified]: true,
-						},
-					);
-				if (!user) {
-					throw APIError.from(
-						"INTERNAL_SERVER_ERROR",
-						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-					);
-				}
+					if (existingUser.some((existing) => existing.phoneNumberVerified)) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_EXIST,
+						);
+					}
+					// An unverified number is only a claim, so it yields to the caller who
+					// proved the number with an OTP. The guard on the number keeps a
+					// claimant that has since moved to another number untouched.
+					for (const claimant of existingUser) {
+						if (claimant.id === session.user.id) continue;
+						await adapter.updateMany({
+							model: "user",
+							where: [
+								{
+									field: "id",
+									value: claimant.id,
+								},
+								{
+									field: opts.phoneNumber,
+									value: ctx.body.phoneNumber,
+								},
+							],
+							update: {
+								[opts.phoneNumber]: null,
+								[opts.phoneNumberVerified]: false,
+							},
+						});
+					}
+					const updated =
+						await ctx.context.internalAdapter.updateUser<UserWithPhoneNumber>(
+							session.user.id,
+							{
+								[opts.phoneNumber]: ctx.body.phoneNumber,
+								[opts.phoneNumberVerified]: true,
+							},
+						);
+					// A vetoing update hook returns null; throw inside the transaction so
+					// the claimant keeps the number.
+					if (!updated) {
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
+						);
+					}
+					return updated;
+				});
 				await opts?.callbackOnVerification?.(
 					{
 						phoneNumber: ctx.body.phoneNumber,
@@ -606,6 +727,12 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 					},
 				],
 			});
+			if (!user && !opts.signUpOnVerification) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_NOT_EXIST,
+				);
+			}
 			if (!user) {
 				if (opts?.signUpOnVerification) {
 					const {
@@ -643,6 +770,19 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 					}
 				}
 			} else {
+				if (!user.phoneNumberVerified) {
+					const ownsPendingPhone = await hasPendingPhoneOwnership(
+						ctx,
+						user.id,
+						ctx.body.phoneNumber,
+					);
+					if (!ownsPendingPhone) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_PENDING_VERIFICATION,
+						);
+					}
+				}
 				user =
 					await ctx.context.internalAdapter.updateUser<UserWithPhoneNumber>(
 						user.id,
@@ -744,15 +884,20 @@ export const requestPasswordResetPhoneNumber = (
 					},
 				],
 			});
-			const code = generateOTP(opts.otpLength);
-			await ctx.context.internalAdapter.createVerificationValue({
-				value: `${code}:0`,
-				identifier: phoneNumberResetIdentifier(ctx.body.phoneNumber),
-				expiresAt: getDate(opts.expiresIn, "sec"),
-			});
-			// Answer the same for a missing number and, with requireVerification, an
-			// unverified one, so the response does not reveal either.
-			if (!user || (opts.requireVerification && !user.phoneNumberVerified)) {
+			const code = await issuePhoneNumberOTP(
+				ctx,
+				opts,
+				phoneNumberResetIdentifier(ctx.body.phoneNumber),
+			);
+			// Answer the same for a missing or unverified number, so the response
+			// does not reveal either.
+			if (!user?.phoneNumberVerified) {
+				return ctx.json({
+					status: true,
+				});
+			}
+			// A vetoed code is not sent, and the reply does not reveal the account.
+			if (!code) {
 				return ctx.json({
 					status: true,
 				});
@@ -862,7 +1007,7 @@ export const resetPasswordPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 				);
 			}
 			// An unverified number does not prove the account is the caller's.
-			if (opts.requireVerification && !user.phoneNumberVerified) {
+			if (!user.phoneNumberVerified) {
 				throw APIError.from(
 					"BAD_REQUEST",
 					PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_PENDING_VERIFICATION,
@@ -905,10 +1050,10 @@ export const resetPasswordPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
  * Consuming the row is the race gate: the first concurrent caller wins the
  * row, every racer behind it gets `null` and is rejected, so the same code can
  * never satisfy two simultaneous verifications. On a wrong code that is still
- * within the attempt budget, the row is recreated with the same value and
- * expiry and an incremented attempt counter. Once the budget is exhausted the
- * row is not recreated. With `"restore"`, a correct code is written back
- * unchanged so a follow-up call can spend it.
+ * within the attempt budget, the row is recreated with the same value, expiry
+ * and creation time and an incremented attempt counter. Once the budget is
+ * exhausted the row is not recreated. With `"restore"`, a correct code is
+ * written back unchanged so a follow-up call can spend it.
  */
 async function verifyPhoneNumberOTP(
 	ctx: GenericEndpointContext,
@@ -922,27 +1067,12 @@ async function verifyPhoneNumberOTP(
 	if (!existing) {
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_NOT_FOUND);
 	}
+	// Do not delete here: a code issued after this read would go with it.
 	if (existing.expiresAt < new Date()) {
-		await ctx.context.internalAdapter.deleteVerificationByIdentifier(
-			identifier,
-		);
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_EXPIRED);
 	}
 
 	const allowedAttempts = opts?.allowedAttempts ?? 3;
-	const peekedAttempts = parseVerificationAttempts(
-		existing.value.split(":")[1],
-	);
-	if (peekedAttempts >= allowedAttempts) {
-		await ctx.context.internalAdapter.deleteVerificationByIdentifier(
-			identifier,
-		);
-		throw APIError.from(
-			"FORBIDDEN",
-			PHONE_NUMBER_ERROR_CODES.TOO_MANY_ATTEMPTS,
-		);
-	}
-
 	const consumed =
 		await ctx.context.internalAdapter.consumeVerificationValue(identifier);
 	if (!consumed) {
@@ -957,34 +1087,66 @@ async function verifyPhoneNumberOTP(
 			PHONE_NUMBER_ERROR_CODES.TOO_MANY_ATTEMPTS,
 		);
 	}
-	if (otpValue !== providedCode) {
-		await ctx.context.internalAdapter.createVerificationValue({
-			value: `${otpValue}:${attempts + 1}`,
+	// A code issued while this one was being checked replaces it, so the
+	// write-back yields to it instead of reviving the old code.
+	const writeBack = (value: string) =>
+		restoreVerification(ctx, {
+			value,
 			identifier,
 			expiresAt: consumed.expiresAt,
+			createdAt: consumed.createdAt,
 		});
+	if (otpValue !== providedCode) {
+		await writeBack(`${otpValue}:${attempts + 1}`);
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
 	if (successDisposition === "consume") return;
 
-	// A code issued while this one was being checked replaces it, so writing
-	// the old code back would revive it over the new one.
-	const replacement =
-		await ctx.context.internalAdapter.findVerificationValue(identifier);
-	if (replacement) {
-		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
-	}
-	const restored = await ctx.context.internalAdapter.createVerificationValue({
-		value: consumed.value,
-		identifier,
-		expiresAt: consumed.expiresAt,
-	});
+	const restored = await writeBack(consumed.value);
 	// A verification.create.before hook can veto the restore by returning false.
 	if (!restored) {
 		throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
 			message: "Unable to complete OTP verification",
 		});
 	}
+	if (restored.value !== consumed.value) {
+		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
+	}
+}
+
+async function issuePhoneNumberOTP(
+	ctx: GenericEndpointContext,
+	opts: RequiredPhoneNumberOptions,
+	identifier: string,
+) {
+	const code = generateOTP(opts.otpLength);
+	const verification = {
+		value: `${code}:0`,
+		identifier,
+		expiresAt: getDate(opts.expiresIn, "sec"),
+	};
+	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
+	const stored = await createOrFindVerification(ctx, verification);
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) return null;
+	if (stored.value === verification.value) return code;
+
+	const [storedCode, attempts] = stored.value.split(":");
+	const reusable =
+		stored.expiresAt >= new Date() &&
+		parseVerificationAttempts(attempts) < (opts.allowedAttempts ?? 3);
+	if (reusable && storedCode) return storedCode;
+	const replaced =
+		await ctx.context.internalAdapter.updateVerificationByIdentifier(
+			identifier,
+			{
+				value: verification.value,
+				expiresAt: verification.expiresAt,
+				createdAt: new Date(),
+			},
+		);
+	// A verification.update.before hook can veto the replacement by returning false.
+	return replaced ? code : null;
 }
 
 function parseVerificationAttempts(value: string | undefined) {

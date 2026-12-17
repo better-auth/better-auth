@@ -31,8 +31,10 @@ export type {
 	AccessTokenAuthorizationScheme,
 	DpopBindingError,
 	DpopBindingErrorCode,
+	DpopNonceOptions,
 	DpopProofError,
 	DpopProofErrorCode,
+	DpopReplayAuthContext,
 	DpopReplayReservation,
 	DpopReplayReservations,
 	DpopReplayStore,
@@ -44,10 +46,12 @@ export type {
 export {
 	BEARER_AUTHORIZATION_SCHEME,
 	createDpopBindingError,
+	createDpopNonce,
 	createDpopProofError,
 	createDpopReplayStore,
 	createInMemoryDpopReplayStore,
 	DPOP_AUTHORIZATION_SCHEME,
+	DPOP_NONCE_HEADER,
 	DPOP_PROOF_TYPE,
 	DPOP_SIGNING_ALGORITHMS,
 	deriveDpopAth,
@@ -73,6 +77,7 @@ export type {
 	OAuthRefreshContext,
 	ProviderOptions,
 } from "./oauth-provider";
+export { pushAuthorizationRequest } from "./pushed-authorization-request";
 export {
 	refreshAccessToken,
 	refreshAccessTokenRequest,
@@ -83,6 +88,7 @@ export type {
 	TokenEndpointRequestContext,
 	TokenEndpointRequestHook,
 	TokenEndpointSecretAuthentication,
+	TokenEndpointType,
 } from "./token-endpoint-auth";
 export {
 	applyDefaultAccessTokenExpiry,

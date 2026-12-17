@@ -10,7 +10,7 @@ export interface KickProfile {
 	/**
 	 * The user id of the user
 	 */
-	user_id: string;
+	user_id: number;
 	/**
 	 * The name of the user
 	 */
@@ -61,7 +61,8 @@ export const kick = (options: KickOptions) => {
 				code,
 				redirectURI,
 				options,
-				tokenEndpoint: "https://id.kick.com/oauth/token",
+				tokenEndpoint:
+					options.tokenEndpoint ?? "https://id.kick.com/oauth/token",
 				codeVerifier,
 			});
 		},
@@ -74,7 +75,8 @@ export const kick = (options: KickOptions) => {
 							clientId: options.clientId,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint: "https://id.kick.com/oauth/token",
+						tokenEndpoint:
+							options.tokenEndpoint ?? "https://id.kick.com/oauth/token",
 					});
 				},
 		async getUserInfo(token) {
@@ -84,7 +86,7 @@ export const kick = (options: KickOptions) => {
 
 			const { data, error } = await betterFetch<{
 				data: KickProfile[];
-			}>("https://api.kick.com/public/v1/users", {
+			}>(options.userInfoEndpoint ?? "https://api.kick.com/public/v1/users", {
 				method: "GET",
 				headers: {
 					Authorization: `Bearer ${token.accessToken}`,

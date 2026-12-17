@@ -44,6 +44,33 @@ describe("createMcpProtectedRequestHandler", () => {
 		);
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3.1
+	 */
+	it("answers an unsupported authorization scheme with a Bearer challenge and no error code", async () => {
+		const actual =
+			await vi.importActual<typeof import("better-auth/oauth2")>(
+				"better-auth/oauth2",
+			);
+		verifyAccessTokenRequest.mockImplementation(
+			actual.verifyAccessTokenRequest,
+		);
+
+		const response = await createMcpProtectedRequestHandler(
+			protectedRequestOptions,
+			async () => new Response("unreachable"),
+		)(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "Basic dXNlcjpwYXNz" },
+			}),
+		);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toBe(
+			'Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", DPoP resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", algs="EdDSA ES256 ES512 PS256 RS256"',
+		);
+	});
+
 	it("forwards flat JWT verification and challenge options", async () => {
 		verifyAccessTokenRequest.mockRejectedValue(
 			new APIError("UNAUTHORIZED", {
@@ -90,6 +117,7 @@ describe("createMcpProtectedRequestHandler", () => {
 		)(request());
 
 		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toMatch(/^Bearer /);
 		expect(response.headers.get("Access-Control-Expose-Headers")).toBe(
 			"WWW-Authenticate",
 		);
@@ -117,7 +145,7 @@ describe("createMcpProtectedRequestHandler", () => {
 
 		expect(response.status).toBe(401);
 		expect(response.headers.get("WWW-Authenticate")).toBe(
-			'DPoP error="invalid_token", error_description="token expired", algs="ES256"',
+			'DPoP error="invalid_token", error_description="token expired", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", algs="ES256"',
 		);
 	});
 
@@ -209,7 +237,7 @@ describe("createMcpProtectedRequestHandler", () => {
 
 		expect(response.status).toBe(403);
 		expect(response.headers.get("WWW-Authenticate")).toBe(
-			'DPoP error="insufficient_scope", scope="mcp:admin", error_description="access token is missing required scope: mcp:admin", algs="ES256"',
+			'DPoP error="insufficient_scope", scope="mcp:admin", error_description="access token is missing required scope: mcp:admin", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", algs="ES256"',
 		);
 	});
 

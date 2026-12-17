@@ -1,12 +1,16 @@
 import type { Awaitable } from "@better-auth/core";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
 import { createResourceServerChallenge } from "@better-auth/oauth-provider";
+import { withExposedHeaders } from "@better-auth/oauth-provider/internal";
 import type {
 	DpopReplayStore,
 	VerifyAccessTokenOptions,
 	VerifyAccessTokenRequestOptions,
 } from "better-auth/oauth2";
 import {
+	createDpopNonce,
+	DPOP_NONCE_HEADER,
+	getDpopJktFromPayload,
 	isInsufficientScopeError,
 	requestToResourceInput,
 	verifyAccessTokenRequest,
@@ -56,11 +60,18 @@ export interface McpProtectedRequestHandlerOptions {
 		 * proofs in, so it defaults to a process-local in-memory store. That is
 		 * safe only for a single long-lived instance. For multiple instances or
 		 * serverless, pass a shared store, such as
-		 * `createDpopReplayStore((await auth.$context).internalAdapter)` from
-		 * `better-auth/oauth2`. With secondary storage, that store also needs
-		 * `verification.storeInDatabase: true`, or every DPoP request fails.
+		 * `createDpopReplayStore(await auth.$context)` from `better-auth/oauth2`.
 		 */
 		replayStore?: DpopReplayStore;
+		/**
+		 * Require server-provided nonces in DPoP proofs (RFC 9449 §9). A proof
+		 * without a current nonce gets a `401` `use_dpop_nonce` challenge with a
+		 * fresh `DPoP-Nonce`, and successful DPoP responses carry the next one.
+		 * Responses that carry a nonce are marked `Cache-Control: no-store`. Use
+		 * the authorization server's secret to accept the nonces it issues, such
+		 * as when the MCP server shares its origin.
+		 */
+		nonce?: NonNullable<VerifyAccessTokenRequestOptions["dpop"]>["nonce"];
 	};
 }
 
@@ -99,6 +110,33 @@ export function validateMcpResource(resource: unknown): string {
 		);
 	}
 	return resource;
+}
+
+/**
+ * Returns `response` with the next DPoP nonce (RFC 9449 §8.2). The response
+ * gets `Cache-Control: no-store`, overriding the handler's policy, because a
+ * cached copy would hand clients the nonce after it expires. The headers are copied
+ * because a handler's `Response` may have immutable headers.
+ */
+async function withNextDpopNonce(
+	response: Response,
+	secret: string,
+): Promise<Response> {
+	const headers = new Headers(response.headers);
+	headers.set("Cache-Control", "no-store");
+	headers.set(DPOP_NONCE_HEADER, await createDpopNonce({ secret }));
+	headers.set(
+		"Access-Control-Expose-Headers",
+		withExposedHeaders(
+			headers.get("access-control-expose-headers"),
+			DPOP_NONCE_HEADER,
+		),
+	);
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
 }
 
 function toChallengeResponse(
@@ -145,8 +183,14 @@ export const createMcpProtectedRequestHandler = (
  * @internal
  */
 export const createProtectedRequestHandler = (
-	options: McpProtectedRequestHandlerOptions &
-		Pick<VerifyAccessTokenOptions, "jwksFetch" | "jwksCacheKey">,
+	options: Omit<McpProtectedRequestHandlerOptions, "issuer"> &
+		Pick<
+			VerifyAccessTokenOptions,
+			"jwksFetch" | "jwksCacheKey" | "introspect"
+		> & {
+			/** Expected issuer, or every issuer value accepted. */
+			issuer: string | string[];
+		},
 	handler: McpRequestHandler,
 ) => {
 	const resource = validateMcpResource(options.audience);
@@ -163,6 +207,7 @@ export const createProtectedRequestHandler = (
 		jwksUrl: options.jwksUrl,
 		jwksFetch: options.jwksFetch,
 		jwksCacheKey: options.jwksCacheKey,
+		introspect: options.introspect,
 		remoteVerify: options.remoteVerify,
 		requiredScopes: options.requiredScopes,
 		isScopeSatisfied: options.isScopeSatisfied,
@@ -181,8 +226,9 @@ export const createProtectedRequestHandler = (
 				request,
 			});
 		}
+		let response: Response;
 		try {
-			return await handler(request, accessTokenClaims);
+			response = await handler(request, accessTokenClaims);
 		} catch (error) {
 			if (isInsufficientScopeError(error)) {
 				return toChallengeResponse(error, resource, {
@@ -192,5 +238,9 @@ export const createProtectedRequestHandler = (
 			}
 			throw error;
 		}
+		const nonce = options.dpop?.nonce;
+		return nonce?.required && getDpopJktFromPayload(accessTokenClaims)
+			? withNextDpopNonce(response, nonce.secret)
+			: response;
 	};
 };

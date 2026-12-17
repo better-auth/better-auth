@@ -27,6 +27,7 @@ import { inferAdditionalFields } from "../additional-fields/client";
 import { jwt } from ".";
 import { jwtClient } from "./client";
 import { createCookieCacheSigner } from "./cookie-cache";
+import { signJWT } from "./sign";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
 
@@ -268,13 +269,18 @@ describe("jwt", async () => {
 				alg: "ES512",
 			},
 		},
+		/**
+		 * `n` lengths are the base64url form of a 3072-bit modulus.
+		 *
+		 * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+		 */
 		{
 			keyPairConfig: {
 				alg: "PS256",
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "PS256",
 			},
 		},
@@ -284,7 +290,7 @@ describe("jwt", async () => {
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "RS256",
 			},
 		},
@@ -1115,6 +1121,39 @@ describe("jwt - signing algorithm comes from the key", async () => {
 	});
 });
 
+describe("jwt - JWKS output", async () => {
+	it("publishes RSA keys without the configured crv", async () => {
+		const options = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
+				keyPairConfigs: [{ alg: "RS256" }],
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(options)],
+		});
+		const ctx = { context: await auth.$context } as GenericEndpointContext;
+		await auth.api.signJWT({ body: { payload: { sub: "u1" } } });
+		await signJWT(ctx, {
+			options,
+			payload: { sub: "u1" },
+			signingAlgorithm: "RS256",
+		});
+
+		const jwks = await auth.api.getJwks();
+		const rsaKey = jwks.keys.find((key) => key.kty === "RSA");
+		expect(rsaKey).toMatchObject({ alg: "RS256" });
+		expect(rsaKey).not.toHaveProperty("crv");
+		expect(jwks.keys.find((key) => key.kty === "OKP")).toMatchObject({
+			alg: "EdDSA",
+			crv: "Ed25519",
+		});
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc8725.html#section-3.9
+ */
 describe("jwt - unresolved issuer and audience", async () => {
 	const warn = vi.fn();
 	const { auth } = await getTestInstance({
@@ -1145,18 +1184,163 @@ describe("jwt - unresolved issuer and audience", async () => {
 		});
 	});
 
-	it("warns when it accepts a token without checking its issuer or audience", async () => {
+	it("rejects a token when it has no issuer or audience to check", async () => {
 		const { token } = await auth.api.signJWT({
 			body: {
 				payload: { sub: "u1", iss: "https://other.example", aud: "other" },
 			},
 		});
 
-		await expect(
-			auth.api.verifyJWT({ body: { token } }),
-		).resolves.toMatchObject({ payload: { sub: "u1", aud: "other" } });
+		await expect(auth.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
 		expect(warn).toHaveBeenCalledWith(
-			expect.stringContaining("verifying a JWT without checking its issuer"),
+			expect.stringContaining(
+				"JWT verification requires both an issuer and an audience",
+			),
 		);
 	});
+
+	it("checks the verification settings before loading keys", async () => {
+		const getJwks = vi.fn(async () => []);
+		const { auth: verifier } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ adapter: { getJwks } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: {
+				payload: { sub: "u1", iss: "https://issuer.example", aud: "api" },
+			},
+		});
+
+		await expect(verifier.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
+		expect(getJwks).not.toHaveBeenCalled();
+	});
+
+	it("rejects a token when only the issuer is given", async () => {
+		const issuer = "https://issuer.example";
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1", iss: issuer, aud: "other" } },
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token, issuer } }),
+		).resolves.toEqual({ payload: null });
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining(
+				"JWT verification requires both an issuer and an audience",
+			),
+		);
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc8725.html#section-3.9
+ */
+describe("jwt - issuer and audience without a static base URL", async () => {
+	it("rejects a token when only the audience is configured", async () => {
+		const { auth } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ jwt: { audience: "backend" } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1", iss: "https://issuer.example" } },
+		});
+		await expect(auth.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
+	});
+
+	it("verifies a token against the configured issuer and audience", async () => {
+		const issuer = "https://issuer.example";
+		const audience = "https://api.example";
+		const { auth } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ jwt: { issuer, audience } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		const { token: otherAudience } = await auth.api.signJWT({
+			body: { payload: { sub: "u1", aud: "https://other.example" } },
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({
+			payload: { sub: "u1", iss: issuer, aud: audience },
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token: otherAudience } }),
+		).resolves.toEqual({ payload: null });
+	});
+
+	it("verifies a token against the base URL resolved for the request", async () => {
+		const { auth } = await getTestInstance({
+			baseURL: { allowedHosts: ["app.example.com"], protocol: "https" },
+			plugins: [jwt()],
+		});
+		const headers = new Headers({ host: "app.example.com" });
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+			headers,
+		});
+
+		await expect(auth.api.verifyJWT({ body: { token } })).rejects.toMatchObject(
+			{
+				status: "INTERNAL_SERVER_ERROR",
+				body: {
+					message: expect.stringContaining(
+						"Dynamic baseURL could not be resolved",
+					),
+				},
+			},
+		);
+		await expect(
+			auth.api.verifyJWT({ body: { token }, headers }),
+		).resolves.toMatchObject({
+			payload: {
+				sub: "u1",
+				iss: "https://app.example.com",
+				aud: "https://app.example.com",
+			},
+		});
+	});
+
+	it("uses the dynamic base URL fallback for calls without headers", async () => {
+		const fallback = "https://app.example.com";
+		const { auth } = await getTestInstance({
+			baseURL: { allowedHosts: ["app.example.com"], fallback },
+			plugins: [jwt()],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({
+			payload: { sub: "u1", iss: fallback, aud: fallback },
+		});
+	});
+});
+
+/**
+ * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+ */
+it.each<[JWKOptions, number]>([
+	[{ alg: "RS256" }, 3072],
+	[{ alg: "PS256", modulusLength: undefined }, 3072],
+	[{ alg: "RS256", modulusLength: 2048 }, 2048],
+])("generates %o with a %i-bit modulus", async (keyPairConfig, bits) => {
+	const { publicWebKey } = await generateExportedKeyPair({
+		jwks: {
+			keyPairConfig,
+		},
+	});
+	expect(Buffer.from(publicWebKey.n ?? "", "base64url").byteLength * 8).toBe(
+		bits,
+	);
 });

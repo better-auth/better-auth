@@ -22,6 +22,7 @@
     "oauth-provider",
     "mcp",
     "device-authorization",
+    "ciba",
     "cimd",
     "---Enterprise---",
     "sso",

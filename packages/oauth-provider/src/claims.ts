@@ -4,6 +4,7 @@ import type { User } from "better-auth/types";
 import { collectExtensionAccessTokenClaims } from "./extensions";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import type { GrantType } from "./types/oauth";
+import { ENCRYPTED_SUBJECTS_CLAIM } from "./utils";
 
 /**
  * Claim names the authorization server owns on a JWT access token, which no
@@ -11,9 +12,10 @@ import type { GrantType } from "./types/oauth";
  * contributor, or a resource row's `customClaims`) may override. The AS is the
  * only source of truth for issuer identity, subject, audience, lifetime, scope,
  * authentication context, the token's stable ID, and its sender-constraint
- * (`cnf`).
+ * (`cnf`), and its delegation chain (`act`).
  *
  * @see RFC 9068 §2.2 (registered access-token claims)
+ * @see RFC 8693 §4.1 (`act` — the token's actor chain)
  * @see RFC 7800 / RFC 9449 §6 (`cnf` confirmation — the token's bound key)
  */
 const RESERVED_ACCESS_TOKEN_CLAIMS = new Set([
@@ -29,6 +31,9 @@ const RESERVED_ACCESS_TOKEN_CLAIMS = new Set([
 	"acr",
 	"amr",
 	"cnf",
+	"act",
+	"reference_id",
+	ENCRYPTED_SUBJECTS_CLAIM,
 ]);
 
 /**
@@ -40,12 +45,18 @@ const RESERVED_ACCESS_TOKEN_CLAIMS = new Set([
  */
 function stripReservedClaims(
 	claims: Record<string, unknown> | null | undefined,
+	opts: OAuthOptions<Scope[]>,
 ): Record<string, unknown> {
 	if (!claims) return {};
+	// `grant_id` is AS-owned only when grants are revocable; otherwise it stays
+	// available to custom claims.
+	const isReserved = (key: string) =>
+		RESERVED_ACCESS_TOKEN_CLAIMS.has(key) ||
+		(key === "grant_id" && !!opts.revocableJwtAccessTokens);
 	const stripped: string[] = [];
 	const safe: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(claims)) {
-		if (RESERVED_ACCESS_TOKEN_CLAIMS.has(key)) {
+		if (isReserved(key)) {
 			stripped.push(key);
 			continue;
 		}
@@ -59,6 +70,50 @@ function stripReservedClaims(
 		);
 	}
 	return safe;
+}
+
+/**
+ * Returns the defined-valued entries of `claims`, dropping any key already
+ * present in `base` when given.
+ *
+ * An `undefined` value means the source did not supply the claim, so it never
+ * removes a claim from a lower-precedence source. The two-tier authority for
+ * the /userinfo response and the ID token:
+ * - Called WITH `base` (the provider's own claims): the additive rule for
+ *   third-party extension claims. A contributor may add new keys but never
+ *   replace a claim the provider already owns.
+ * - Called WITHOUT `base`: the deliberate first-party override path for the
+ *   operator's own `customUserInfoClaims` / `customIdTokenClaims`, which is
+ *   trusted to override identity claims (for example a formatted `name`). The
+ *   caller re-pins `sub` afterwards, so subject integrity holds either way
+ *   (OIDC Core §5.3.2: UserInfo `sub` MUST match the ID Token `sub`).
+ */
+export function pickClaims(
+	claims?: Record<string, unknown>,
+	base?: Record<string, unknown>,
+) {
+	const next: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(claims ?? {})) {
+		if (value === undefined) continue;
+		if (base && key in base) continue;
+		next[key] = value;
+	}
+	return next;
+}
+
+/**
+ * Per-issuance claims as stored on an opaque-token row: reserved names removed
+ * and values in the JSON form a signed JWT would carry, on every adapter.
+ */
+export function toStoredAccessTokenClaims(
+	claims: Record<string, unknown> | undefined,
+	opts: OAuthOptions<Scope[]>,
+): Record<string, unknown> | undefined {
+	if (!claims) return undefined;
+	const safe: Record<string, unknown> = JSON.parse(
+		JSON.stringify(stripReservedClaims(claims, opts)),
+	);
+	return Object.keys(safe).length > 0 ? safe : undefined;
 }
 
 /**
@@ -88,12 +143,14 @@ export interface AccessTokenClaimsInput {
 	/** Session the tokens are issued for; `undefined` at introspection. See {@link OAuthClaimExtensionInput.sessionId}. */
 	sessionId: string | undefined;
 	/**
-	 * Per-issuance claims a grant handler supplied via `accessTokenClaims`.
-	 * Available only at issuance; `undefined` at introspection.
+	 * Per-issuance claims a grant handler supplied via `accessTokenClaims`. At
+	 * introspection, the claims stored on the opaque-token row.
 	 */
 	perRequestClaims: Record<string, unknown> | undefined;
 	/** Per-resource `customClaims` from `resolveResourcePolicy` (raw, not yet stripped). */
 	resourcePolicyClaims: Record<string, unknown>;
+	/** See {@link OAuthClaimExtensionInput.grantId}. */
+	grantId?: string;
 }
 
 /**
@@ -105,7 +162,11 @@ export interface AccessTokenClaimsInput {
  *
  * Precedence, lowest to highest: extension contributors < per-issuance
  * `accessTokenClaims` < plugin `customAccessTokenClaims` < per-resource
- * `customClaims`. Reserved names are removed from the merged result.
+ * `customClaims`. An `undefined` value is not supplied (see {@link pickClaims}),
+ * and reserved names are removed from the merged result. The per-issuance
+ * `authorization_details` claim, which `issueTokens` sets from
+ * `authorizationDetails` and an opaque token stores, outranks every source,
+ * and an empty list removes the claim.
  *
  * Returns only the enriched claims; the caller stamps the AS-owned claims
  * (`iss`/`sub`/`aud`/`exp`/`iat`/`jti`/`client_id`/`scope`/...) itself, so they
@@ -127,6 +188,7 @@ export async function resolveAccessTokenClaims(
 		sessionId,
 		perRequestClaims,
 		resourcePolicyClaims,
+		grantId,
 	} = input;
 	const extensionClaims = await collectExtensionAccessTokenClaims(opts, {
 		ctx,
@@ -139,6 +201,7 @@ export async function resolveAccessTokenClaims(
 		sessionId,
 		resources,
 		metadata,
+		grantId,
 	});
 	const pluginClaims = opts.customAccessTokenClaims
 		? await opts.customAccessTokenClaims({
@@ -147,12 +210,26 @@ export async function resolveAccessTokenClaims(
 				resources,
 				referenceId,
 				metadata,
+				grantId,
 			})
 		: {};
-	return stripReservedClaims({
-		...extensionClaims,
-		...(perRequestClaims ?? {}),
-		...pluginClaims,
-		...resourcePolicyClaims,
-	});
+	const claims = stripReservedClaims(
+		{
+			...pickClaims(extensionClaims),
+			...pickClaims(perRequestClaims),
+			...pickClaims(pluginClaims),
+			...pickClaims(resourcePolicyClaims),
+		},
+		input.opts,
+	);
+	// RFC 9396 §9: details a grant issues are what the user approved, so a
+	// deployment hook cannot replace them, or add any when none apply.
+	const grantedDetails = perRequestClaims?.authorization_details;
+	if (grantedDetails !== undefined) {
+		claims.authorization_details =
+			Array.isArray(grantedDetails) && grantedDetails.length === 0
+				? undefined
+				: grantedDetails;
+	}
+	return claims;
 }

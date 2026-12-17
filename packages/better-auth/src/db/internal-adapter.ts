@@ -17,7 +17,11 @@ import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { encodeDeterministicId } from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
-import { APIError, BetterAuthError } from "@better-auth/core/error";
+import {
+	APIError,
+	BASE_ERROR_CODES,
+	BetterAuthError,
+} from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import { getIP } from "@better-auth/core/utils/ip";
 import { safeJSONParse } from "@better-auth/core/utils/json";
@@ -51,6 +55,8 @@ type ActiveSessionReference = {
 	readonly expiresAt: number;
 };
 
+const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
+
 export const createInternalAdapter = (
 	adapter: DBAdapter<BetterAuthOptions>,
 	ctx: {
@@ -64,6 +70,7 @@ export const createInternalAdapter = (
 	const options = ctx.options;
 	const secondaryStorage = options.secondaryStorage;
 	const verificationConsumeLocks = new Map<string, Promise<void>>();
+	let nextVerificationCleanupAt = 0;
 	const sessionExpiration = options.session?.expiresIn || 60 * 60 * 24 * 7; // 7 days
 	// With secondary storage, the database is the authoritative session store
 	// only when sessions are written to it and revoked rows are deleted.
@@ -254,14 +261,55 @@ export const createInternalAdapter = (
 		await queueAfterTransactionHook(
 			() => deleteCachedUserSessions(userId, references, revokedAt),
 			{
+				// Queued with onError so it runs after another hook fails, then rethrown.
 				onError(error) {
-					logger.error(
-						"Failed to delete committed user sessions from secondary storage",
-						error,
-					);
+					throw error;
 				},
 			},
 		);
+	}
+
+	async function findUser(userId: string) {
+		const currentAdapter = await getCurrentAdapter(adapter);
+		return currentAdapter.findOne<User>({
+			model: "user",
+			where: [
+				{
+					field: "id",
+					value: userId,
+				},
+			],
+		});
+	}
+
+	async function revokeCachedUserSessions(
+		userId: string,
+		sessionReferences: readonly ActiveSessionReference[],
+	) {
+		const currentSessionReferences = await getActiveSessionReferences(userId);
+		await queueCachedUserSessionDeletion(userId, [
+			...sessionReferences,
+			...currentSessionReferences,
+		]);
+	}
+
+	// Revoke before the delete.after hooks, which can throw.
+	async function deleteSessionRows(
+		userId: string,
+		onRowsDeleted: () => Promise<void>,
+	) {
+		await deleteManyWithHooks([{ field: "userId", value: userId }], "session", {
+			fn: async (where) => {
+				const currentAdapter = await getCurrentAdapter(adapter);
+				const deleted = await currentAdapter.deleteMany({
+					model: "session",
+					where,
+				});
+				await onRowsDeleted();
+				return deleted;
+			},
+			executeMainFn: false,
+		});
 	}
 
 	async function withVerificationConsumeLock<T>(
@@ -288,6 +336,40 @@ export const createInternalAdapter = (
 				verificationConsumeLocks.delete(key);
 			}
 		}
+	}
+
+	// Best-effort maintenance: a failed sweep must not fail the request it rides on.
+	// Deferred past the caller's transaction so its rows' after-delete hooks run
+	// here, inside the catch, not after the caller's commit. Readers either
+	// check `expiresAt` or, like revocation markers, treat any row they find as
+	// revoked, which fails closed. So the sweep only bounds table growth.
+	async function deleteExpiredVerifications(found?: Verification | null) {
+		if (options.verification?.disableCleanup) return;
+		const now = Date.now();
+		let where: Where[];
+		if (now >= nextVerificationCleanupAt) {
+			nextVerificationCleanupAt = now + VERIFICATION_CLEANUP_INTERVAL_MS;
+			where = [{ field: "expiresAt", value: new Date(now), operator: "lt" }];
+		} else if (found && new Date(found.expiresAt).getTime() < now) {
+			// Not every reader checks `expiresAt`, so a lookup that finds an
+			// expired row deletes every expired row of that identifier. The
+			// delete runs after the caller's transaction commits, so only a
+			// lookup inside that transaction can still see the row. The
+			// throttled sweep only bounds table growth.
+			where = [
+				{ field: "identifier", value: found.identifier },
+				{ field: "expiresAt", value: new Date(now), operator: "lt" },
+			];
+		} else {
+			return;
+		}
+		await queueAfterTransactionHook(async () => {
+			try {
+				await deleteManyWithHooks(where, "verification", undefined);
+			} catch (error) {
+				logger.error("Failed to delete expired verification values", error);
+			}
+		});
 	}
 
 	return {
@@ -513,42 +595,43 @@ export const createInternalAdapter = (
 		},
 		deleteUser: async (userId: string) => {
 			const sessionReferences = await getActiveSessionReferences(userId);
-			if (!secondaryStorage || options.session?.storeSessionInDatabase) {
-				await deleteManyWithHooks(
-					[
-						{
-							field: "userId",
-							value: userId,
-						},
-					],
-					"session",
-					undefined,
-				);
-			}
-			await deleteManyWithHooks(
-				[
-					{
-						field: "userId",
-						value: userId,
+			const revokeCachedSessions = () =>
+				revokeCachedUserSessions(userId, sessionReferences);
+			// One transaction, so a failed delete keeps the sessions and accounts.
+			await runWithTransaction(adapter, async () => {
+				// Revoke before the delete.after hooks, which can throw.
+				await deleteWithHooks([{ field: "id", value: userId }], "user", {
+					fn: async (where) => {
+						if (!secondaryStorage || options.session?.storeSessionInDatabase) {
+							await deleteSessionRows(userId, revokeCachedSessions);
+						}
+						await deleteManyWithHooks(
+							[
+								{
+									field: "userId",
+									value: userId,
+								},
+							],
+							"account",
+							undefined,
+						);
+						const currentAdapter = await getCurrentAdapter(adapter);
+						await currentAdapter.deleteMany({
+							model: "user",
+							where,
+						});
+						// A row-level policy or trigger can skip the delete without an error.
+						if (await findUser(userId)) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								BASE_ERROR_CODES.FAILED_TO_DELETE_USER,
+							);
+						}
+						await revokeCachedSessions();
 					},
-				],
-				"account",
-				undefined,
-			);
-
-			const deletedUser = await deleteWithHooks(
-				[
-					{
-						field: "id",
-						value: userId,
-					},
-				],
-				"user",
-				undefined,
-			);
-			if (deletedUser !== null) {
-				await queueCachedUserSessionDeletion(userId, sessionReferences);
-			}
+					executeMainFn: false,
+				});
+			});
 		},
 		createSession: async (
 			userId: string,
@@ -602,7 +685,7 @@ export const createInternalAdapter = (
 				userId,
 				token: generateId(32),
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
-				createdAt: new Date(),
+				createdAt: rest.createdAt ?? new Date(),
 				updatedAt: new Date(),
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
@@ -706,9 +789,11 @@ export const createInternalAdapter = (
 				if (sessionStringified) {
 					const s = safeJSONParse<{
 						session: Session;
-						user: User;
+						user: User | null;
 					}>(sessionStringified);
 					if (!s || (await isRevokedSession(s.session))) return null;
+					const user = s.user ?? (await findUser(s.session.userId));
+					if (!user) return null;
 					const parsedSession = parseSessionOutput(ctx.options, {
 						...s.session,
 						expiresAt: new Date(s.session.expiresAt),
@@ -716,9 +801,9 @@ export const createInternalAdapter = (
 						updatedAt: new Date(s.session.updatedAt),
 					});
 					const parsedUser = parseUserOutput(ctx.options, {
-						...s.user,
-						createdAt: new Date(s.user.createdAt),
-						updatedAt: new Date(s.user.updatedAt),
+						...user,
+						createdAt: new Date(user.createdAt),
+						updatedAt: new Date(user.updatedAt),
 					});
 					return {
 						session: parsedSession,
@@ -769,6 +854,11 @@ export const createInternalAdapter = (
 				{ session: Session; user: User }
 			>();
 			const missingTokens: string[] = [];
+			const cachedSessions: {
+				token: string;
+				session: Session;
+				user: User | null;
+			}[] = [];
 			const revokedBeforeByUser = new Map<string, number>();
 			if (secondaryStorage) {
 				for (const sessionToken of uniqueTokens) {
@@ -781,7 +871,7 @@ export const createInternalAdapter = (
 									: sessionStringified
 							) as {
 								session: Session;
-								user: User;
+								user: User | null;
 							};
 							if (
 								!s ||
@@ -792,21 +882,11 @@ export const createInternalAdapter = (
 							if (options?.onlyActiveSessions && expiresAt <= new Date()) {
 								continue;
 							}
-							const session = {
-								session: {
-									...s.session,
-									expiresAt: new Date(s.session.expiresAt),
-								},
-								user: {
-									...s.user,
-									createdAt: new Date(s.user.createdAt),
-									updatedAt: new Date(s.user.updatedAt),
-								},
-							} as {
-								session: Session;
-								user: User;
-							};
-							sessionsByToken.set(sessionToken, session);
+							cachedSessions.push({
+								token: sessionToken,
+								session: { ...s.session, expiresAt },
+								user: s.user,
+							});
 						} catch {
 							// Skip invalid/corrupt session data
 							continue;
@@ -815,6 +895,19 @@ export const createInternalAdapter = (
 						missingTokens.push(sessionToken);
 					}
 				}
+			}
+			// Outside the try, so a failed user read is not dropped as corrupt data.
+			for (const cached of cachedSessions) {
+				const user = cached.user ?? (await findUser(cached.session.userId));
+				if (!user) continue;
+				sessionsByToken.set(cached.token, {
+					session: cached.session,
+					user: {
+						...user,
+						createdAt: new Date(user.createdAt),
+						updatedAt: new Date(user.updatedAt),
+					},
+				});
 			}
 
 			const databaseTokens = secondaryStorage ? missingTokens : uniqueTokens;
@@ -1037,11 +1130,8 @@ export const createInternalAdapter = (
 			// active. The session index is read again at that point: a session
 			// created while delete.before hooks ran is missing from the first read,
 			// and its creation time can equal the cutoff.
-			const revokeCachedSessions = async () =>
-				queueCachedUserSessionDeletion(userId, [
-					...sessionReferences,
-					...(await getActiveSessionReferences(userId)),
-				]);
+			const revokeCachedSessions = () =>
+				revokeCachedUserSessions(userId, sessionReferences);
 			if (ctx.options.session?.preserveSessionInDatabase) {
 				await endPreservedSessions(
 					[{ field: "userId", value: userId }],
@@ -1049,20 +1139,7 @@ export const createInternalAdapter = (
 				);
 				return;
 			}
-			await deleteManyWithHooks(
-				[{ field: "userId", value: userId }],
-				"session",
-				{
-					fn: async (where) => {
-						const deleted = await (await getCurrentAdapter(adapter)).deleteMany(
-							{ model: "session", where },
-						);
-						await revokeCachedSessions();
-						return deleted;
-					},
-					executeMainFn: false,
-				},
-			);
+			await deleteSessionRows(userId, revokeCachedSessions);
 		},
 		deleteSessions: async (sessionTokens: string[]) => {
 			if (secondaryStorage) {
@@ -1159,16 +1236,7 @@ export const createInternalAdapter = (
 		},
 		findUserById: async (userId: string) => {
 			if (!userId) return null;
-			const user = await (await getCurrentAdapter(adapter)).findOne<User>({
-				model: "user",
-				where: [
-					{
-						field: "id",
-						value: userId,
-					},
-				],
-			});
-			return user;
+			return findUser(userId);
 		},
 		linkAccount: async (
 			account: Omit<Account, "id" | "createdAt" | "updatedAt"> &
@@ -1375,7 +1443,7 @@ export const createInternalAdapter = (
 						}
 					: undefined,
 			);
-			return verification as Verification;
+			return verification as Verification | null;
 		},
 		findVerificationValue: async (identifier: string) => {
 			const storageOption = getStorageOption(
@@ -1430,21 +1498,10 @@ export const createInternalAdapter = (
 				verification = await findByIdentifier(identifier);
 			}
 
-			if (!options.verification?.disableCleanup) {
-				await deleteManyWithHooks(
-					[
-						{
-							field: "expiresAt",
-							value: new Date(),
-							operator: "lt",
-						},
-					],
-					"verification",
-					undefined,
-				);
-			}
+			const found = (verification[0] as Verification | undefined) ?? null;
+			await deleteExpiredVerifications(found);
 
-			return (verification[0] as Verification) || null;
+			return found;
 		},
 		deleteVerificationByIdentifier: async (identifier: string) => {
 			const storageOption = getStorageOption(
@@ -1603,6 +1660,8 @@ export const createInternalAdapter = (
 						),
 					);
 				}
+				// Consume-only flows never call findVerificationValue, so sweep here too.
+				if (consumed) await deleteExpiredVerifications();
 			}
 
 			// Single expiry gate. A row past its `expiresAt` is treated as already
@@ -1642,6 +1701,12 @@ export const createInternalAdapter = (
 			value: string;
 			expiresAt: Date;
 		}): Promise<boolean> => {
+			if (secondaryStorage && !options.verification?.storeInDatabase) {
+				throw new BetterAuthError(
+					"reserveVerificationValue requires database-backed verification storage. Set verification.storeInDatabase to true for flows that reserve verification values.",
+				);
+			}
+
 			const reservationId = encodeDeterministicId(
 				new Uint8Array(
 					await createHash("SHA-256").digest(
@@ -1659,12 +1724,6 @@ export const createInternalAdapter = (
 				data.identifier,
 				storageOption,
 			);
-
-			if (secondaryStorage && !options.verification?.storeInDatabase) {
-				throw new BetterAuthError(
-					"reserveVerificationValue requires database-backed verification storage. Set verification.storeInDatabase to true for flows that reserve verification values.",
-				);
-			}
 
 			try {
 				await adapter.create({
@@ -1722,42 +1781,47 @@ export const createInternalAdapter = (
 				storageOption,
 			);
 
-			if (secondaryStorage) {
-				const cached = await secondaryStorage.get(
-					`verification:${storedIdentifier}`,
+			const cacheKey = `verification:${storedIdentifier}`;
+			const writeCache = async (update: Partial<Verification>) => {
+				const cached = secondaryStorage
+					? await secondaryStorage.get(cacheKey)
+					: null;
+				const parsed = cached ? safeJSONParse<Verification>(cached) : null;
+				if (!secondaryStorage || !parsed) return null;
+				const updated = { ...parsed, ...update };
+				const expiresAt = updated.expiresAt ?? parsed.expiresAt;
+				const ttl = getTTLSeconds(
+					expiresAt instanceof Date ? expiresAt : new Date(expiresAt),
 				);
-				if (cached) {
-					const parsed = safeJSONParse<Verification>(cached);
-					if (parsed) {
-						const updated = { ...parsed, ...data };
-						const expiresAt = updated.expiresAt ?? parsed.expiresAt;
-						const ttl = getTTLSeconds(
-							expiresAt instanceof Date ? expiresAt : new Date(expiresAt),
-						);
-						if (ttl > 0) {
-							await secondaryStorage.set(
-								`verification:${storedIdentifier}`,
-								JSON.stringify(updated),
-								ttl,
-							);
-						}
-						if (!options.verification?.storeInDatabase) {
-							return updated;
-						}
-					}
+				if (ttl > 0) {
+					await secondaryStorage.set(cacheKey, JSON.stringify(updated), ttl);
 				}
-			}
+				return updated;
+			};
 
-			if (!secondaryStorage || options.verification?.storeInDatabase) {
-				const verification = await updateWithHooks<Verification>(
+			if (secondaryStorage && !options.verification?.storeInDatabase) {
+				return updateWithHooks<Verification>(
 					data,
 					[{ field: "identifier", value: storedIdentifier }],
 					"verification",
-					undefined,
+					{ fn: writeCache },
 				);
-				return verification;
 			}
-			return data as Verification;
+			// The database decides whether the update happened, so the cached copy
+			// changes only after it does, and before after hooks read it.
+			return updateWithHooks<Verification>(
+				data,
+				[{ field: "identifier", value: storedIdentifier }],
+				"verification",
+				secondaryStorage
+					? {
+							executeMainFn: true,
+							async onUpdated(updated) {
+								await writeCache(updated);
+							},
+						}
+					: undefined,
+			);
 		},
 		refreshUserSessions,
 	};

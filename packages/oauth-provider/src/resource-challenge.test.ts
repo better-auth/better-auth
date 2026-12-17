@@ -52,7 +52,26 @@ describe("resource server challenge", () => {
 
 		expect(error.status).toBe("UNAUTHORIZED");
 		expect(headers?.get("WWW-Authenticate")).toBe(
-			'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp/tools?tenant=a"',
+			'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp/tools?tenant=a", DPoP resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp/tools?tenant=a", algs="EdDSA ES256 ES512 PS256 RS256"',
+		);
+	});
+
+	/**
+	 * Released behavior: a trailing path slash is removed before the well-known
+	 * path is inserted, so both slash forms of an identifier share one URL.
+	 * The `Bearer` and `DPoP` challenges carry the same pointer.
+	 * @see https://www.rfc-editor.org/rfc/rfc9728#section-3.1
+	 * @see https://www.rfc-editor.org/rfc/rfc9449#section-7.1
+	 */
+	it("removes a trailing path slash when deriving the metadata URL", () => {
+		const withSlash = new Headers(catchChallenge("https://h/api/").headers);
+		const withoutSlash = new Headers(catchChallenge("https://h/api").headers);
+
+		expect(withSlash.get("WWW-Authenticate")).toBe(
+			'Bearer resource_metadata="https://h/.well-known/oauth-protected-resource/api", DPoP resource_metadata="https://h/.well-known/oauth-protected-resource/api", algs="EdDSA ES256 ES512 PS256 RS256"',
+		);
+		expect(withoutSlash.get("WWW-Authenticate")).toBe(
+			withSlash.get("WWW-Authenticate"),
 		);
 	});
 
@@ -64,7 +83,7 @@ describe("resource server challenge", () => {
 		const headers = new Headers(error.headers);
 
 		expect(headers?.get("WWW-Authenticate")).toBe(
-			'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/calendar", Bearer resource_metadata="https://files.example.com/.well-known/oauth-protected-resource"',
+			'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/calendar", Bearer resource_metadata="https://files.example.com/.well-known/oauth-protected-resource", DPoP resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/calendar", algs="EdDSA ES256 ES512 PS256 RS256", DPoP resource_metadata="https://files.example.com/.well-known/oauth-protected-resource", algs="EdDSA ES256 ES512 PS256 RS256"',
 		);
 	});
 
@@ -184,6 +203,44 @@ describe("resource server challenge", () => {
 		).toThrow("invalid challenge scope");
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
+	 */
+	it("offers both schemes to a request without credentials", () => {
+		const challenge = createResourceServerChallenge(
+			new APIError("UNAUTHORIZED", { message: "missing bearer token" }),
+			"https://api.example.com",
+			{ dpopSigningAlgorithms: ["ES256"], challengeScopes: ["files:read"] },
+		) as APIError;
+		expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
+			'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", scope="files:read", DPoP resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", scope="files:read", algs="ES256"',
+		);
+		expect(challenge.body).not.toHaveProperty("error");
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9728#section-5.1
+	 */
+	it("points each DPoP challenge at its resource's metadata", () => {
+		const challenge = createResourceServerChallenge(
+			new APIError("UNAUTHORIZED", {
+				message: "DPoP proof header is required",
+				error: "invalid_dpop_proof",
+			}),
+			["https://api.example.com/calendar", "urn:example:files"],
+			{
+				dpopSigningAlgorithms: ["ES256"],
+				resourceMetadataMappings: {
+					"urn:example:files":
+						"https://files.example.com/.well-known/oauth-protected-resource",
+				},
+			},
+		) as APIError;
+		expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
+			'DPoP error="invalid_dpop_proof", error_description="DPoP proof header is required", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/calendar", algs="ES256", DPoP error="invalid_dpop_proof", error_description="DPoP proof header is required", resource_metadata="https://files.example.com/.well-known/oauth-protected-resource", algs="ES256"',
+		);
+	});
+
 	it("emits RFC 9449 DPoP challenges for invalid DPoP proofs", () => {
 		const challenge = createResourceServerChallenge(
 			new APIError("UNAUTHORIZED", {
@@ -196,7 +253,78 @@ describe("resource server challenge", () => {
 		) as APIError;
 		const headers = new Headers(challenge.headers);
 		expect(headers.get("WWW-Authenticate")).toBe(
-			'DPoP error="invalid_dpop_proof", error_description="DPoP proof header is required", algs="ES256"',
+			'DPoP error="invalid_dpop_proof", error_description="DPoP proof header is required", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp/tools", algs="ES256"',
+		);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-9
+	 */
+	it("keeps the nonce on an RFC 9449 use_dpop_nonce challenge", () => {
+		const challenge = createResourceServerChallenge(
+			new APIError(
+				"UNAUTHORIZED",
+				{
+					message: "DPoP proof must include a server-provided nonce",
+					error: "use_dpop_nonce",
+					error_description: "DPoP proof must include a server-provided nonce",
+				},
+				{ "DPoP-Nonce": "fresh-nonce" },
+			),
+			"https://api.example.com/mcp/tools",
+			{ dpopSigningAlgorithms: ["ES256"] },
+		) as APIError;
+		const headers = new Headers(challenge.headers);
+		expect(challenge.statusCode).toBe(401);
+		expect(headers.get("WWW-Authenticate")).toBe(
+			'DPoP error="use_dpop_nonce", error_description="DPoP proof must include a server-provided nonce", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp/tools", algs="ES256"',
+		);
+		expect(headers.get("DPoP-Nonce")).toBe("fresh-nonce");
+		expect(headers.get("Cache-Control")).toBe("no-store");
+		// `WWW-Authenticate` is not CORS-safelisted either, and a browser client
+		// needs it to see that it must retry with the nonce.
+		expect(headers.get("Access-Control-Expose-Headers")).toBe(
+			"DPoP-Nonce, WWW-Authenticate",
+		);
+	});
+
+	it("keeps the headers the error already exposes", () => {
+		const challenge = createResourceServerChallenge(
+			new APIError(
+				"UNAUTHORIZED",
+				{
+					message: "DPoP proof nonce is invalid or expired",
+					error: "use_dpop_nonce",
+					error_description: "DPoP proof nonce is invalid or expired",
+				},
+				{
+					"DPoP-Nonce": "fresh-nonce",
+					"Access-Control-Expose-Headers": "X-Request-Id, DPoP-Nonce",
+				},
+			),
+			"https://api.example.com",
+		) as APIError;
+		expect(
+			new Headers(challenge.headers).get("Access-Control-Expose-Headers"),
+		).toBe("X-Request-Id, DPoP-Nonce, WWW-Authenticate");
+	});
+
+	it("keeps a DPoP challenge without a nonce cacheable and exposes only WWW-Authenticate", () => {
+		const headers = new Headers(
+			(
+				createResourceServerChallenge(
+					new APIError("UNAUTHORIZED", {
+						message: "DPoP proof header is required",
+						error: "invalid_dpop_proof",
+						error_description: "DPoP proof header is required",
+					}),
+					"https://api.example.com",
+				) as APIError
+			).headers,
+		);
+		expect(headers.get("Cache-Control")).toBeNull();
+		expect(headers.get("Access-Control-Expose-Headers")).toBe(
+			"WWW-Authenticate",
 		);
 	});
 
@@ -212,7 +340,7 @@ describe("resource server challenge", () => {
 		) as APIError;
 		expect(challenge.statusCode).toBe(401);
 		expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-			`DPoP error="invalid_dpop_proof", error_description="DPoP proof typ must be 'dpop+jwt'", algs="ES256"`,
+			`DPoP error="invalid_dpop_proof", error_description="DPoP proof typ must be 'dpop+jwt'", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"`,
 		);
 		expect(challenge.body).toMatchObject({
 			error: "invalid_dpop_proof",
@@ -236,7 +364,7 @@ describe("resource server challenge", () => {
 			{ dpopSigningAlgorithms: ["ES256"] },
 		) as APIError;
 		expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-			`DPoP error="invalid_dpop_proof", error_description="${cleaned}", algs="ES256"`,
+			`DPoP error="invalid_dpop_proof", error_description="${cleaned}", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"`,
 		);
 	});
 
@@ -251,7 +379,7 @@ describe("resource server challenge", () => {
 			{ dpopSigningAlgorithms: ["ES256"] },
 		) as APIError;
 		expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-			'DPoP error="invalid_dpop_proof", algs="ES256"',
+			'DPoP error="invalid_dpop_proof", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
 		);
 	});
 
@@ -287,7 +415,7 @@ describe("resource server challenge", () => {
 				) as APIError;
 				expect(challenge.statusCode).toBe(401);
 				expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-					'DPoP error="invalid_token", error_description="token expired", algs="ES256"',
+					'DPoP error="invalid_token", error_description="token expired", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
 				);
 			},
 		);
@@ -302,7 +430,7 @@ describe("resource server challenge", () => {
 				},
 			) as APIError;
 			expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-				'DPoP error="invalid_token", error_description="invalid access token", algs="ES256"',
+				'DPoP error="invalid_token", error_description="invalid access token", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
 			);
 		});
 
@@ -316,7 +444,7 @@ describe("resource server challenge", () => {
 				},
 			) as APIError;
 			expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-				'DPoP error="invalid_token", algs="ES256"',
+				'DPoP error="invalid_token", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
 			);
 			expect(challenge.body).toMatchObject({ error: "invalid_token" });
 		});
@@ -333,7 +461,7 @@ describe("resource server challenge", () => {
 			) as APIError;
 			expect(challenge.statusCode).toBe(403);
 			expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-				'DPoP error="insufficient_scope", scope="files:write", error_description="access token is missing required scope: files:write", algs="ES256"',
+				'DPoP error="insufficient_scope", scope="files:write", error_description="access token is missing required scope: files:write", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
 			);
 			expect(challenge.body).toMatchObject({ error: "insufficient_scope" });
 		});
@@ -348,6 +476,43 @@ describe("resource server challenge", () => {
 				/^Bearer error="insufficient_scope", scope="files:write", resource_metadata=/,
 			);
 		});
+
+		it.each([
+			[
+				"an invalid proof",
+				new APIError("UNAUTHORIZED", {
+					message: "DPoP proof header is required",
+					error: "invalid_dpop_proof",
+					error_description: "DPoP proof header is required",
+				}),
+				'DPoP error="invalid_dpop_proof", error_description="DPoP proof header is required", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
+			],
+			[
+				"a DPoP-bound token",
+				new APIError("UNAUTHORIZED", {
+					message: "DPoP proof required",
+					error: "invalid_token",
+					error_description: "DPoP proof required for DPoP-bound token",
+				}),
+				'DPoP error="invalid_token", error_description="DPoP proof required for DPoP-bound token", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="ES256"',
+			],
+		])(
+			"answers a Bearer request that fails on %s with a DPoP challenge",
+			(_, error, expected) => {
+				const challenge = createResourceServerChallenge(
+					error,
+					"https://api.example.com",
+					{
+						dpopSigningAlgorithms: ["ES256"],
+						request: { authorizationHeader: "Bearer access-token" },
+					},
+				) as APIError;
+				expect(challenge.statusCode).toBe(401);
+				expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
+					expected,
+				);
+			},
+		);
 
 		it.each([
 			["a Bearer request", "Bearer access-token"],
@@ -406,7 +571,7 @@ describe("resource server challenge", () => {
 		it("leaves the error code out when no token was presented", () => {
 			const challenge = catchChallenge("https://api.example.com");
 			expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-				'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource"',
+				'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", DPoP resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", algs="EdDSA ES256 ES512 PS256 RS256"',
 			);
 			expect(challenge.body).not.toHaveProperty("error");
 			expect(challenge.body).not.toHaveProperty("error_description");
@@ -461,16 +626,20 @@ describe("resource server challenge", () => {
 		it.each([
 			["an unsupported scheme", "Basic dXNlcjpwYXNz"],
 			["a header with no scheme", "access-token"],
-		])("answers %s with a Bearer challenge", async (_, authorizationHeader) => {
-			const { error, request } = await rejectAuthorization(authorizationHeader);
-			const challenge = createResourceServerChallenge(error, resource, {
-				request,
-			}) as APIError;
+		])(
+			"answers %s as a request without credentials",
+			async (_, authorizationHeader) => {
+				const { error, request } =
+					await rejectAuthorization(authorizationHeader);
+				const challenge = createResourceServerChallenge(error, resource, {
+					request,
+				}) as APIError;
 
-			expect(challenge.statusCode).toBe(401);
-			expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
-				'Bearer error="invalid_token", error_description="authorization scheme must be Bearer or DPoP", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"',
-			);
-		});
+				expect(challenge.statusCode).toBe(401);
+				expect(new Headers(challenge.headers).get("WWW-Authenticate")).toBe(
+					'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", DPoP resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", algs="EdDSA ES256 ES512 PS256 RS256"',
+				);
+			},
+		);
 	});
 });

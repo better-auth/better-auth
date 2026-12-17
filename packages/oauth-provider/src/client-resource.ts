@@ -15,9 +15,14 @@ import type {
 } from "better-auth/types";
 import { APIError } from "better-call";
 import type { JWTPayload, JWTVerifyOptions } from "jose";
+import { getIssuerForms, validateIssuerUrl } from "./issuer";
 import { createResourceServerChallenge } from "./resource-challenge";
 import type { ResourceServerMetadata } from "./types/oauth";
-import { getJwtPlugin, getOAuthProviderPlugin } from "./utils";
+import {
+	getJwtPlugin,
+	getLocalJwksSource,
+	getOAuthProviderPlugin,
+} from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
 type ResourceClientAuth = {
@@ -57,13 +62,52 @@ export const oauthProviderResourceClient = <
 		}
 		return jwtPlugin?.options;
 	};
-	// The resolved base URL includes `basePath`, matching the `iss` the provider signs.
-	// Empty for a dynamic `baseURL`, which only resolves per request.
+	// The resolved base URL includes `basePath`, matching the issuer the provider
+	// derives. Empty for a dynamic `baseURL`, which only resolves per request.
 	const getAuthServerBaseUrl = async () =>
 		(auth && (await auth.$context).baseURL) || undefined;
-	const getAuthorizationServer = async (): Promise<string | undefined> => {
+	const getConfiguredIssuer = async (): Promise<string | undefined> => {
 		const jwtPluginOptions = await getJwtPluginOptions();
 		return jwtPluginOptions?.jwt?.issuer ?? (await getAuthServerBaseUrl());
+	};
+	const getAuthorizationServer = async (): Promise<string | undefined> => {
+		const configuredIssuer = await getConfiguredIssuer();
+		return configuredIssuer ? validateIssuerUrl(configuredIssuer) : undefined;
+	};
+	/**
+	 * Fills a missing nonce secret and lifetime from the auth instance: the
+	 * secret the OAuth provider derives its nonces from and the provider's
+	 * `dpop.nonce.expiresIn`. A resource on the provider's origin then accepts
+	 * the nonce the client already holds for exactly as long as the provider
+	 * does.
+	 */
+	const resolveDpopOptions = async (
+		dpop: ResourceDpopAuthOptions | undefined,
+	): Promise<VerifyAccessTokenRequestOptions["dpop"]> => {
+		if (!dpop?.nonce?.required) {
+			const { nonce: _nonce, ...rest } = dpop ?? {};
+			return dpop ? rest : undefined;
+		}
+		const secret =
+			dpop.nonce.secret ??
+			(auth
+				? ((await auth.$context) as { secret?: string }).secret
+				: undefined);
+		if (!secret) {
+			throw Error("please define opts.dpop.nonce.secret");
+		}
+		const expiresIn =
+			dpop.nonce.expiresIn ??
+			(await getOauthProviderPlugin())?.options?.dpop?.nonce?.expiresIn;
+		if (
+			expiresIn !== undefined &&
+			(!Number.isSafeInteger(expiresIn) || expiresIn <= 0)
+		) {
+			throw Error(
+				"dpop.nonce.expiresIn must be a positive integer number of seconds",
+			);
+		}
+		return { ...dpop, nonce: { ...dpop.nonce, secret, expiresIn } };
 	};
 	const resolveVerifyAccessTokenOptions = async (
 		opts:
@@ -77,10 +121,26 @@ export const oauthProviderResourceClient = <
 		const jwtPluginOptions = await getJwtPluginOptions();
 		const authServerBaseUrl = await getAuthServerBaseUrl();
 		const audience = opts?.verifyOptions?.audience ?? authServerBaseUrl;
+		const configuredIssuer = await getConfiguredIssuer();
+		// An auth instance in this process serves its keys without a request to
+		// its own `/jwks`, which some runtimes block.
+		const localJwks =
+			auth && jwtPlugin && !opts?.jwksUrl
+				? getLocalJwksSource(
+						(await auth.$context) as Parameters<typeof getLocalJwksSource>[0],
+					)
+				: undefined;
+		// Keys read from the auth instance in-process also accept the issuer as
+		// configured. Keys fetched from a URL, which is `opts.jwksUrl` or the JWT
+		// plugin's `jwks.remoteUrl`, are a remote check: RFC 9068 §4 requires an
+		// exact `iss` match, so only the normalized issuer is accepted.
 		const issuer =
 			opts?.verifyOptions?.issuer ??
-			jwtPluginOptions?.jwt?.issuer ??
-			authServerBaseUrl;
+			(configuredIssuer
+				? localJwks
+					? getIssuerForms(configuredIssuer)
+					: validateIssuerUrl(configuredIssuer)
+				: undefined);
 		if (!audience) {
 			throw Error("please define opts.verifyOptions.audience");
 		}
@@ -100,6 +160,7 @@ export const oauthProviderResourceClient = <
 				: undefined);
 		return {
 			...opts,
+			...localJwks,
 			jwksUrl,
 			verifyOptions: {
 				...opts?.verifyOptions,
@@ -187,7 +248,7 @@ export const oauthProviderResourceClient = <
 						isScopeSatisfied?: VerifyAccessTokenRequestOptions["isScopeSatisfied"];
 						jwksUrl?: string;
 						remoteVerify?: VerifyAccessTokenRemote;
-						dpop?: VerifyAccessTokenRequestOptions["dpop"];
+						dpop?: ResourceDpopAuthOptions;
 						/** Maps non-url (ie urn, client) resources to resource_metadata */
 						resourceMetadataMappings?: Record<string, string>;
 					},
@@ -196,7 +257,7 @@ export const oauthProviderResourceClient = <
 					try {
 						return await verifyAccessTokenRequest(
 							toResourceRequestInput(request),
-							verifyOptions,
+							{ ...verifyOptions, dpop: await resolveDpopOptions(opts?.dpop) },
 						);
 					} catch (error) {
 						const challenge = createResourceServerChallenge(
@@ -344,8 +405,24 @@ type VerifyAccessTokenAuthOpts = {
 	/** Maps non-url (ie urn, client) resources to resource_metadata */
 	resourceMetadataMappings?: Record<string, string>;
 };
+type ResourceDpopOptions = NonNullable<VerifyAccessTokenRequestOptions["dpop"]>;
+/**
+ * DPoP settings for a resource client created with the auth instance: the
+ * nonce secret and lifetime default to the auth instance's.
+ */
+type ResourceDpopAuthOptions = Omit<ResourceDpopOptions, "nonce"> & {
+	nonce?: Omit<NonNullable<ResourceDpopOptions["nonce"]>, "secret"> & {
+		/** Defaults to the auth instance's secret. */
+		secret?: string;
+		/**
+		 * Seconds a nonce is accepted after it is issued. Defaults to the OAuth
+		 * provider's `dpop.nonce.expiresIn`, then to `300`.
+		 */
+		expiresIn?: number;
+	};
+};
 type VerifyAccessTokenRequestAuthOpts = VerifyAccessTokenAuthOpts & {
-	dpop?: VerifyAccessTokenRequestOptions["dpop"];
+	dpop?: ResourceDpopAuthOptions;
 };
 type VerifyAccessTokenNoAuthOpts =
 	| {

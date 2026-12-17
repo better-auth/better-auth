@@ -1,3 +1,4 @@
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { createResourceServerChallenge } from "@better-auth/oauth-provider";
 import { oauthProviderClient } from "@better-auth/oauth-provider/client";
 import { oauthProviderResourceClient } from "@better-auth/oauth-provider/resource-client";
@@ -18,9 +19,16 @@ import {
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { createAuthClient } from "better-auth/client";
-import { jwt } from "better-auth/plugins/jwt";
+import { generateRandomString } from "better-auth/crypto";
+import {
+	authorizationCodeRequest,
+	createAuthorizationURL,
+	deriveDpopAth,
+} from "better-auth/oauth2";
+import type { Jwk } from "better-auth/plugins/jwt";
+import { jwt, signJWT } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { decodeJwt } from "jose";
+import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMcpProtectedRequestHandler, mcp, requireMcpAuth } from "./index";
 
@@ -300,7 +308,7 @@ describe("mcp", () => {
 		)(new Request(MCP_RESOURCE));
 		expect(response.status).toBe(401);
 		expect(response.headers.get("www-authenticate")).toBe(
-			'Bearer resource_metadata="https://resource.example.test/.well-known/oauth-protected-resource/mcp"',
+			'Bearer resource_metadata="https://resource.example.test/.well-known/oauth-protected-resource/mcp", DPoP resource_metadata="https://resource.example.test/.well-known/oauth-protected-resource/mcp", algs="EdDSA ES256 ES512 PS256 RS256"',
 		);
 	});
 });
@@ -674,6 +682,328 @@ describe("requireMcpAuth access token profile", async () => {
 });
 
 /**
+ * Without an `issuer` option, `requireMcpAuth` expects the issuer the provider
+ * stamps, which follows a custom `jwt.issuer`. Tokens issued by earlier
+ * versions carry `jwt.issuer` as configured, here with a trailing slash.
+ * @see https://www.rfc-editor.org/rfc/rfc9068#section-4
+ */
+describe("requireMcpAuth default issuer", async () => {
+	// Its own origin: verification caches JWKS by URL across test instances.
+	const authorizationServer = "https://issuer-auth.example.test";
+	const baseURL = `${authorizationServer}/api/auth`;
+	const configuredIssuer = `${authorizationServer}/tenant/`;
+	const instance = await getTestInstance({
+		baseURL: authorizationServer,
+		advanced: { useSecureCookies: false },
+		plugins: [
+			jwt({ jwt: { issuer: configuredIssuer } }),
+			mcp({
+				loginPage: "/login",
+				consentPage: "/consent",
+				resource: baseURL,
+				scopes: ["mcp:base"],
+				clientPrivileges: () => true,
+			}),
+		],
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	async function issueAccessToken() {
+		const { headers } = await instance.signInWithTestUser();
+		const client = await instance.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: ["client_credentials"],
+				token_endpoint_auth_method: "client_secret_post",
+				redirect_uris: [REDIRECT_URI],
+				client_credentials_scopes: ["mcp:base"],
+			},
+		});
+		const tokenResponse = await instance.customFetchImpl(
+			`${baseURL}/oauth2/token`,
+			{
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "client_credentials",
+					client_id: client.client_id,
+					client_secret: client.client_secret!,
+					scope: "mcp:base",
+					resource: baseURL,
+				}),
+			},
+		);
+		expect(tokenResponse.status).toBe(200);
+		const { access_token: accessToken } = await tokenResponse.json();
+		return accessToken as string;
+	}
+
+	async function callMcp(accessToken: string) {
+		vi.stubGlobal("fetch", instance.customFetchImpl);
+		const handler = vi.fn(() => Response.json({ ok: true }));
+		const response = await requireMcpAuth(
+			instance.auth,
+			handler,
+		)(
+			new Request(MCP_RESOURCE, {
+				headers: { Authorization: `Bearer ${accessToken}` },
+			}),
+		);
+		return { response, handler };
+	}
+
+	it("accepts a token from a provider with a custom jwt.issuer", async () => {
+		const accessToken = await issueAccessToken();
+		expect(decodeJwt(accessToken).iss).toBe(`${authorizationServer}/tenant`);
+
+		const { response, handler } = await callMcp(accessToken);
+
+		expect(response.status).toBe(200);
+		expect(handler).toHaveBeenCalledOnce();
+	});
+
+	it("accepts a token that carries jwt.issuer as configured", async () => {
+		const issued = decodeJwt(await issueAccessToken());
+		const context = await instance.auth.$context;
+		const token = await signJWT({ context } as GenericEndpointContext, {
+			payload: { ...issued, iss: configuredIssuer },
+			header: { typ: "at+jwt" },
+		});
+
+		const { response, handler } = await callMcp(token);
+
+		expect(response.status).toBe(200);
+		expect(handler).toHaveBeenCalledOnce();
+	});
+
+	describe("with a remote jwksUrl", () => {
+		const jwksUrl = `${baseURL}/jwks`;
+
+		async function callRemote(
+			accessToken: string,
+			issuer?: string,
+		): Promise<{ response: Response; handler: ReturnType<typeof vi.fn> }> {
+			vi.stubGlobal("fetch", instance.customFetchImpl);
+			const handler = vi.fn(() => Response.json({ ok: true }));
+			const response = await requireMcpAuth(instance.auth, handler, {
+				jwksUrl,
+				issuer,
+			})(
+				new Request(MCP_RESOURCE, {
+					headers: { Authorization: `Bearer ${accessToken}` },
+				}),
+			);
+			return { response, handler };
+		}
+
+		async function signWithConfiguredIssuer() {
+			const issued = decodeJwt(await issueAccessToken());
+			const context = await instance.auth.$context;
+			return signJWT({ context } as GenericEndpointContext, {
+				payload: { ...issued, iss: configuredIssuer },
+				header: { typ: "at+jwt" },
+			});
+		}
+
+		it("accepts the discovery issuer", async () => {
+			const { response, handler } = await callRemote(await issueAccessToken());
+
+			expect(response.status).toBe(200);
+			expect(handler).toHaveBeenCalledOnce();
+		});
+
+		it("rejects a token that carries jwt.issuer as configured", async () => {
+			const { response, handler } = await callRemote(
+				await signWithConfiguredIssuer(),
+			);
+
+			expect(response.status).toBe(401);
+			expect(handler).not.toHaveBeenCalled();
+		});
+
+		it("accepts the issuer you pass, whatever its form", async () => {
+			const { response, handler } = await callRemote(
+				await signWithConfiguredIssuer(),
+				configuredIssuer,
+			);
+
+			expect(response.status).toBe(200);
+			expect(handler).toHaveBeenCalledOnce();
+		});
+	});
+
+	it("accepts only an explicit issuer when one is set", async () => {
+		const accessToken = await issueAccessToken();
+		vi.stubGlobal("fetch", instance.customFetchImpl);
+		const handler = vi.fn(() => Response.json({ ok: true }));
+
+		const response = await requireMcpAuth(instance.auth, handler, {
+			issuer: configuredIssuer,
+		})(
+			new Request(MCP_RESOURCE, {
+				headers: { Authorization: `Bearer ${accessToken}` },
+			}),
+		);
+
+		expect(response.status).toBe(401);
+		expect(handler).not.toHaveBeenCalled();
+	});
+});
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc9449#section-9
+ */
+describe("requireMcpAuth DPoP nonces", async () => {
+	// Its own origin: verification caches JWKS by URL across test instances.
+	const authorizationServer = "https://nonce-auth.example.test";
+	const baseURL = `${authorizationServer}/api/auth`;
+	const tokenEndpoint = `${baseURL}/oauth2/token`;
+	const instance = await getTestInstance({
+		baseURL: authorizationServer,
+		advanced: { useSecureCookies: false },
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			mcp({
+				loginPage: "/login",
+				consentPage: "/consent",
+				resource: baseURL,
+				scopes: ["mcp:base"],
+				clientPrivileges: () => true,
+				dpop: { nonce: { required: true } },
+			}),
+		],
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	async function createProof(
+		key: CryptoKeyPair,
+		params: {
+			url: string;
+			method: string;
+			nonce?: string | null;
+			ath?: string;
+		},
+	) {
+		return new SignJWT({
+			jti: crypto.randomUUID(),
+			htm: params.method,
+			htu: params.url,
+			iat: Math.floor(Date.now() / 1000),
+			...(params.nonce ? { nonce: params.nonce } : {}),
+			...(params.ath ? { ath: params.ath } : {}),
+		})
+			.setProtectedHeader({
+				typ: "dpop+jwt",
+				alg: "ES256",
+				jwk: await exportJWK(key.publicKey),
+			})
+			.sign(key.privateKey);
+	}
+
+	it("challenges a proof without a nonce and accepts the provider's nonce", async () => {
+		const { headers } = await instance.signInWithTestUser();
+		const client = await instance.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: ["client_credentials"],
+				token_endpoint_auth_method: "client_secret_post",
+				redirect_uris: [REDIRECT_URI],
+				client_credentials_scopes: ["mcp:base"],
+			},
+		});
+		const key = await generateKeyPair("ES256", { extractable: true });
+		const requestToken = async (nonce?: string | null) =>
+			instance.customFetchImpl(tokenEndpoint, {
+				method: "POST",
+				headers: {
+					"content-type": "application/x-www-form-urlencoded",
+					DPoP: await createProof(key, {
+						url: tokenEndpoint,
+						method: "POST",
+						nonce,
+					}),
+				},
+				body: new URLSearchParams({
+					grant_type: "client_credentials",
+					client_id: client.client_id,
+					client_secret: client.client_secret!,
+					scope: "mcp:base",
+					resource: baseURL,
+				}),
+			});
+		const tokenChallenge = await requestToken();
+		expect(tokenChallenge.status).toBe(400);
+		const tokenResponse = await requestToken(
+			tokenChallenge.headers.get("DPoP-Nonce"),
+		);
+		expect(tokenResponse.status).toBe(200);
+		const providerNonce = tokenResponse.headers.get("DPoP-Nonce");
+		const { access_token: accessToken, token_type: tokenType } =
+			await tokenResponse.json();
+		expect(tokenType).toBe("DPoP");
+		vi.stubGlobal("fetch", instance.customFetchImpl);
+		const handler = vi.fn(() =>
+			Response.json(
+				{ ok: true },
+				{ headers: { "Cache-Control": "public, max-age=600" } },
+			),
+		);
+		const protectedHandler = requireMcpAuth(instance.auth, handler, {
+			dpop: { nonce: { required: true } },
+		});
+		const callMcp = async (nonce?: string | null) =>
+			protectedHandler(
+				new Request(baseURL, {
+					method: "POST",
+					headers: {
+						Authorization: `DPoP ${accessToken}`,
+						DPoP: await createProof(key, {
+							url: baseURL,
+							method: "POST",
+							nonce,
+							ath: await deriveDpopAth(accessToken),
+						}),
+					},
+				}),
+			);
+
+		const challenge = await callMcp();
+		expect(challenge.status).toBe(401);
+		expect(challenge.headers.get("WWW-Authenticate")).toMatch(
+			/^DPoP error="use_dpop_nonce", /,
+		);
+		expect(challenge.headers.get("DPoP-Nonce")).toEqual(expect.any(String));
+		expect(challenge.headers.get("Cache-Control")).toBe("no-store");
+		expect(challenge.headers.get("Access-Control-Expose-Headers")).toBe(
+			"DPoP-Nonce, WWW-Authenticate",
+		);
+		expect(await challenge.json()).toMatchObject({
+			jsonrpc: "2.0",
+			error: { code: -32000 },
+		});
+		expect(handler).not.toHaveBeenCalled();
+
+		// The same secret as the provider, so its nonce is accepted.
+		const response = await callMcp(providerNonce);
+		expect(response.status).toBe(200);
+		expect(handler).toHaveBeenCalledOnce();
+		expect(response.headers.get("DPoP-Nonce")).toEqual(expect.any(String));
+		// A cached copy would hand clients the nonce after it expires.
+		expect(response.headers.get("Cache-Control")).toBe("no-store");
+		expect(response.headers.get("Access-Control-Expose-Headers")).toBe(
+			"DPoP-Nonce",
+		);
+		expect(await response.json()).toEqual({ ok: true });
+	});
+});
+
+/**
  * @see https://github.com/better-auth/better-auth/issues/10888
  */
 describe("requireMcpAuth co-located with the authorization server", async () => {
@@ -775,6 +1105,31 @@ describe("requireMcpAuth co-located with the authorization server", async () => 
 		expect((await verifyFirst(mcpRequest(firstToken))).status).toBe(200);
 	});
 
+	it("gives a custom jwt adapter.getJwks the MCP request", async () => {
+		const tenantsSeen: (string | null | undefined)[] = [];
+		const tenantKeys = await createColocatedInstance(
+			jwt({
+				adapter: {
+					getJwks: async (ctx) => {
+						tenantsSeen.push(ctx.headers?.get("x-tenant"));
+						return ctx.context.adapter.findMany<Jwk>({ model: "jwks" });
+					},
+				},
+			}),
+		);
+		const accessToken = await tenantKeys.issueAccessToken();
+		tenantsSeen.length = 0;
+		const request = mcpRequest(accessToken);
+		request.headers.set("x-tenant", "acme");
+
+		const response = await requireMcpAuth(tenantKeys.instance.auth, () =>
+			Response.json({ ok: true }),
+		)(request);
+
+		expect(response.status).toBe(200);
+		expect(tenantsSeen).toEqual(["acme"]);
+	});
+
 	it("fetches an explicit jwksUrl over HTTP", async () => {
 		const accessToken = await issueAccessToken();
 		const jwksUrl = `${baseURL}/jwks`;
@@ -810,5 +1165,431 @@ describe("requireMcpAuth co-located with the authorization server", async () => 
 
 		expect(keyFetch).toHaveBeenCalled();
 		expect(requestUrl(keyFetch.mock.calls[0]![0]).href).toBe(remoteUrl);
+	});
+});
+
+/**
+ * With the JWT plugin's `jwks.remoteUrl` and no `jwksUrl` option, keys are
+ * fetched over HTTP. A provider in this process still checks the token against
+ * its own records and accepts the issuer as configured. Without one, only the
+ * signature is checked against the fetched keys, which is a remote check and
+ * expects the discovery issuer alone.
+ * @see https://www.rfc-editor.org/rfc/rfc9068#section-4
+ */
+describe("requireMcpAuth with the JWT plugin's jwks.remoteUrl", async () => {
+	const authorizationServer = "https://remote-keys-auth.example.test";
+	const baseURL = `${authorizationServer}/api/auth`;
+	const configuredIssuer = `${authorizationServer}/tenant/`;
+	const remoteUrl = "https://keys.remote-keys.example.test/jwks";
+	type TestInstance = { auth: Parameters<typeof requireMcpAuth>[0] };
+	const getContext = async (instance: TestInstance) =>
+		(await instance.auth.$context) as unknown as AuthContext;
+	const jwtPlugin = () =>
+		jwt({
+			jwt: { issuer: configuredIssuer },
+			jwks: { remoteUrl, keyPairConfig: { alg: "EdDSA" } },
+		});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	/** Serves the instance's public keys at `remoteUrl`, as a key host would. */
+	function stubKeyHost(instance: TestInstance) {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				const { adapter } = await getContext(instance);
+				const rows = await adapter.findMany<Jwk>({ model: "jwks" });
+				return Response.json({
+					keys: rows.map((row) => ({
+						...JSON.parse(row.publicKey),
+						alg: "EdDSA",
+						kid: row.id,
+					})),
+				});
+			}),
+		);
+	}
+
+	async function signToken(instance: TestInstance, iss: string) {
+		const context = await getContext(instance);
+		return signJWT({ context } as GenericEndpointContext, {
+			payload: {
+				iss,
+				aud: baseURL,
+				azp: "client",
+				sub: "user",
+				scope: "mcp:base",
+				exp: Math.floor(Date.now() / 1000) + 300,
+			},
+			header: { typ: "at+jwt" },
+		});
+	}
+
+	async function callMcp(instance: TestInstance, accessToken: string) {
+		const handler = vi.fn(() => Response.json({ ok: true }));
+		const response = await requireMcpAuth(
+			instance.auth,
+			handler,
+		)(
+			new Request(`${authorizationServer}/mcp`, {
+				headers: { Authorization: `Bearer ${accessToken}` },
+			}),
+		);
+		return { response, handler };
+	}
+
+	describe("without an OAuth provider in this process", async () => {
+		const instance = await getTestInstance({
+			baseURL: authorizationServer,
+			advanced: { useSecureCookies: false },
+			plugins: [jwtPlugin()],
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.getToken({ headers });
+
+		it("accepts the discovery issuer", async () => {
+			stubKeyHost(instance);
+			const { response, handler } = await callMcp(
+				instance,
+				await signToken(instance, `${authorizationServer}/tenant`),
+			);
+
+			expect(response.status).toBe(200);
+			expect(handler).toHaveBeenCalledOnce();
+		});
+
+		it("rejects a token that carries jwt.issuer as configured", async () => {
+			stubKeyHost(instance);
+			const { response, handler } = await callMcp(
+				instance,
+				await signToken(instance, configuredIssuer),
+			);
+
+			expect(response.status).toBe(401);
+			expect(handler).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("with the OAuth provider in this process", async () => {
+		const instance = await getTestInstance({
+			baseURL: authorizationServer,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwtPlugin(),
+				mcp({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resource: baseURL,
+					scopes: ["mcp:base"],
+					clientPrivileges: () => true,
+				}),
+			],
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.getToken({ headers });
+
+		async function issueAccessToken() {
+			const client = await instance.auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					grant_types: ["client_credentials"],
+					token_endpoint_auth_method: "client_secret_post",
+					redirect_uris: [REDIRECT_URI],
+					client_credentials_scopes: ["mcp:base"],
+				},
+			});
+			const tokenResponse = await instance.customFetchImpl(
+				`${baseURL}/oauth2/token`,
+				{
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({
+						grant_type: "client_credentials",
+						client_id: client.client_id,
+						client_secret: client.client_secret!,
+						scope: "mcp:base",
+						resource: baseURL,
+					}),
+				},
+			);
+			expect(tokenResponse.status).toBe(200);
+			const { access_token: accessToken } = await tokenResponse.json();
+			return accessToken as string;
+		}
+
+		it("accepts a token that carries jwt.issuer as configured", async () => {
+			const issued = decodeJwt(await issueAccessToken());
+			const context = await instance.auth.$context;
+			const token = await signJWT({ context } as GenericEndpointContext, {
+				payload: { ...issued, iss: configuredIssuer },
+				header: { typ: "at+jwt" },
+			});
+			stubKeyHost(instance);
+
+			const { response, handler } = await callMcp(instance, token);
+
+			expect(response.status).toBe(200);
+			expect(handler).toHaveBeenCalledOnce();
+		});
+	});
+});
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc7662#section-4
+ */
+describe("requireMcpAuth checks tokens against the provider's records", async () => {
+	const origin = "https://records.example.test";
+	const baseURL = `${origin}/api/auth`;
+
+	async function createProvider(options: {
+		disableJwtPlugin?: boolean;
+		revocableJwtAccessTokens?: boolean;
+	}) {
+		const instance = await getTestInstance({
+			baseURL: origin,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				...(options.disableJwtPlugin ? [] : [jwt()]),
+				mcp({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resource: baseURL,
+					scopes: ["mcp:base"],
+					clientPrivileges: () => true,
+					...options,
+				}),
+			],
+		});
+		const { headers } = await instance.signInWithTestUser();
+		const client = await instance.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: ["client_credentials"],
+				token_endpoint_auth_method: "client_secret_post",
+				redirect_uris: [REDIRECT_URI],
+				client_credentials_scopes: ["mcp:base"],
+			},
+		});
+		const credentials = {
+			client_id: client.client_id,
+			client_secret: client.client_secret!,
+		};
+		const post = (path: string, body: Record<string, string>) =>
+			instance.customFetchImpl(`${baseURL}${path}`, {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ ...credentials, ...body }),
+			});
+
+		async function issueAccessToken() {
+			const response = await post("/oauth2/token", {
+				grant_type: "client_credentials",
+				scope: "mcp:base",
+				resource: baseURL,
+			});
+			expect(response.status).toBe(200);
+			return ((await response.json()) as { access_token: string }).access_token;
+		}
+
+		async function revoke(token: string) {
+			const response = await post("/oauth2/revoke", {
+				token,
+				token_type_hint: "access_token",
+			});
+			expect(response.status).toBe(200);
+		}
+
+		const protect = requireMcpAuth(instance.auth, () =>
+			Response.json({ ok: true }),
+		);
+		const callMcp = (accessToken: string) =>
+			protect(
+				new Request(`${origin}/mcp`, {
+					headers: { Authorization: `Bearer ${accessToken}` },
+				}),
+			);
+
+		/** A JWT that app code signs with the provider's keys. */
+		async function signAppJwt() {
+			const { token } = await instance.auth.api.signJWT({
+				body: {
+					payload: {
+						iss: baseURL,
+						aud: baseURL,
+						azp: client.client_id,
+						scope: "mcp:base",
+					},
+				},
+			});
+			return token;
+		}
+
+		return { issueAccessToken, revoke, callMcp, signAppJwt };
+	}
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9068#section-4
+	 */
+	it("rejects an app-signed JWT that carries azp but not typ at+jwt", async () => {
+		const provider = await createProvider({});
+		expect(
+			(await provider.callMcp(await provider.issueAccessToken())).status,
+		).toBe(200);
+
+		const response = await provider.callMcp(await provider.signAppJwt());
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toContain(
+			'error="invalid_token"',
+		);
+	});
+
+	it("accepts an opaque access token", async () => {
+		const provider = await createProvider({ disableJwtPlugin: true });
+		const accessToken = await provider.issueAccessToken();
+
+		expect((await provider.callMcp(accessToken)).status).toBe(200);
+	});
+
+	it("rejects an opaque access token after revocation", async () => {
+		const provider = await createProvider({ disableJwtPlugin: true });
+		const accessToken = await provider.issueAccessToken();
+		await provider.revoke(accessToken);
+
+		const response = await provider.callMcp(accessToken);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toContain(
+			'error="invalid_token"',
+		);
+	});
+
+	it("rejects a revocable JWT access token after revocation", async () => {
+		const provider = await createProvider({ revocableJwtAccessTokens: true });
+		const accessToken = await provider.issueAccessToken();
+		expect((await provider.callMcp(accessToken)).status).toBe(200);
+		await provider.revoke(accessToken);
+
+		expect((await provider.callMcp(accessToken)).status).toBe(401);
+	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg
+ */
+describe("requireMcpAuth with pairwise subjects", () => {
+	const origin = "https://pairwise.example.test";
+	const baseURL = `${origin}/api/auth`;
+
+	async function issueUserToken(options: {
+		disableJwtPlugin?: boolean;
+		accessTokenSubject?: "user" | "pairwise";
+	}) {
+		const instance = await getTestInstance(
+			{
+				baseURL: origin,
+				advanced: { useSecureCookies: false },
+				plugins: [
+					...(options.disableJwtPlugin ? [] : [jwt()]),
+					mcp({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resource: baseURL,
+						scopes: ["openid", "mcp:base"],
+						clientPrivileges: () => true,
+						pairwiseSecret: "test-pairwise-secret-key-32chars!!",
+						...options,
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [oauthProviderClient()] } },
+		);
+		const { headers, user } = await instance.signInWithTestUser();
+		const client = await instance.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [REDIRECT_URI],
+				token_endpoint_auth_method: "client_secret_post",
+				scope: "openid mcp:base",
+				skip_consent: true,
+				subject_type: "pairwise",
+			},
+		});
+		const oauth = {
+			clientId: client.client_id,
+			clientSecret: client.client_secret!,
+			redirectURI: REDIRECT_URI,
+		};
+		const codeVerifier = generateRandomString(64);
+		const authorizationUrl = await createAuthorizationURL({
+			id: "test",
+			options: oauth,
+			redirectURI: "",
+			authorizationEndpoint: `${baseURL}/oauth2/authorize`,
+			state: "state",
+			scopes: ["openid", "mcp:base"],
+			codeVerifier,
+		});
+		let location = "";
+		await instance.client.$fetch(authorizationUrl.toString(), {
+			headers,
+			onError(context) {
+				location = context.response.headers.get("location") ?? "";
+			},
+		});
+		const code = new URL(location).searchParams.get("code")!;
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			code,
+			codeVerifier,
+			redirectURI: REDIRECT_URI,
+			resource: baseURL,
+			options: oauth,
+		});
+		const tokens = await instance.client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+		return { instance, user, tokens: tokens.data! };
+	}
+
+	async function handlerSub(
+		auth: Parameters<typeof requireMcpAuth>[0],
+		accessToken: string,
+	) {
+		let sub: unknown;
+		const response = await requireMcpAuth(auth, (_request, claims) => {
+			sub = claims.sub;
+			return Response.json({ ok: true });
+		})(
+			new Request(`${origin}/mcp`, {
+				headers: { Authorization: `Bearer ${accessToken}` },
+			}),
+		);
+		expect(response.status).toBe(200);
+		return sub;
+	}
+
+	it("passes the pairwise sub of a pairwise JWT access token", async () => {
+		const { instance, user, tokens } = await issueUserToken({
+			accessTokenSubject: "pairwise",
+		});
+		const tokenSub = decodeJwt(tokens.access_token).sub;
+		expect(tokenSub).not.toBe(user.id);
+
+		expect(await handlerSub(instance.auth, tokens.access_token)).toBe(tokenSub);
+	});
+
+	it("passes a pairwise client's opaque token its pairwise sub", async () => {
+		const { instance, user, tokens } = await issueUserToken({
+			disableJwtPlugin: true,
+		});
+		const pairwiseSub = decodeJwt(tokens.id_token).sub;
+		expect(pairwiseSub).not.toBe(user.id);
+
+		expect(await handlerSub(instance.auth, tokens.access_token)).toBe(
+			pairwiseSub,
+		);
 	});
 });

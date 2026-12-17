@@ -30,13 +30,13 @@ export interface AppleProfile {
 	 * Sign in with Apple at Work & School users, and this claim is "false" or
 	 * false for those users.
 	 */
-	email_verified: true | "true";
+	email_verified: boolean | "true" | "false";
 	/**
 	 * A string or Boolean value that indicates whether the email that the user
 	 * shares is the proxy address. The value can either be a string ("true" or
 	 * "false") or a Boolean (true or false).
 	 */
-	is_private_email: boolean;
+	is_private_email?: boolean | "true" | "false";
 	/**
 	 * An Integer value that indicates whether the user appears to be a real
 	 * person. Use the value of this claim to mitigate fraud. The possible
@@ -45,16 +45,16 @@ export interface AppleProfile {
 	 * in iOS 14 and later, macOS 11 and later, watchOS 7 and later, tvOS 14
 	 * and later. The claim isn’t present or supported for web-based apps.
 	 */
-	real_user_status: number;
+	real_user_status?: number;
 	/**
 	 * The user’s full name in the format provided during the authorization
 	 * process.
 	 */
 	name: string;
 	/**
-	 * The URL to the user's profile picture.
+	 * An optional profile extension; Apple does not document a picture claim.
 	 */
-	picture: string;
+	picture?: string;
 	user?: AppleNonConformUser | undefined;
 }
 
@@ -119,11 +119,11 @@ export const apple = (options: AppleOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		idToken: {
-			jwks: (header) => getApplePublicKey(header.kid!),
+			jwks: (header) => getApplePublicKey(header.kid!, options.jwksEndpoint),
 			issuer: "https://appleid.apple.com",
 			algorithms: ["RS256"],
 			audience:
@@ -141,7 +141,7 @@ export const apple = (options: AppleOptions) => {
 					return refreshAccessToken({
 						refreshToken,
 						options,
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -187,7 +187,7 @@ export const apple = (options: AppleOptions) => {
 	} satisfies OAuthProvider<AppleProfile>;
 };
 
-export const getApplePublicKey = async (kid: string) => {
+export const getApplePublicKey = async (kid: string, jwksEndpoint?: string) => {
 	const APPLE_BASE_URL = "https://appleid.apple.com";
 	const JWKS_APPLE_URI = "/auth/keys";
 	const { data } = await fetchRefusingRedirects<{
@@ -199,7 +199,7 @@ export const getApplePublicKey = async (kid: string) => {
 			n: string;
 			e: string;
 		}>;
-	}>(`${APPLE_BASE_URL}${JWKS_APPLE_URI}`);
+	}>(jwksEndpoint ?? `${APPLE_BASE_URL}${JWKS_APPLE_URI}`);
 	if (!data?.keys) {
 		throw new APIError("BAD_REQUEST", {
 			message: "Keys not found",

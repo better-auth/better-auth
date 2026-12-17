@@ -12,7 +12,7 @@ import {
 	it,
 	vi,
 } from "vitest";
-import type { Passkey, PasskeyOptions } from ".";
+import type { Passkey } from ".";
 import { passkey } from ".";
 import { passkeyClient } from "./client";
 
@@ -162,7 +162,7 @@ describe("passkey registration session authority", () => {
 			onResponse: cookieSetter(headers),
 		});
 		const ctx = await auth.$context;
-		const rows = await ctx.adapter.findMany<Verification>({
+		const rows = await ctx.adapter.findMany<{ value: string }>({
 			model: "verification",
 		});
 		const challenge = rows.find((row) =>
@@ -170,6 +170,7 @@ describe("passkey registration session authority", () => {
 		);
 		expect(challenge).toBeDefined();
 		expect(challenge!.value).not.toContain(current.data!.session.token);
+		expect(challenge!.value).toContain('"tokenHash"');
 
 		serverMocks.verifyRegistrationResponse.mockResolvedValue(
 			mockRegistrationVerification,
@@ -267,6 +268,82 @@ describe("passkey", async () => {
 
 		expect(response.status).toBe(400);
 		expect(serverMocks.verifyRegistrationResponse).not.toHaveBeenCalled();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11729
+	 */
+	it("should answer 400 when the registration response fails verification", async () => {
+		const { headers } = await signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		headers.set("content-type", "application/json");
+		// @simplewebauthn/server throws on a challenge/origin/RP ID mismatch
+		// instead of returning `verified: false`.
+		serverMocks.verifyRegistrationResponse.mockRejectedValue(
+			new Error(
+				'Unexpected registration response challenge "wrong", expected "secret-challenge"',
+			),
+		);
+
+		const response = await customFetchImpl(
+			"http://localhost:3000/api/auth/passkey/verify-registration",
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({ response: mockRegistrationResponse }),
+			},
+		);
+
+		expect(response.status).toBe(400);
+		const body = await response.text();
+		expect(body).toContain("FAILED_TO_VERIFY_REGISTRATION");
+		expect(body).not.toContain("secret-challenge");
+	});
+
+	it("should still answer 500 when registration fails after verification", async () => {
+		const {
+			auth: failingAuth,
+			client: failingClient,
+			cookieSetter: failingCookieSetter,
+		} = await getTestInstance({
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "after-verification-user",
+							name: "after-verification@example.com",
+						}),
+						afterVerification: async () => {
+							throw new Error("database unavailable");
+						},
+					},
+				}),
+			],
+		});
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await failingClient.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			onResponse: failingCookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+
+		await expect(
+			failingAuth.api.verifyPasskeyRegistration({
+				headers,
+				body: { response: mockRegistrationResponse },
+			}),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: { code: "FAILED_TO_VERIFY_REGISTRATION" },
+		});
 	});
 
 	it("should generate register options", async () => {
@@ -478,6 +555,84 @@ describe("passkey", async () => {
 		});
 		expect(passkeys).toHaveLength(0);
 		expect(await context.internalAdapter.findUserById(userId)).toBeNull();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/9012
+	 */
+	it("should keep an APIError from another copy of better-call during registration", async () => {
+		const {
+			auth: preAuth,
+			client: preAuthClient,
+			cookieSetter,
+		} = await getTestInstance({
+			database: memoryAdapter({
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+				passkey: [],
+			}),
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "pending-foreign-error-registration",
+							name: "foreign-error@example.com",
+						}),
+						afterVerification: async ({ ctx }) => {
+							const user = await ctx.context.internalAdapter.createUser(
+								{
+									name: "Foreign Error",
+									email: "foreign-error@example.com",
+								},
+								{ method: "test" },
+							);
+							return { userId: user.id };
+						},
+					},
+				}),
+			],
+		});
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await preAuthClient.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+		// Stands in for an APIError from a second better-call install, such as
+		// one a session hook throws, which fails `instanceof` against this copy.
+		const foreignAPIError = Object.assign(new Error("session blocked"), {
+			name: "APIError",
+			status: "FORBIDDEN",
+			statusCode: 403,
+			headers: new Headers(),
+			body: { code: "SESSION_BLOCKED", message: "session blocked" },
+		});
+		const context = await preAuth.$context;
+		const createSession = vi
+			.spyOn(context.internalAdapter, "createSession")
+			.mockRejectedValueOnce(foreignAPIError);
+
+		try {
+			await expect(
+				preAuth.api.verifyPasskeyRegistration({
+					headers,
+					body: {
+						response: mockRegistrationResponse,
+						createSession: true,
+					},
+				}),
+			).rejects.toMatchObject({
+				statusCode: 403,
+				body: { code: "SESSION_BLOCKED" },
+			});
+		} finally {
+			createSession.mockRestore();
+		}
 	});
 
 	it("should require resolveUser when session is not available", async () => {
@@ -1723,28 +1878,39 @@ describe("passkey expirationTime per-request", () => {
 });
 
 /**
- * The required policy must check the signed user verification flag.
+ * `authenticatorSelection.userVerification` is documented as controlling
+ * biometric/PIN verification during authentication, with `required` meaning
+ * the user MUST verify. The configured policy has to be both requested from
+ * the client in each ceremony and enforced against the UV flag in the signed
+ * authenticator data, otherwise a possession-only assertion is accepted.
  *
- * @see https://www.w3.org/TR/webauthn-2/#sctn-registering-a-new-credential
+ * @see https://www.w3.org/TR/webauthn-2/#sctn-verifying-assertion
  */
-describe("passkey user verification policy at registration", () => {
+describe("passkey user verification policy", () => {
 	afterEach(() => {
 		serverMocks.verifyRegistrationResponse.mockReset();
+		serverMocks.verifyAuthenticationResponse.mockReset();
 	});
 
-	async function runRegistration(
-		authenticatorSelection?: PasskeyOptions["authenticatorSelection"],
+	async function setup(
+		userVerification?: "required" | "preferred" | "discouraged",
 	) {
-		const { auth, client, cookieSetter, signInWithTestUser } =
-			await getTestInstance({
-				plugins: [
-					passkey({
-						authenticatorSelection,
-					}),
-				],
-			});
-		const { headers } = await signInWithTestUser();
+		const instance = await getTestInstance({
+			plugins: [
+				passkey({
+					...(userVerification
+						? { authenticatorSelection: { userVerification } }
+						: {}),
+				}),
+			],
+		});
+		const { headers, user } = await instance.signInWithTestUser();
 		headers.set("origin", "http://localhost:3000");
+		return { ...instance, headers, user };
+	}
+
+	async function runRegistration(instance: Awaited<ReturnType<typeof setup>>) {
+		const { auth, client, cookieSetter, headers } = instance;
 		await client.$fetch("/passkey/generate-register-options", {
 			method: "GET",
 			headers,
@@ -1755,39 +1921,209 @@ describe("passkey user verification policy at registration", () => {
 		);
 		await auth.api.verifyPasskeyRegistration({
 			headers,
+			body: { response: mockRegistrationResponse },
+		});
+	}
+
+	async function runAuthentication(
+		instance: Awaited<ReturnType<typeof setup>>,
+	) {
+		const { auth, client, cookieSetter, headers, user } = instance;
+		const context = await auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "uv-policy-passkey",
+				counter: 0,
+				deviceType: "singleDevice",
+				credentialID: "uv-policy-credential-id",
+				createdAt: new Date(),
+				backedUp: false,
+				transports: "internal",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValue({
+			verified: true,
+			authenticationInfo: { newCounter: 1 },
+		});
+		await auth.api.verifyPasskeyAuthentication({
+			headers,
 			body: {
-				response: mockRegistrationResponse,
+				response: {
+					id: "uv-policy-credential-id",
+					rawId: "uv-policy-credential-id",
+					response: {
+						clientDataJSON: "mockClientDataJSON",
+						authenticatorData: "mockAuthenticatorData",
+						signature: "mockSignature",
+						userHandle: "mockUserHandle",
+					},
+					type: "public-key" as const,
+					clientExtensionResults: {},
+				},
 			},
 		});
 	}
 
-	it("enforces user verification when required", async () => {
-		await runRegistration({
-			userVerification: "required",
-		});
+	it("requests the configured user verification in authentication options", async () => {
+		const { auth } = await setup("required");
+		const options = await auth.api.generatePasskeyAuthenticationOptions({});
+		expect(options.userVerification).toBe("required");
+	});
+
+	it("enforces user verification during registration when required", async () => {
+		const instance = await setup("required");
+		await runRegistration(instance);
 		expect(serverMocks.verifyRegistrationResponse).toHaveBeenCalledWith(
-			expect.objectContaining({
-				requireUserVerification: true,
-			}),
+			expect.objectContaining({ requireUserVerification: true }),
+		);
+	});
+
+	it("enforces user verification during authentication when required", async () => {
+		const instance = await setup("required");
+		await runAuthentication(instance);
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ requireUserVerification: true }),
 		);
 	});
 
 	it("keeps user verification optional by default", async () => {
-		await runRegistration();
+		const instance = await setup();
+		const options =
+			await instance.auth.api.generatePasskeyAuthenticationOptions({});
+		expect(options.userVerification).toBe("preferred");
+
+		await runRegistration(instance);
 		expect(serverMocks.verifyRegistrationResponse).toHaveBeenCalledWith(
-			expect.objectContaining({
-				requireUserVerification: false,
-			}),
+			expect.objectContaining({ requireUserVerification: false }),
+		);
+
+		await runAuthentication(instance);
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ requireUserVerification: false }),
 		);
 	});
 
 	it("does not enforce user verification when discouraged", async () => {
-		await runRegistration({
-			userVerification: "discouraged",
+		const instance = await setup("discouraged");
+		const options =
+			await instance.auth.api.generatePasskeyAuthenticationOptions({});
+		expect(options.userVerification).toBe("discouraged");
+
+		await runAuthentication(instance);
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ requireUserVerification: false }),
+		);
+	});
+});
+
+describe("passkey stored transports", () => {
+	afterEach(() => {
+		serverMocks.verifyAuthenticationResponse.mockReset();
+	});
+
+	async function setupWithStoredPasskey() {
+		const instance = await getTestInstance({
+			plugins: [passkey()],
 		});
-		expect(serverMocks.verifyRegistrationResponse).toHaveBeenCalledWith(
+		const { headers, user } = await instance.signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		const context = await instance.auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "transports-passkey",
+				counter: 0,
+				deviceType: "multiDevice",
+				credentialID: "transports-credential-id",
+				createdAt: new Date(),
+				backedUp: true,
+				transports: "internal,hybrid",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		return { ...instance, headers };
+	}
+
+	it("excludes stored passkeys with their transports when registering another", async () => {
+		const { auth, headers } = await setupWithStoredPasskey();
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(options.excludeCredentials).toEqual([
+			{
+				id: "transports-credential-id",
+				type: "public-key",
+				transports: ["internal", "hybrid"],
+			},
+		]);
+		const algorithms = options.pubKeyCredParams.map((param) => param.alg);
+		expect(algorithms).toEqual(expect.arrayContaining([-7, -257]));
+	});
+
+	it("offers stored passkeys with their transports when signing in", async () => {
+		const { auth, headers } = await setupWithStoredPasskey();
+		const options = await auth.api.generatePasskeyAuthenticationOptions({
+			headers,
+		});
+
+		expect(options.allowCredentials).toEqual([
+			{
+				id: "transports-credential-id",
+				type: "public-key",
+				transports: ["internal", "hybrid"],
+			},
+		]);
+	});
+
+	it("verifies the assertion against the stored transports", async () => {
+		const { auth, client, cookieSetter, headers } =
+			await setupWithStoredPasskey();
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValue({
+			verified: true,
+			authenticationInfo: { newCounter: 1 },
+		});
+
+		await auth.api.verifyPasskeyAuthentication({
+			headers,
+			body: {
+				response: {
+					id: "transports-credential-id",
+					rawId: "transports-credential-id",
+					response: {
+						clientDataJSON: "mockClientDataJSON",
+						authenticatorData: "mockAuthenticatorData",
+						signature: "mockSignature",
+						userHandle: "mockUserHandle",
+					},
+					type: "public-key" as const,
+					clientExtensionResults: {},
+				},
+			},
+		});
+
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
 			expect.objectContaining({
-				requireUserVerification: false,
+				credential: expect.objectContaining({
+					id: "transports-credential-id",
+					transports: ["internal", "hybrid"],
+				}),
 			}),
 		);
 	});

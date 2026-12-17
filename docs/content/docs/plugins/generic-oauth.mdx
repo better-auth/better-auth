@@ -220,8 +220,11 @@ interface GenericOAuthConfig {
     context: OAuthAccountKeyContext<GenericOAuthUserInfo>,
   ) => string | number | Promise<string | number>;
   discoveryUrl?: string;
+  issuer?: string;
   requireIdTokenVerification?: boolean;
   authorizationUrl?: string;
+  pushedAuthorizationRequest?: boolean | "auto";
+  pushedAuthorizationRequestUrl?: string;
   tokenUrl?: string;
   userInfoUrl?: string;
   endSessionEndpoint?: string;
@@ -251,11 +254,22 @@ interface GenericOAuthConfig {
 
 **discoveryUrl**: (Optional) URL to fetch the provider's OAuth 2.0/OIDC configuration. If provided, endpoints like `authorizationUrl`, `tokenUrl`, and `userInfoUrl` will be auto-discovered at server startup. When the discovery document publishes a `jwks_uri`, `id_token`s returned by the provider are verified against it (signature, issuer, audience, and advertised signing algorithms) before their claims are used; a token that fails verification rejects the sign-in. Discovery providers also bind the `id_token` to the authorization request with a server-generated OIDC `nonce` and reject a callback whose `id_token` does not echo it. Better Auth skips a provider when discovery returns invalid verification metadata, or when discovery leaves no usable authorization endpoint or token exchange after applying explicit endpoints and `getToken`, while keeping other authentication features available. A skipped provider is retried on the next sign-in, callback, or account-linking request that names it, and works again once discovery succeeds. Until then, sign-in and account linking return `PROVIDER_NOT_FOUND`, and callbacks redirect with `error=oauth_provider_not_found`. Explicit endpoints act as a fallback while discovery is temporarily unavailable.
 
+**issuer**: (Optional) The provider's issuer identifier, used only with `discoveryUrl`. A discovery document for another issuer could point sign-in at endpoints and keys that belong to a different server, so Better Auth checks the document's `issuer` before using it:
+
+* With `issuer` set, the document's `issuer` must equal it exactly.
+* Without `issuer`, `discoveryUrl` must be a well-known URL, and the document's `issuer` must be the one it is built from. Both the OpenID Connect form, `https://idp.example.com/tenant/.well-known/openid-configuration`, and the RFC 8414 form, `https://idp.example.com/.well-known/oauth-authorization-server/tenant`, are recognized. The document's `issuer` must match exactly, apart from one optional trailing slash.
+
+When the issuer does not match, Better Auth logs an error and skips the provider. Some providers publish discovery under another name for the same issuer, for example a tenant domain in the URL and the tenant ID in `issuer`. Other providers publish discovery at a path that is not a well-known URL, such as `/oauth/metadata`, so the issuer cannot be derived from it. For both, set `issuer` to the issuer identifier the provider documents. Do not copy the value from an error message without checking it against the provider's documentation. A discovery document without `issuer` cannot be checked at all and always skips the provider, so configure `authorizationUrl`, `tokenUrl`, and `userInfoUrl` for that provider instead of `discoveryUrl`.
+
 **requireIdTokenVerification**: (Optional) Require discovery to provide a usable issuer and `jwks_uri` before registering the provider. Enable this when `accountSubject` or `getUserInfo` derives identity from ID-token claims. If configured discovery is unavailable or incomplete, Better Auth skips the provider instead of falling back to unverified token decoding. Without `discoveryUrl`, missing verification metadata remains an invalid static configuration and initialization fails. The `microsoftEntraId` helper enables this automatically.
 
 **disableIdTokenNonceBinding**: (Optional) Turn off OIDC `nonce` binding for a discovery provider's `id_token`. Binding is on by default and rejects an `id_token` that does not echo the server-generated `nonce` (OIDC Core 1.0 §3.1.3.7). Set this to `true` only for providers that do not return the `nonce` claim in the authorization-code flow; it removes `id_token` replay protection for the provider.
 
 **authorizationUrl**: (Optional) The OAuth provider's authorization endpoint. Not required if using `discoveryUrl`.
+
+**pushedAuthorizationRequest**: (Optional) Whether to send the authorization request to the provider's pushed authorization request endpoint before redirecting the user. Accepts `"auto"`, `true`, or `false`. Defaults to `"auto"`, which pushes only when discovery reports `require_pushed_authorization_requests: true`. See [Pushed Authorization Requests](#pushed-authorization-requests).
+
+**pushedAuthorizationRequestUrl**: (Optional) The OAuth provider's pushed authorization request endpoint. Not required if using `discoveryUrl` and the discovery document includes `pushed_authorization_request_endpoint`.
 
 **tokenUrl**: (Optional) The OAuth provider's token endpoint. Not required if using `discoveryUrl`.
 
@@ -285,7 +299,19 @@ tokenEndpointAuth: {
 },
 ```
 
-Better Auth builds the standard grant parameters, while `customizeRequest` adds the client authentication required by the provider.
+With this method, Better Auth adds no client credentials. Your hook must set every credential the provider requires, such as a `client_id`, a secret, or a client assertion. The hook can also set headers, including an `Authorization` header in the provider's own scheme:
+
+```ts
+tokenEndpointAuth: {
+  method: "custom",
+  customizeRequest({ body, headers }) {
+    body.set("client_id", providerClientId);
+    headers.authorization = `Provider ${providerCredential}`;
+  },
+},
+```
+
+The hook also runs for [pushed authorization requests](#pushed-authorization-requests), which authenticate the client the same way. To tell the two apart, read `endpointType`. It is `"token"` for token requests and `"pushed_authorization_request"` for a pushed request. A pushed request reports `grantType: "authorization_code"`, because it starts the authorization code flow. The hook also receives the discovered `issuer`, when there is one.
 
 **scopes**: (Optional) An array of scopes to request from the provider (e.g., `["openid", "email", "profile"]`).
 
@@ -375,10 +401,10 @@ genericOAuth({
             discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
             tokenEndpointAuth: {
                 method: "private_key_jwt",
-                getClientAssertion: async ({ clientId, tokenEndpoint, grantType }) => {
+                getClientAssertion: async ({ clientId, tokenEndpoint, grantType, issuer }) => {
                     return getWorkloadIdentityToken({
                         clientId,
-                        audience: tokenEndpoint,
+                        audience: issuer ?? tokenEndpoint,
                         grantType,
                     });
                 },
@@ -389,12 +415,40 @@ genericOAuth({
 });
 ```
 
+The assertion's `aud` claim names the server that should accept it. [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) requires the authorization server's issuer identifier as the only audience. Otherwise, a malicious authorization server can advertise another server's endpoint URL in its metadata. Your client then signs an assertion for that URL and sends it to the malicious server, which can replay it at the other server to act as your client. By default, `createPrivateKeyJwtClientAssertionGetter` signs for the issuer when it knows the issuer. Better Auth takes the issuer from the `issuer` field of the discovery document. Without a discovered issuer, the getter signs for the token endpoint URL.
+
+An assertion carries the JOSE header `typ: "client-authentication+jwt"`, which RFC 10070 recommends, only when its audience is the known issuer. Every other assertion, such as one signed for a token endpoint URL that is not the issuer or one signed without a known issuer, carries `typ: "JWT"`. The explicit type tells the server that the assertion follows RFC 10070, including its issuer-only audience, and some servers enforce that audience when they see it.
+
+To require the issuer, set `audience: "issuer"`:
+
+```ts
+getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+    privateKeyJwk: { /* your JWK */ },
+    audience: "issuer",
+}),
+```
+
+With `audience: "issuer"`, each token request and pushed authorization request fails with an error when no issuer was discovered. It does not fall back to the token endpoint.
+
+Some servers accept only their token endpoint URL as the audience and reject an assertion signed for the issuer. For such a server, set `audience: "token_endpoint"`:
+
+```ts
+getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+    privateKeyJwk: { /* your JWK */ },
+    audience: "token_endpoint",
+}),
+```
+
+A custom `getClientAssertion` receives the discovered issuer as `issuer`. The field is `undefined` when the provider has no discovery document.
+
+The `okta` and `microsoftEntraId` helpers never pass the issuer to the getter, so their assertions are signed for the token endpoint URL. Okta and Microsoft Entra ID document only that URL as the assertion audience.
+
 **discoveryHeaders**: (Optional) Custom headers to include in the discovery request. Useful for providers that require special headers. Better Auth sends these headers only to the origin (scheme, host, and port) of `discoveryUrl`:
 
 * The discovery request follows a redirect only within that origin. If `discoveryUrl` redirects to another origin, discovery fails and Better Auth logs an error. Set `discoveryUrl` to the final URL.
 * The request for the provider's signing keys (`jwks_uri`) gets the headers when `jwks_uri` is on that origin. A `jwks_uri` on another origin gets no headers.
 
-**authorizationHeaders**: (Optional) Custom headers to include in requests to the token endpoint, both the authorization code exchange and token refresh. A custom `getToken` replaces the default code exchange, so it must add these headers itself. Useful for providers that require special headers.
+**authorizationHeaders**: (Optional) Custom headers to include in requests to the token endpoint, both the authorization code exchange and token refresh, and in pushed authorization requests. A custom `getToken` replaces the default code exchange, so it must add these headers itself. Useful for providers that require special headers. `Authorization` is not allowed in any letter case, because that header belongs to client authentication. Initialization fails with an error naming the provider. To send a provider-specific `Authorization` header, use `tokenEndpointAuth` with `method: "custom"`.
 
 **overrideUserInfo**: (Optional) If true, the user's info in your database will be updated with the provider's info every time they sign in. Defaults to `false`.
 
@@ -523,6 +577,113 @@ getUserInfo: async (tokens) => {
     // ...
   };
 }
+```
+
+### Pushed Authorization Requests
+
+Some providers require pushed authorization requests (PAR, RFC 9126). High-security profiles such as FAPI 2.0 require them. With PAR, your server sends the authorization request, including `state`, `redirect_uri`, scopes, and the PKCE challenge, directly to the provider. The provider returns a short-lived `request_uri`. The user's browser is then sent to the authorization endpoint with only `client_id` and `request_uri` added. Query parameters that are already part of the configured authorization endpoint stay on it. The request parameters never pass through the browser, so nobody can read or change them on the way.
+
+By default, Better Auth uses PAR when the provider's discovery document sets `require_pushed_authorization_requests: true`. Providers that do not require PAR keep the browser redirect they use today. Some providers require PAR only for specific clients and do not say so in discovery. To push every request to such a provider, or to any provider that supports PAR, set `pushedAuthorizationRequest: true`:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { genericOAuth } from "better-auth/plugins";
+
+export const auth = betterAuth({
+    plugins: [
+        genericOAuth({
+            config: [
+                {
+                    providerId: "example",
+                    discoveryUrl: "https://auth.example.com/.well-known/openid-configuration",
+                    clientId: process.env.EXAMPLE_CLIENT_ID,
+                    clientSecret: process.env.EXAMPLE_CLIENT_SECRET,
+                    pushedAuthorizationRequest: true,
+                },
+            ],
+        }),
+    ],
+});
+```
+
+The pushed request authenticates your client the same way as the token request. Better Auth uses `clientSecret`, `authentication`, or `tokenEndpointAuth`, and sends `authorizationHeaders` with it. A `private_key_jwt` assertion getter receives the same context as for the token request, including the discovered `issuer`. By default, `createPrivateKeyJwtClientAssertionGetter` signs the pushed request assertion for that issuer, as [RFC 10070 §5](https://www.rfc-editor.org/rfc/rfc10070#section-5) requires. The getter receives the token endpoint URL as `tokenEndpoint`. A provider configured with `getToken` and no `tokenUrl` has no token endpoint, so the getter receives the pushed authorization request endpoint instead. A getter without a known issuer signs for that URL.
+
+Pushing needs a pushed authorization request endpoint. Better Auth reads it from `pushed_authorization_request_endpoint` in the discovery document, or from `pushedAuthorizationRequestUrl`. If no endpoint is found, startup fails for a manually configured provider. A discovery provider is skipped and retried like any other failed discovery.
+
+If the pushed request fails, for example because the provider rejects it, sign-in returns a `502` error with the code `PUSHED_AUTHORIZATION_REQUEST_FAILED` and no redirect URL. The server log records the provider's status and error code.
+
+Set `pushedAuthorizationRequest: false` only for a provider whose discovery document claims to require PAR when it does not. Better Auth logs a warning at startup, because a provider that does require PAR rejects every browser-redirect sign-in.
+
+### DPoP
+
+Some providers issue sender-constrained tokens with DPoP (RFC 9449). A DPoP-bound access token only works together with a proof signed by your key, so a token that leaks from your database or logs cannot be used on its own. To request DPoP-bound tokens, set `dpop` with a key pair:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { genericOAuth } from "better-auth/plugins";
+
+const keyPair = await loadDpopKeyPair();
+
+export const auth = betterAuth({
+    plugins: [
+        genericOAuth({
+            config: [
+                {
+                    providerId: "example",
+                    discoveryUrl: "https://auth.example.com/.well-known/openid-configuration",
+                    clientId: process.env.EXAMPLE_CLIENT_ID,
+                    clientSecret: process.env.EXAMPLE_CLIENT_SECRET,
+                    dpop: { keyPair },
+                },
+            ],
+        }),
+    ],
+});
+```
+
+With `dpop` set, Better Auth:
+
+* Sends `dpop_jkt`, the key's thumbprint, with the authorization request, so the provider binds the authorization code to your key.
+* Sends a DPoP proof with the code exchange, token refresh, and [pushed authorization request](#pushed-authorization-requests).
+* Calls the userinfo endpoint with `Authorization: DPoP` and a proof when the provider returns a DPoP token.
+* Calls the userinfo endpoint for a stored token, such as from `/account-info`, with `Authorization: DPoP` and a proof, because Better Auth does not store the token type. If the provider answers `401`, Better Auth retries once with `Bearer`.
+* Retries a request once when the provider asks for a DPoP nonce.
+
+A provider can still return a `Bearer` token, for example when it does not support DPoP. Better Auth then uses it as a `Bearer` token. A custom `getToken` or `getUserInfo` replaces the request Better Auth would send, so it must send its own proofs.
+
+Tokens bound to a key only work with that key. Use one key pair that survives restarts and is the same on every server instance, and keep it for as long as stored tokens live. A key from `generateDpopKeyPair` lives only in memory. To load a stored key instead, import a private EC P-256 JWK from your secret store:
+
+```ts title="dpop-key.ts"
+export async function loadDpopKeyPair() {
+    const jwk = JSON.parse(process.env.DPOP_PRIVATE_JWK!);
+    const publicJwk = { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y };
+    const algorithm = { name: "ECDSA", namedCurve: "P-256" };
+    return {
+        privateKey: await crypto.subtle.importKey("jwk", jwk, algorithm, false, ["sign"]),
+        publicKey: await crypto.subtle.importKey("jwk", publicJwk, algorithm, true, ["verify"]),
+    };
+}
+```
+
+To call the provider's APIs with a DPoP-bound access token from `getAccessToken`, send the request through `createDpopFetch` with the same key pair, and use the `DPoP` scheme:
+
+```ts
+import { createDpopFetch } from "better-auth/oauth2/dpop-client";
+
+const accounts = await auth.api.listUserAccounts({ headers });
+const account = accounts.find((account) => account.providerId === "example");
+if (!account) {
+    throw new Error("Example account is not linked");
+}
+
+const dpopFetch = createDpopFetch({ keyPair });
+const { accessToken } = await auth.api.getAccessToken({
+    body: { accountId: account.id },
+    headers,
+});
+const response = await dpopFetch("https://api.example.com/items", {
+    headers: { Authorization: `DPoP ${accessToken}` },
+});
 ```
 
 ### IDP-Initiated Flows
