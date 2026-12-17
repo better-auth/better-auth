@@ -454,6 +454,7 @@ export type AuthorizeEndpointSettings = {
 	isAuthorize?: boolean;
 	postLogin?: boolean;
 	isPostLoginContinuation?: boolean;
+	headers?: Headers;
 };
 
 export async function authorizeEndpoint(
@@ -466,13 +467,14 @@ export async function authorizeEndpoint(
 		throw new APIError("NOT_FOUND");
 	}
 
-	const headers = ctx.request?.headers ?? ctx.headers;
-	if (!headers) {
+	const requestHeaders = ctx.request?.headers ?? ctx.headers;
+	if (!requestHeaders) {
 		throw new APIError("UNAUTHORIZED", {
 			error_description: "request not found",
 			error: "invalid_request",
 		});
 	}
+	const headers = settings?.headers ?? requestHeaders;
 
 	// Normalize GET query serialization and POST form serialization through one
 	// authorization-request path (OIDC Core §3.1.2.1).
