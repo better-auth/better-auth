@@ -43,10 +43,11 @@ let db: Kysely<TestDatabase>;
 let executedSql: string[];
 let executedParameters: unknown[][];
 
-function buildAdapter() {
-	return kyselyAdapter(db as unknown as Kysely<any>, { type: "sqlite" })(
-		options,
-	);
+function buildAdapter(config?: { incrementManyMaxParameters?: number }) {
+	return kyselyAdapter(db as unknown as Kysely<any>, {
+		type: "sqlite",
+		...config,
+	})(options);
 }
 
 beforeEach(() => {
@@ -301,6 +302,42 @@ describe("kysely incrementMany native", () => {
 		expect(bob?.remaining).toBe(0);
 	});
 
+	it("does not let an OR extra guard skip a failed AND extra guard", async () => {
+		await db
+			.insertInto("counters")
+			.values({
+				id: "a",
+				name: "shared",
+				remaining: 0,
+				used: 0,
+				status: "open",
+			})
+			.execute();
+		const adapter = buildAdapter();
+
+		const result = await adapter.incrementMany<CountersTable>({
+			model: "counters",
+			increment: { used: 1 },
+			rows: [
+				{
+					where: [
+						{ field: "id", value: "a" },
+						{ field: "remaining", value: 0, operator: "gt" },
+						{ field: "name", value: "shared", connector: "OR" },
+					],
+				},
+			],
+		});
+
+		expect(result).toEqual([]);
+		const row = await db
+			.selectFrom("counters")
+			.selectAll()
+			.where("id", "=", "a")
+			.executeTakeFirst();
+		expect(row?.used).toBe(0);
+	});
+
 	it("keeps each sqlite update at or below 999 bound parameters", async () => {
 		const values = Array.from({ length: 500 }, (_, index) => ({
 			id: `id-${index.toString().padStart(3, "0")}`,
@@ -335,6 +372,41 @@ describe("kysely incrementMany native", () => {
 		expect(updates.length).toBeGreaterThan(1);
 		for (const update of updates) {
 			expect(update.parameters.length).toBeLessThanOrEqual(999);
+		}
+	});
+
+	it("chunks native incrementMany when incrementManyMaxParameters is 100", async () => {
+		const values = Array.from({ length: 50 }, (_, index) => ({
+			id: `id-${index.toString().padStart(2, "0")}`,
+			name: `row-${index}`,
+			remaining: 3,
+			used: 0,
+			status: "open",
+		}));
+		await db.insertInto("counters").values(values).execute();
+		const adapter = buildAdapter({ incrementManyMaxParameters: 100 });
+
+		const result = await adapter.incrementMany<CountersTable>({
+			model: "counters",
+			increment: { remaining: -1 },
+			rows: values.map((row) => ({
+				where: [
+					{ field: "id", value: row.id },
+					{ field: "remaining", value: 0, operator: "gt" },
+				],
+			})),
+		});
+
+		expect(result).toHaveLength(50);
+		expect(result.every((row) => row.remaining === 2)).toBe(true);
+		const updates = executedSql.flatMap((sql, index) =>
+			sql.startsWith("update")
+				? [{ sql, parameters: executedParameters[index] ?? [] }]
+				: [],
+		);
+		expect(updates.length).toBeGreaterThan(1);
+		for (const update of updates) {
+			expect(update.parameters.length).toBeLessThanOrEqual(100);
 		}
 	});
 });

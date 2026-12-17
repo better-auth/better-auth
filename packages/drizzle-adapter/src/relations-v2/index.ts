@@ -260,6 +260,15 @@ export interface DrizzleAdapterConfig {
 	 */
 	transaction?: boolean | undefined;
 	/**
+	 * Maximum number of bound parameters one native `incrementMany`
+	 * statement may use. Large batches are split so they stay at or
+	 * below this limit.
+	 *
+	 * Defaults to `999`. Cloudflare D1 allows 100; set this to `100`
+	 * when the Drizzle client targets D1.
+	 */
+	incrementManyMaxParameters?: number | undefined;
+	/**
 	 * Database schema namespace, used during the Better Auth CLI to generate the schema.
 	 *
 	 * Only applies to PostgreSQL. It will generate something like this:
@@ -1275,6 +1284,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			adapterName: "Drizzle Adapter",
 			usePlural: config.usePlural ?? false,
 			debugLogs: config.debugLogs ?? false,
+			incrementManyMaxParameters: config.incrementManyMaxParameters,
 			supportsUUIDs: config.provider === "pg" ? true : false,
 			// All providers generate schemas where Drizzle handles JSON serialization:
 			//   - PostgreSQL: native `jsonb` column.

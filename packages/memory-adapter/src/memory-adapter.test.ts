@@ -408,6 +408,85 @@ describe("memory adapter incrementMany", () => {
 		expect(updated.every((row) => row.count === 2)).toBe(true);
 	});
 
+	it("does not let an OR extra guard skip a failed AND extra guard", async () => {
+		const { adapter } = setup();
+		await adapter.create({
+			model: "widget",
+			data: { id: "a", name: "shared", remaining: 0, count: 1 },
+			forceAllowId: true,
+		});
+
+		const updated = await adapter.incrementMany<{
+			id: string;
+			count: number;
+		}>({
+			model: "widget",
+			increment: { count: 1 },
+			rows: [
+				{
+					where: [
+						{ field: "id", value: "a" },
+						{ field: "remaining", value: 0, operator: "gt" },
+						{ field: "name", value: "shared", connector: "OR" },
+					],
+				},
+			],
+		});
+
+		expect(updated).toEqual([]);
+		const row = await adapter.findOne<{ count: number }>({
+			model: "widget",
+			where: [{ field: "id", value: "a" }],
+		});
+		expect(row?.count).toBe(1);
+	});
+
+	it("requires grouped AND extra guards and OR extra guards together", async () => {
+		const { adapter } = setup();
+		await adapter.create({
+			model: "widget",
+			data: { id: "a", name: "shared", remaining: 2, count: 1 },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "widget",
+			data: { id: "b", name: "other", remaining: 2, count: 1 },
+			forceAllowId: true,
+		});
+
+		const updated = await adapter.incrementMany<{
+			id: string;
+			count: number;
+		}>({
+			model: "widget",
+			increment: { count: 1 },
+			rows: [
+				{
+					where: [
+						{ field: "id", value: "a" },
+						{ field: "remaining", value: 0, operator: "gt" },
+						{ field: "name", value: "shared", connector: "OR" },
+					],
+				},
+				{
+					where: [
+						{ field: "id", value: "b" },
+						{ field: "remaining", value: 0, operator: "gt" },
+						{ field: "name", value: "shared", connector: "OR" },
+					],
+				},
+			],
+		});
+
+		expect(updated.map((row) => row.id)).toEqual(["a"]);
+		expect(updated[0]?.count).toBe(2);
+		const bob = await adapter.findOne<{ count: number }>({
+			model: "widget",
+			where: [{ field: "id", value: "b" }],
+		});
+		expect(bob?.count).toBe(1);
+	});
+
 	it("runs a multi-chunk incrementMany without nested transactions", async () => {
 		const { adapter } = setup();
 		const ids = Array.from({ length: 1000 }, (_, index) =>

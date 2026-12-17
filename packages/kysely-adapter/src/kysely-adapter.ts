@@ -76,6 +76,17 @@ interface KyselyAdapterConfig {
 	 * @default false
 	 */
 	transaction?: boolean | undefined;
+	/**
+	 * Maximum number of bound parameters one native `incrementMany`
+	 * statement may use. Large batches are split so they stay at or
+	 * below this limit.
+	 *
+	 * Defaults to `999`. Cloudflare D1 allows 100; passing a D1
+	 * binding as `database` sets this automatically. Set it yourself
+	 * when using D1 through this adapter or another driver with a
+	 * stricter cap.
+	 */
+	incrementManyMaxParameters?: number | undefined;
 }
 
 export const kyselyAdapter = (
@@ -1201,6 +1212,7 @@ export const kyselyAdapter = (
 			adapterName: "Kysely Adapter",
 			usePlural: config?.usePlural,
 			debugLogs: config?.debugLogs,
+			incrementManyMaxParameters: config?.incrementManyMaxParameters,
 			supportsBooleans:
 				config?.type === "sqlite" ||
 				config?.type === "mssql" ||

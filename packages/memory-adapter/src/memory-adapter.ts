@@ -123,6 +123,100 @@ function rowChanged(baseRow: any, cloneRow: any): boolean {
 	return JSON.stringify(baseRow) !== JSON.stringify(cloneRow);
 }
 
+function evalWhereClause(record: any, clause: CleanedWhere): boolean {
+	const { field, value, operator, mode = "sensitive" } = clause;
+	const isInsensitive =
+		mode === "insensitive" &&
+		(typeof value === "string" ||
+			(Array.isArray(value) && value.every((v) => typeof v === "string")));
+
+	switch (operator) {
+		case "in":
+			if (!Array.isArray(value)) {
+				throw new Error("Value must be an array");
+			}
+			if (isInsensitive) {
+				return insensitiveIn(record[field], value);
+			}
+			// @ts-expect-error
+			return value.includes(record[field]);
+		case "not_in":
+			if (!Array.isArray(value)) {
+				throw new Error("Value must be an array");
+			}
+			if (isInsensitive) {
+				return insensitiveNotIn(record[field], value);
+			}
+			// @ts-expect-error
+			return !value.includes(record[field]);
+		case "contains":
+			if (isInsensitive) {
+				return insensitiveContains(record[field], value);
+			}
+			return record[field]?.includes(value);
+		case "starts_with":
+			if (isInsensitive) {
+				return insensitiveStartsWith(record[field], value);
+			}
+			return record[field].startsWith(value);
+		case "ends_with":
+			if (isInsensitive) {
+				return insensitiveEndsWith(record[field], value);
+			}
+			return record[field].endsWith(value);
+		case "ne":
+			if (isInsensitive) {
+				return !insensitiveCompare(record[field], value);
+			}
+			// Mirror `eq null`: an unset field is null.
+			if (value === null) {
+				return record[field] != null;
+			}
+			return record[field] !== value;
+		case "gt":
+			return value != null && Boolean(record[field] > value);
+		case "gte":
+			return value != null && Boolean(record[field] >= value);
+		case "lt":
+			return value != null && Boolean(record[field] < value);
+		case "lte":
+			return value != null && Boolean(record[field] <= value);
+		default:
+			if (isInsensitive) {
+				return insensitiveCompare(record[field], value);
+			}
+			// Treat undefined and null as equivalent for `eq null`
+			// predicates. Rows created without a nullable field
+			// (the adapter factory's `transformInput` skips
+			// `undefined`) store the field as `undefined`; a
+			// CAS-style `WHERE field IS NULL` predicate from
+			// caller code must match those rows, mirroring SQL
+			// `IS NULL` and Mongo's missing-or-null semantics.
+			if (value === null) {
+				return record[field] == null;
+			}
+			return record[field] === value;
+	}
+}
+
+/**
+ * Match extra `incrementMany` guards the way SQL adapters group connectors:
+ * every AND clause, and at least one OR clause when any OR is present.
+ * Left-to-right evaluation would let an OR extra guard ignore a failed AND.
+ */
+function matchesGroupedWhere(record: any, where: CleanedWhere[]): boolean {
+	if (where.length === 0) return true;
+	const andClauses = where.filter((clause) => clause.connector !== "OR");
+	const orClauses = where.filter((clause) => clause.connector === "OR");
+	const andMatch = andClauses.every((clause) =>
+		evalWhereClause(record, clause),
+	);
+	const orMatch =
+		orClauses.length === 0 ||
+		orClauses.some((clause) => evalWhereClause(record, clause));
+	return andMatch && orMatch;
+}
+
 /**
  * Serial ids come from a counter shared by every adapter and transaction on
  * the same live database. A transaction writes to its own clone, so an id read
@@ -262,91 +356,14 @@ export const memoryAdapter = (
 							throw new Error(`Model ${model} not found`);
 						}
 
-						const evalClause = (record: any, clause: CleanedWhere): boolean => {
-							const { field, value, operator, mode = "sensitive" } = clause;
-							const isInsensitive =
-								mode === "insensitive" &&
-								(typeof value === "string" ||
-									(Array.isArray(value) &&
-										value.every((v) => typeof v === "string")));
-
-							switch (operator) {
-								case "in":
-									if (!Array.isArray(value)) {
-										throw new Error("Value must be an array");
-									}
-									if (isInsensitive) {
-										return insensitiveIn(record[field], value);
-									}
-									// @ts-expect-error
-									return value.includes(record[field]);
-								case "not_in":
-									if (!Array.isArray(value)) {
-										throw new Error("Value must be an array");
-									}
-									if (isInsensitive) {
-										return insensitiveNotIn(record[field], value);
-									}
-									// @ts-expect-error
-									return !value.includes(record[field]);
-								case "contains":
-									if (isInsensitive) {
-										return insensitiveContains(record[field], value);
-									}
-									return record[field]?.includes(value);
-								case "starts_with":
-									if (isInsensitive) {
-										return insensitiveStartsWith(record[field], value);
-									}
-									return record[field].startsWith(value);
-								case "ends_with":
-									if (isInsensitive) {
-										return insensitiveEndsWith(record[field], value);
-									}
-									return record[field].endsWith(value);
-								case "ne":
-									if (isInsensitive) {
-										return !insensitiveCompare(record[field], value);
-									}
-									// Mirror `eq null`: an unset field is null.
-									if (value === null) {
-										return record[field] != null;
-									}
-									return record[field] !== value;
-								case "gt":
-									return value != null && Boolean(record[field] > value);
-								case "gte":
-									return value != null && Boolean(record[field] >= value);
-								case "lt":
-									return value != null && Boolean(record[field] < value);
-								case "lte":
-									return value != null && Boolean(record[field] <= value);
-								default:
-									if (isInsensitive) {
-										return insensitiveCompare(record[field], value);
-									}
-									// Treat undefined and null as equivalent for `eq null`
-									// predicates. Rows created without a nullable field
-									// (the adapter factory's `transformInput` skips
-									// `undefined`) store the field as `undefined`; a
-									// CAS-style `WHERE field IS NULL` predicate from
-									// caller code must match those rows, mirroring SQL
-									// `IS NULL` and Mongo's missing-or-null semantics.
-									if (value === null) {
-										return record[field] == null;
-									}
-									return record[field] === value;
-							}
-						};
-
 						let records = table.filter((record: any) => {
 							if (!where.length || where.length === 0) {
 								return true;
 							}
 
-							let result = evalClause(record, where[0]!);
+							let result = evalWhereClause(record, where[0]!);
 							for (const clause of where) {
-								const clauseResult = evalClause(record, clause);
+								const clauseResult = evalWhereClause(record, clause);
 
 								if (clause.connector === "OR") {
 									result = result || clauseResult;
@@ -613,6 +630,14 @@ export const memoryAdapter = (
 						rows,
 					}) => {
 						if (rows.length === 0) return [];
+						const table = activeDb[model];
+						if (!table) {
+							logger.error(
+								`[MemoryAdapter] Model ${model} not found in the DB`,
+								Object.keys(activeDb),
+							);
+							throw new Error(`Model ${model} not found`);
+						}
 						const idField = getFieldName({
 							model: modelKey,
 							field: "id",
@@ -629,15 +654,11 @@ export const memoryAdapter = (
 									clause.connector !== "AND" ||
 									clause.value !== idEq.value,
 							);
-							const matches = convertWhereClause(
-								rest.length > 0 ? rest : row.where,
-								model,
-								modelKey,
-							);
-							const target = matches.find(
+							const target = table.find(
 								(record) => record[idField] === idEq.value,
 							);
 							if (!target) continue;
+							if (!matchesGroupedWhere(target, rest)) continue;
 							for (const [field, delta] of Object.entries(increment)) {
 								const current =
 									typeof target[field] === "number" ? target[field] : 0;
