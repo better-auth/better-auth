@@ -14,6 +14,7 @@ export const adapters = {
 export const generateSchema = async (opts: {
 	adapter: DBAdapter;
 	file?: string;
+	cwd?: string;
 	options: BetterAuthOptions;
 }): Promise<SchemaGeneratorResult> => {
 	const adapter = opts.adapter;

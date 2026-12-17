@@ -21,6 +21,8 @@ export interface SchemaGeneratorResult {
 export interface SchemaGenerator {
 	<Options extends BetterAuthOptions>(opts: {
 		file?: string;
+		/** Project directory. Defaults to `process.cwd()`. */
+		cwd?: string;
 		adapter: DBAdapter;
 		options: Options;
 	}): Promise<SchemaGeneratorResult>;
