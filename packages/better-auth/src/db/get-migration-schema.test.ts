@@ -971,6 +971,45 @@ describe("matchType", () => {
 	it("should still accept the spelled-out bigint name", () => {
 		expect(matchType("bigint", "number", "postgres")).toBe(true);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13443
+	 */
+	it("should accept mssql varchar and json columns for array fields", () => {
+		expect(matchType("varchar", "string[]", "mssql")).toBe(true);
+		expect(matchType("json", "string[]", "mssql")).toBe(true);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13443
+ */
+describe("SQLite array field schema diff", () => {
+	it("should not warn about its own text array columns on a subsequent run", async () => {
+		const warnings: string[] = [];
+		const config: BetterAuthOptions = {
+			database: new DatabaseSync(":memory:"),
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", required: false },
+					scores: { type: "number[]", required: false },
+				},
+			},
+			logger: {
+				log: (level, message) => {
+					if (level === "warn") warnings.push(message);
+				},
+			},
+		};
+
+		const initial = await getMigrations(config);
+		await initial.runMigrations();
+
+		const second = await getMigrations(config);
+		expect(second.toBeCreated).toHaveLength(0);
+		expect(second.toBeAdded).toHaveLength(0);
+		expect(warnings.filter((w) => w.includes("different type"))).toEqual([]);
+	});
 });
 
 /**
