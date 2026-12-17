@@ -366,6 +366,8 @@ findMany: async ({ model, where, limit, select, sortBy, offset, join }) => {
 };
 ```
 
+Every method that takes `where` receives a flat list of clauses. `connector` is `"AND"` (the default) or `"OR"`. Apply every `AND` clause, and if any clause uses `"OR"`, also require at least one of those to match. The list cannot nest, so `(A AND B) OR C` cannot be expressed.
+
 ### `count` method
 
 The `count` method is used to count the number of records in the database.
