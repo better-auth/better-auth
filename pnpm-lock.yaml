@@ -2281,13 +2281,10 @@ importers:
     dependencies:
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.6
       jose:
         specifier: ^6.2.3
         version: 6.2.3
-      zod:
-        specifier: 4.6.7
-        version: 4.6.7
     devDependencies:
       '@better-auth/core':
         specifier: workspace:*

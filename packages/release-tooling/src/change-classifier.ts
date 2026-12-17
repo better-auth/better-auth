@@ -96,6 +96,7 @@ const PATH_TO_DOMAIN = [
 	["packages/better-auth/src/plugins/mcp/", "identity"],
 	["packages/better-auth/src/plugins/device-authorization/", "identity"],
 	["packages/cimd/", "identity"],
+	["packages/xaa/", "identity"],
 	["packages/better-auth/src/plugins/magic-link/", "credentials"],
 	["packages/better-auth/src/plugins/email-otp/", "credentials"],
 	["packages/better-auth/src/plugins/phone-number/", "credentials"],
@@ -229,6 +230,7 @@ export function isMaintenanceBranch(branch: string): boolean {
 const SCOPE_TO_PACKAGE = new Map(
 	Object.entries({
 		cimd: "@better-auth/cimd",
+		xaa: "@better-auth/xaa",
 		sso: "@better-auth/sso",
 		scim: "@better-auth/scim",
 		passkey: "@better-auth/passkey",
@@ -255,6 +257,7 @@ const SCOPE_TO_PACKAGE = new Map(
  */
 const PATH_TO_PACKAGE = [
 	["packages/cimd/", "@better-auth/cimd"],
+	["packages/xaa/", "@better-auth/xaa"],
 	["packages/sso/", "@better-auth/sso"],
 	["packages/scim/", "@better-auth/scim"],
 	["packages/passkey/", "@better-auth/passkey"],

@@ -1,4 +1,5 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
+import type { BetterAuthOptions } from "better-auth";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { JSONWebKeySet, JWK } from "jose";
@@ -29,6 +30,7 @@ import {
 	XAA_TOKEN_EXCHANGE_GRANT_TYPE,
 } from "./constants";
 import { createXaaOAuthExtension, xaa } from "./index";
+import { createRemoteJwksResolver } from "./jwks";
 import type { XaaFetch, XaaIdJagClaims, XaaIdJagIssuedEvent } from "./types";
 
 function basicAuthHeader(clientId: string, clientSecret: string): string {
@@ -303,9 +305,15 @@ describe("XAA (Cross-App Access / ID-JAG) plugin", () => {
 			.sign(idpKeyPair.privateKey);
 
 		// Route fetch between the two Better Auth test instances
+		const idpOrigin = new URL(idpBaseUrl).origin;
 		const routedFetch: XaaFetch = async (input, init) => {
-			const url = String(input);
-			if (url.startsWith(idpBaseUrl)) {
+			const requestUrl =
+				typeof input === "string"
+					? input
+					: input instanceof URL
+						? input.toString()
+						: input.url;
+			if (new URL(requestUrl).origin === idpOrigin) {
 				return idp.customFetchImpl(input, init);
 			}
 			return resourceAs.customFetchImpl(input, init);
@@ -499,7 +507,7 @@ describe("XAA (Cross-App Access / ID-JAG) plugin", () => {
 			),
 		};
 
-		// 1. Missing client auth -> invalid_client
+		// 1. Missing client auth -> invalid_client (§4.3.3)
 		const noAuth = await postToken(idp.customFetchImpl, tokenUrl, {
 			grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
 			requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
@@ -507,7 +515,21 @@ describe("XAA (Cross-App Access / ID-JAG) plugin", () => {
 			subject_token: validIdToken,
 			subject_token_type: XAA_ID_TOKEN_TYPE,
 		});
-		expect(noAuth.body.error).toBe("invalid_request");
+		expect(noAuth.body.error).toBe("invalid_client");
+
+		const noSecretWithClientId = await postToken(
+			idp.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				client_id: idpClient.clientId,
+				audience: resourceAsBaseUrl,
+				subject_token: validIdToken,
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+		);
+		expect(noSecretWithClientId.body.error).toBe("invalid_client");
 
 		const badAuth = await postToken(
 			idp.customFetchImpl,
@@ -1347,5 +1369,1143 @@ describe("XAA (Cross-App Access / ID-JAG) plugin", () => {
 		expect(claims.email).toBe(user.email);
 		expect(claims.aud).toBe(resourceAsBaseUrl);
 		expect(claims.resource).toBe(resourceIdentifier);
+	});
+
+	it("rejects signingAlgorithm absent from signingAlgorithmsSupported", () => {
+		expect(() =>
+			createXaaOAuthExtension({
+				idp: {
+					signingAlgorithm: "ES256",
+					signingAlgorithmsSupported: ["RS256"],
+				},
+			}),
+		).toThrow(/signingAlgorithmsSupported/);
+	});
+
+	it("interoperates when both IdP and Resource AS use default signing algorithms (jwt() EdDSA)", async () => {
+		let targetRsClientId = "";
+		const idp = await getTestInstance({
+			baseURL: idpBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({ jwt: { issuer: idpBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "email"],
+				}),
+				xaa({
+					idp: {
+						audiences: [
+							{
+								audience: resourceAsBaseUrl,
+								resources: [resourceIdentifier],
+								allowedScopes: ["chat.read"],
+							},
+						],
+						verifySubjectToken: async () => ({
+							sub: "user-eddsa",
+							email: "test@test.com",
+						}),
+						authorize: async () => ({
+							allow: true,
+							clientId: targetRsClientId,
+						}),
+					},
+				}),
+			],
+		});
+
+		const { headers: idpHeaders } = await idp.signInWithTestUser();
+		const idpClient = await registerConfidentialClient(idp.auth, idpHeaders, {
+			grantTypes: ["authorization_code", XAA_TOKEN_EXCHANGE_GRANT_TYPE],
+		});
+
+		const resourceAs = await getTestInstance({
+			baseURL: resourceAsBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({ jwt: { issuer: resourceAsBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [resourceIdentifier],
+					enforcePerClientResources: false,
+					scopes: ["openid", "chat.read"],
+				}),
+				xaa({
+					resourceServer: {
+						fetch: idp.customFetchImpl,
+						trustedIssuers: [
+							{
+								issuer: idpBaseUrl,
+								jwksUri: `${idpBaseUrl}/api/auth/jwks`,
+								matchUserByEmail: true,
+							},
+						],
+					},
+				}),
+			],
+		});
+
+		const { headers: rsHeaders } = await resourceAs.signInWithTestUser();
+		const rsClient = await registerConfidentialClient(
+			resourceAs.auth,
+			rsHeaders,
+			{
+				grantTypes: [XAA_JWT_BEARER_GRANT_TYPE],
+				scopes: ["chat.read"],
+				resources: [resourceIdentifier],
+			},
+		);
+		targetRsClientId = rsClient.clientId;
+
+		const issued = await postToken(
+			idp.customFetchImpl,
+			`${idpBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				resource: resourceIdentifier,
+				scope: "chat.read",
+				subject_token: "verified-by-callback",
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+			{
+				authorization: basicAuthHeader(
+					idpClient.clientId,
+					idpClient.clientSecret,
+				),
+			},
+		);
+		expect(issued.status).toBe(200);
+		const idJag = String(issued.body.access_token);
+		expect(decodeProtectedHeader(idJag).alg).toBe("EdDSA");
+
+		const redeemed = await postToken(
+			resourceAs.customFetchImpl,
+			`${resourceAsBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_JWT_BEARER_GRANT_TYPE,
+				assertion: idJag,
+			},
+			{
+				authorization: basicAuthHeader(
+					rsClient.clientId,
+					rsClient.clientSecret,
+				),
+			},
+		);
+		expect(redeemed.status).toBe(200);
+		expect(redeemed.body.scope).toBe("chat.read");
+	});
+
+	it("prevents scope allowlist bypass on both IdP issuance and Resource AS redemption", async () => {
+		const idpKeyPair = await generateKeyPair("RS256");
+		const idpPublicJwk = {
+			...(await exportJWK(idpKeyPair.publicKey)),
+			kid: "idp-scope-1",
+			alg: "RS256",
+			use: "sig",
+		};
+		let policyReturnEmptyScopes = false;
+		let capturedRequestedResources: string[] | undefined;
+		let capturedResolvedResources: string[] | undefined;
+
+		const idp = await getTestInstance({
+			baseURL: idpBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({
+					jwt: {
+						issuer: idpBaseUrl,
+						sign: async (payload, header) =>
+							new SignJWT(payload)
+								.setProtectedHeader({
+									alg: "RS256",
+									kid: "idp-scope-1",
+									...(header?.typ ? { typ: header.typ } : {}),
+								})
+								.sign(idpKeyPair.privateKey),
+					},
+					jwks: {
+						keyPairConfig: { alg: "RS256" },
+						remoteUrl: `${idpBaseUrl}/api/auth/jwks`,
+					},
+				}),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "email"],
+				}),
+				xaa({
+					idp: {
+						signingAlgorithm: "RS256",
+						audiences: [
+							{
+								audience: resourceAsBaseUrl,
+								resources: [resourceIdentifier],
+								defaultResources: [resourceIdentifier],
+								allowedScopes: ["chat.read"],
+							},
+						],
+						verifySubjectToken: async () => ({
+							sub: "user-1",
+							email: "test@test.com",
+						}),
+						authorize: async ({ requestedResources, resolvedResources }) => {
+							capturedRequestedResources = requestedResources;
+							capturedResolvedResources = resolvedResources;
+							return {
+								allow: true,
+								clientId: rsClient.clientId,
+								...(policyReturnEmptyScopes ? { scopes: [] } : {}),
+								extraClaims: {
+									custom_claim: "kept",
+									cnf: { jkt: "spoofed-jkt" },
+									aud_tenant: "spoofed-tenant",
+								},
+							};
+						},
+					},
+				}),
+			],
+		});
+
+		const resourceAs = await getTestInstance({
+			baseURL: resourceAsBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({ jwt: { issuer: resourceAsBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [resourceIdentifier],
+					enforcePerClientResources: false,
+					scopes: ["openid", "chat.read", "chat.admin"],
+				}),
+				xaa({
+					resourceServer: {
+						trustedIssuers: [
+							{
+								issuer: idpBaseUrl,
+								jwks: { keys: [idpPublicJwk] },
+								algorithms: ["RS256"],
+								matchUserByEmail: true,
+							},
+						],
+					},
+				}),
+			],
+		});
+
+		const { headers: idpHeaders } = await idp.signInWithTestUser();
+		const idpClient = await registerConfidentialClient(idp.auth, idpHeaders, {
+			grantTypes: ["authorization_code", XAA_TOKEN_EXCHANGE_GRANT_TYPE],
+		});
+		const { user: rsUser, headers: rsHeaders } =
+			await resourceAs.signInWithTestUser();
+		const rsClient = await registerConfidentialClient(
+			resourceAs.auth,
+			rsHeaders,
+			{
+				grantTypes: [XAA_JWT_BEARER_GRANT_TYPE],
+				scopes: ["chat.read", "chat.admin"],
+				resources: [resourceIdentifier],
+			},
+		);
+		const idpAuth = {
+			authorization: basicAuthHeader(
+				idpClient.clientId,
+				idpClient.clientSecret,
+			),
+		};
+		const rsAuth = {
+			authorization: basicAuthHeader(rsClient.clientId, rsClient.clientSecret),
+		};
+
+		// 1. Requesting ONLY disallowed scope must fail with invalid_scope (never emit scope-less ID-JAG)
+		const disallowedOnly = await postToken(
+			idp.customFetchImpl,
+			`${idpBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				scope: "chat.admin",
+				subject_token: "id-tok",
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+			idpAuth,
+		);
+		expect(disallowedOnly.status).toBe(400);
+		expect(disallowedOnly.body.error).toBe("invalid_scope");
+
+		// 2. Policy explicitly returning scopes: [] must fail with invalid_scope
+		policyReturnEmptyScopes = true;
+		const emptyPolicyScopes = await postToken(
+			idp.customFetchImpl,
+			`${idpBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				scope: "chat.read",
+				subject_token: "id-tok",
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+			idpAuth,
+		);
+		expect(emptyPolicyScopes.status).toBe(400);
+		expect(emptyPolicyScopes.body.error).toBe("invalid_scope");
+		policyReturnEmptyScopes = false;
+
+		// 3. Omitting scope when allowedScopes is configured stamps allowedScopes on the ID-JAG,
+		// so Hop 2 cannot escalate to chat.admin; also verify requestedResources vs resolvedResources
+		// and extraClaims reserved-claim stripping.
+		const omittedScope = await postToken(
+			idp.customFetchImpl,
+			`${idpBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				subject_token: "id-tok",
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+			idpAuth,
+		);
+		expect(omittedScope.status).toBe(200);
+		expect(capturedRequestedResources).toEqual([]);
+		expect(capturedResolvedResources).toEqual([resourceIdentifier]);
+		const issuedClaims = decodeJwt(
+			String(omittedScope.body.access_token),
+		) as XaaIdJagClaims;
+		expect(issuedClaims.scope).toBe("chat.read");
+		expect(issuedClaims.custom_claim).toBe("kept");
+		expect(issuedClaims.cnf).toBeUndefined();
+		expect(issuedClaims.aud_tenant).toBeUndefined();
+
+		const escalateAtRs = await postToken(
+			resourceAs.customFetchImpl,
+			`${resourceAsBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_JWT_BEARER_GRANT_TYPE,
+				assertion: String(omittedScope.body.access_token),
+				scope: "chat.admin",
+			},
+			rsAuth,
+		);
+		expect(escalateAtRs.status).toBe(400);
+		expect(escalateAtRs.body.error).toBe("invalid_scope");
+
+		// 4. Redemption of an external ID-JAG with explicitly empty `scope: ""` must NOT fall back to body.scope
+		const now = Math.floor(Date.now() / 1000);
+		const emptyScopeJag = await new SignJWT({
+			iss: idpBaseUrl,
+			sub: "user-1",
+			aud: resourceAsBaseUrl,
+			client_id: rsClient.clientId,
+			jti: "jti-empty-scope",
+			iat: now,
+			exp: now + 120,
+			resource: resourceIdentifier,
+			scope: "",
+			email: rsUser.email,
+		})
+			.setProtectedHeader({
+				alg: "RS256",
+				kid: "idp-scope-1",
+				typ: XAA_ID_JAG_JWT_TYP,
+			})
+			.sign(idpKeyPair.privateKey);
+
+		const emptyScopeRedeem = await postToken(
+			resourceAs.customFetchImpl,
+			`${resourceAsBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_JWT_BEARER_GRANT_TYPE,
+				assertion: emptyScopeJag,
+				scope: "chat.admin",
+			},
+			rsAuth,
+		);
+		expect(emptyScopeRedeem.status).toBe(400);
+		expect(emptyScopeRedeem.body.error).toBe("invalid_scope");
+	});
+
+	it("enforces atomic single-use ID-JAG replay protection across concurrent independent workers", async () => {
+		const idpKeyPair = await generateKeyPair("RS256");
+		const idpPublicJwk = {
+			...(await exportJWK(idpKeyPair.publicKey)),
+			kid: "idp-race-1",
+			alg: "RS256",
+			use: "sig",
+		};
+
+		const resourceAs = await getTestInstance({
+			baseURL: resourceAsBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({ jwt: { issuer: resourceAsBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [resourceIdentifier],
+					enforcePerClientResources: false,
+					scopes: ["openid", "chat.read"],
+				}),
+				xaa({
+					resourceServer: {
+						trustedIssuers: [
+							{
+								issuer: idpBaseUrl,
+								jwks: { keys: [idpPublicJwk] },
+								algorithms: ["RS256"],
+								matchUserByEmail: true,
+							},
+						],
+					},
+				}),
+			],
+		});
+
+		const { user, headers: rsHeaders } = await resourceAs.signInWithTestUser();
+		const rsClient = await registerConfidentialClient(
+			resourceAs.auth,
+			rsHeaders,
+			{
+				grantTypes: [XAA_JWT_BEARER_GRANT_TYPE],
+				scopes: ["chat.read"],
+				resources: [resourceIdentifier],
+			},
+		);
+		const rsCtx = await resourceAs.auth.$context;
+
+		// Build a second independent Better Auth instance sharing the exact same database
+		// (simulating two separate worker processes with zero shared in-memory state).
+		const sharedDatabase = (rsCtx.options as BetterAuthOptions).database;
+		const worker2 = await getTestInstance(
+			{
+				baseURL: resourceAsBaseUrl,
+				database: sharedDatabase,
+				advanced: { useSecureCookies: false },
+				plugins: [
+					jwt({ jwt: { issuer: resourceAsBaseUrl } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resources: [resourceIdentifier],
+						enforcePerClientResources: false,
+						scopes: ["openid", "chat.read"],
+					}),
+					xaa({
+						resourceServer: {
+							trustedIssuers: [
+								{
+									issuer: idpBaseUrl,
+									jwks: { keys: [idpPublicJwk] },
+									algorithms: ["RS256"],
+									matchUserByEmail: true,
+								},
+							],
+						},
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+
+		const now = Math.floor(Date.now() / 1000);
+		const singleUseJag = await new SignJWT({
+			iss: idpBaseUrl,
+			sub: "race-user",
+			aud: resourceAsBaseUrl,
+			client_id: rsClient.clientId,
+			jti: "jti-cross-worker-race",
+			iat: now,
+			exp: now + 120,
+			resource: resourceIdentifier,
+			scope: "chat.read",
+			email: user.email,
+		})
+			.setProtectedHeader({
+				alg: "RS256",
+				kid: "idp-race-1",
+				typ: XAA_ID_JAG_JWT_TYP,
+			})
+			.sign(idpKeyPair.privateKey);
+
+		const tokenUrl = `${resourceAsBaseUrl}/api/auth/oauth2/token`;
+		const authHeaders = {
+			authorization: basicAuthHeader(rsClient.clientId, rsClient.clientSecret),
+		};
+
+		const [res1, res2] = await Promise.all([
+			postToken(
+				resourceAs.customFetchImpl,
+				tokenUrl,
+				{ grant_type: XAA_JWT_BEARER_GRANT_TYPE, assertion: singleUseJag },
+				authHeaders,
+			),
+			postToken(
+				worker2.customFetchImpl,
+				tokenUrl,
+				{ grant_type: XAA_JWT_BEARER_GRANT_TYPE, assertion: singleUseJag },
+				authHeaders,
+			),
+		]);
+
+		const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+		expect(statuses).toEqual([200, 400]);
+		const failed = res1.status === 400 ? res1 : res2;
+		expect(failed.body.error).toBe("invalid_grant");
+	});
+
+	it("enforces session expiry and mTLS certificate binding on refresh token subject exchanges", async () => {
+		let presentedCert: string | undefined;
+		const idp = await getTestInstance({
+			baseURL: idpBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({
+					jwt: { issuer: idpBaseUrl },
+					jwks: { keyPairConfig: { alg: "RS256" } },
+				}),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "email", "offline_access"],
+				}),
+				xaa({
+					idp: {
+						allowRefreshTokenSubject: true,
+						signingAlgorithm: "RS256",
+						getClientCertificateThumbprint: () => presentedCert,
+						audiences: [
+							{
+								audience: resourceAsBaseUrl,
+								resources: [resourceIdentifier],
+								allowedScopes: ["chat.read"],
+							},
+						],
+					},
+				}),
+			],
+		});
+
+		const { user, headers: idpHeaders } = await idp.signInWithTestUser();
+		const idpClient = await registerConfidentialClient(idp.auth, idpHeaders, {
+			grantTypes: [
+				"authorization_code",
+				"refresh_token",
+				XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+			],
+		});
+		const ctx = await idp.auth.$context;
+		const hash = async (raw: string) =>
+			base64url.encode(
+				new Uint8Array(
+					await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)),
+				),
+			);
+
+		// Create an expired session
+		const expiredSession = await ctx.adapter.create<{ id: string }>({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "expired-session-tok",
+				expiresAt: new Date(Date.now() - 60_000),
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		// 1. Session-bound refresh token (no offline_access) bound to expired session -> MUST fail
+		const sessionBoundRaw = "rt-session-bound-expired";
+		await ctx.adapter.create({
+			model: "oauthRefreshToken",
+			data: {
+				token: await hash(sessionBoundRaw),
+				clientId: idpClient.clientId,
+				userId: user.id,
+				sessionId: expiredSession.id,
+				scopes: ["openid", "email"],
+				createdAt: new Date(),
+				expiresAt: new Date(Date.now() + 60_000),
+			},
+		});
+
+		const authHeaders = {
+			authorization: basicAuthHeader(
+				idpClient.clientId,
+				idpClient.clientSecret,
+			),
+		};
+		const tokenUrl = `${idpBaseUrl}/api/auth/oauth2/token`;
+
+		const expiredSessionRes = await postToken(
+			idp.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				resource: resourceIdentifier,
+				scope: "chat.read",
+				subject_token: sessionBoundRaw,
+				subject_token_type: XAA_REFRESH_TOKEN_TYPE,
+			},
+			authHeaders,
+		);
+		expect(expiredSessionRes.status).toBe(400);
+		expect(expiredSessionRes.body.error).toBe("invalid_request");
+
+		// 2. offline_access refresh token bound to expired session -> MUST still succeed
+		const offlineRaw = "rt-offline-expired-session";
+		await ctx.adapter.create({
+			model: "oauthRefreshToken",
+			data: {
+				token: await hash(offlineRaw),
+				clientId: idpClient.clientId,
+				userId: user.id,
+				sessionId: expiredSession.id,
+				scopes: ["openid", "email", "offline_access"],
+				createdAt: new Date(),
+				expiresAt: new Date(Date.now() + 60_000),
+			},
+		});
+
+		const offlineRes = await postToken(
+			idp.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				resource: resourceIdentifier,
+				scope: "chat.read",
+				subject_token: offlineRaw,
+				subject_token_type: XAA_REFRESH_TOKEN_TYPE,
+			},
+			authHeaders,
+		);
+		expect(offlineRes.status).toBe(200);
+
+		// 3. mTLS-bound refresh token -> rejected without matching cert, accepted with matching cert
+		const mtlsRaw = "rt-mtls-bound";
+		await ctx.adapter.create({
+			model: "oauthRefreshToken",
+			data: {
+				token: await hash(mtlsRaw),
+				clientId: idpClient.clientId,
+				userId: user.id,
+				scopes: ["openid", "email", "offline_access"],
+				confirmation: { "x5t#S256": "bound-cert-thumbprint" },
+				createdAt: new Date(),
+				expiresAt: new Date(Date.now() + 60_000),
+			},
+		});
+
+		presentedCert = undefined;
+		const noCertRes = await postToken(
+			idp.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				resource: resourceIdentifier,
+				scope: "chat.read",
+				subject_token: mtlsRaw,
+				subject_token_type: XAA_REFRESH_TOKEN_TYPE,
+			},
+			authHeaders,
+		);
+		expect(noCertRes.status).toBe(400);
+		expect(noCertRes.body.error).toBe("invalid_request");
+
+		presentedCert = "bound-cert-thumbprint";
+		const matchingCertRes = await postToken(
+			idp.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				resource: resourceIdentifier,
+				scope: "chat.read",
+				subject_token: mtlsRaw,
+				subject_token_type: XAA_REFRESH_TOKEN_TYPE,
+			},
+			authHeaders,
+		);
+		expect(matchingCertRes.status).toBe(200);
+	});
+
+	it("enforces audTenant presence, dpopBoundAccessTokens vs mTLS, RAR subsetting, RFC 8707 URIs, and strict ID-token validation", async () => {
+		const idpKeyPair = await generateKeyPair("RS256");
+		const idpPublicJwk = {
+			...(await exportJWK(idpKeyPair.publicKey)),
+			kid: "idp-strict-1",
+			alg: "RS256",
+			use: "sig",
+		};
+		const dpopKeyPair = await generateKeyPair("ES256");
+		const dpopPublicJwk = await exportJWK(dpopKeyPair.publicKey);
+		const dpopJkt = await calculateJwkThumbprint(dpopPublicJwk);
+
+		// IdP with local ID token verification
+		const idp = await getTestInstance({
+			baseURL: idpBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({
+					jwt: { issuer: idpBaseUrl },
+					jwks: {
+						disablePrivateKeyEncryption: true,
+						keyPairConfig: { alg: "RS256" },
+					},
+				}),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "email"],
+				}),
+				xaa({
+					idp: {
+						signingAlgorithm: "RS256",
+						audiences: [
+							{
+								audience: resourceAsBaseUrl,
+								resources: [resourceIdentifier],
+								allowedScopes: ["chat.read"],
+							},
+						],
+					},
+				}),
+			],
+		});
+		const { user: idpUser, headers: idpHeaders } =
+			await idp.signInWithTestUser();
+		const idpClient = await registerConfidentialClient(idp.auth, idpHeaders, {
+			grantTypes: ["authorization_code", XAA_TOKEN_EXCHANGE_GRANT_TYPE],
+		});
+		const { signJWT } = await import("better-auth/plugins");
+		const idpCtx = await idp.auth.$context;
+		const jwtPlugin = idpCtx.getPlugin("jwt");
+
+		// Non-ID-token arbitrary explicit typ (`custom+jwt`) must be rejected
+		const customTypToken = await signJWT(
+			{ context: idpCtx } as Parameters<typeof signJWT>[0],
+			{
+				options: jwtPlugin?.options ?? {},
+				header: { typ: "custom+jwt" },
+				signingAlgorithm: "RS256",
+				payload: {
+					iss: idpBaseUrl,
+					sub: idpUser.id,
+					aud: idpClient.clientId,
+					iat: Math.floor(Date.now() / 1000),
+					exp: Math.floor(Date.now() / 1000) + 300,
+				},
+			},
+		);
+		const customTypRes = await postToken(
+			idp.customFetchImpl,
+			`${idpBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				subject_token: customTypToken,
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+			{
+				authorization: basicAuthHeader(
+					idpClient.clientId,
+					idpClient.clientSecret,
+				),
+			},
+		);
+		expect(customTypRes.status).toBe(400);
+		expect(customTypRes.body.error).toBe("invalid_request");
+
+		// ID token missing `exp` must be rejected — sign directly with the stored
+		// JWKS private key so `signJWT` does not inject a default `exp`.
+		const { importJWK } = await import("jose");
+		const storedKey = await idpCtx.adapter.findOne<{
+			id: string;
+			privateKey: string;
+		}>({
+			model: "jwks",
+			where: [],
+		});
+		const privateJwk = JSON.parse(storedKey!.privateKey) as JWK;
+		const signingKey = await importJWK(privateJwk, "RS256");
+		const noExpToken = await new SignJWT({
+			iss: idpBaseUrl,
+			sub: idpUser.id,
+			aud: idpClient.clientId,
+			iat: Math.floor(Date.now() / 1000),
+		})
+			.setProtectedHeader({ alg: "RS256", kid: storedKey!.id })
+			.sign(signingKey);
+		const noExpRes = await postToken(
+			idp.customFetchImpl,
+			`${idpBaseUrl}/api/auth/oauth2/token`,
+			{
+				grant_type: XAA_TOKEN_EXCHANGE_GRANT_TYPE,
+				requested_token_type: XAA_ID_JAG_TOKEN_TYPE,
+				audience: resourceAsBaseUrl,
+				subject_token: noExpToken,
+				subject_token_type: XAA_ID_TOKEN_TYPE,
+			},
+			{
+				authorization: basicAuthHeader(
+					idpClient.clientId,
+					idpClient.clientSecret,
+				),
+			},
+		);
+		expect(noExpRes.status).toBe(400);
+		expect(noExpRes.body.error).toBe("invalid_request");
+
+		// Resource AS checking audTenant, dpopBoundAccessTokens vs mTLS, RAR subsetting, RFC 8707 URIs
+		const resourceAs = await getTestInstance({
+			baseURL: resourceAsBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({ jwt: { issuer: resourceAsBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [resourceIdentifier],
+					enforcePerClientResources: false,
+					scopes: ["openid", "chat.read"],
+				}),
+				xaa({
+					resourceServer: {
+						getClientCertificateThumbprint: () => "client-mtls-cert",
+						trustedIssuers: [
+							{
+								issuer: idpBaseUrl,
+								jwks: { keys: [idpPublicJwk] },
+								algorithms: ["RS256"],
+								audTenant: "required-tenant",
+								matchUserByEmail: true,
+							},
+						],
+					},
+				}),
+			],
+		});
+
+		const { user: rsUser, headers: rsHeaders } =
+			await resourceAs.signInWithTestUser();
+		const dpopClient = await registerConfidentialClient(
+			resourceAs.auth,
+			rsHeaders,
+			{
+				grantTypes: [XAA_JWT_BEARER_GRANT_TYPE, XAA_JWT_DPOP_GRANT_TYPE],
+				scopes: ["chat.read"],
+				resources: [resourceIdentifier],
+			},
+		);
+		const rsCtx = await resourceAs.auth.$context;
+		await rsCtx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: dpopClient.clientId }],
+			update: { dpopBoundAccessTokens: true },
+		});
+
+		const tokenUrl = `${resourceAsBaseUrl}/api/auth/oauth2/token`;
+		const rsAuth = {
+			authorization: basicAuthHeader(
+				dpopClient.clientId,
+				dpopClient.clientSecret,
+			),
+		};
+
+		const signJag = async (extra: Record<string, unknown>) => {
+			const now = Math.floor(Date.now() / 1000);
+			return new SignJWT({
+				iss: idpBaseUrl,
+				sub: "sub-1",
+				aud: resourceAsBaseUrl,
+				client_id: dpopClient.clientId,
+				jti: `jti-${Math.random().toString(36).slice(2)}`,
+				iat: now,
+				exp: now + 120,
+				aud_tenant: "required-tenant",
+				resource: resourceIdentifier,
+				scope: "chat.read",
+				email: rsUser.email,
+				...extra,
+			})
+				.setProtectedHeader({
+					alg: "RS256",
+					kid: "idp-strict-1",
+					typ: XAA_ID_JAG_JWT_TYP,
+				})
+				.sign(idpKeyPair.privateKey);
+		};
+
+		// 1. Missing aud_tenant when audTenant is configured -> invalid_grant
+		const missingAudTenant = await postToken(
+			resourceAs.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_JWT_BEARER_GRANT_TYPE,
+				assertion: await signJag({ aud_tenant: undefined }),
+			},
+			rsAuth,
+		);
+		expect(missingAudTenant.status).toBe(400);
+		expect(missingAudTenant.body.error).toBe("invalid_grant");
+
+		// 2. mTLS certificate MUST NOT bypass client.dpopBoundAccessTokens
+		const mtlsBypass = await postToken(
+			resourceAs.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_JWT_BEARER_GRANT_TYPE,
+				assertion: await signJag({
+					cnf: { "x5t#S256": "client-mtls-cert" },
+				}),
+			},
+			rsAuth,
+		);
+		expect(mtlsBypass.status).toBe(400);
+		expect(mtlsBypass.body.error).toBe("invalid_dpop_proof");
+
+		// 3. Invalid RFC 8707 resource URI (fragment) -> invalid_grant
+		const fragmentResource = await postToken(
+			resourceAs.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_JWT_BEARER_GRANT_TYPE,
+				assertion: await signJag({
+					resource: `${resourceIdentifier}#frag`,
+					cnf: { jkt: dpopJkt },
+				}),
+			},
+			{
+				...rsAuth,
+				DPoP: await createDpopProof({
+					privateKey: dpopKeyPair.privateKey,
+					publicJwk: dpopPublicJwk,
+					htm: "POST",
+					htu: tokenUrl,
+				}),
+			},
+		);
+		expect(fragmentResource.status).toBe(400);
+		expect(fragmentResource.body.error).toBe("invalid_grant");
+
+		// 4. RAR authorization_details widening on redemption -> invalid_authorization_details; narrowing -> 200
+		const rarJag = await signJag({
+			cnf: { jkt: dpopJkt },
+			authorization_details: [{ type: "mcp_tool", actions: ["read", "list"] }],
+		});
+		const rarWiden = await postToken(
+			resourceAs.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_JWT_DPOP_GRANT_TYPE,
+				assertion: rarJag,
+				authorization_details: JSON.stringify([
+					{ type: "mcp_tool", actions: ["delete"] },
+				]),
+			},
+			{
+				...rsAuth,
+				DPoP: await createDpopProof({
+					privateKey: dpopKeyPair.privateKey,
+					publicJwk: dpopPublicJwk,
+					htm: "POST",
+					htu: tokenUrl,
+				}),
+			},
+		);
+		expect(rarWiden.status).toBe(400);
+		expect(rarWiden.body.error).toBe("invalid_authorization_details");
+
+		const rarNarrow = await postToken(
+			resourceAs.customFetchImpl,
+			tokenUrl,
+			{
+				grant_type: XAA_JWT_DPOP_GRANT_TYPE,
+				assertion: rarJag,
+				authorization_details: JSON.stringify([
+					{ type: "mcp_tool", actions: ["read"] },
+				]),
+			},
+			{
+				...rsAuth,
+				DPoP: await createDpopProof({
+					privateKey: dpopKeyPair.privateKey,
+					publicJwk: dpopPublicJwk,
+					htm: "POST",
+					htu: tokenUrl,
+				}),
+			},
+		);
+		expect(rarNarrow.status).toBe(200);
+		expect(rarNarrow.body.token_type).toBe("DPoP");
+		expect(rarNarrow.body.authorization_details).toEqual([
+			{ type: "mcp_tool", actions: ["read"] },
+		]);
+	});
+
+	it("rejects mismatched metadata issuer, enforces streaming size cap, deduplicates concurrent fetches, and rate-limits forceRefresh", async () => {
+		const idpKeyPair = await generateKeyPair("RS256");
+		const idpPublicJwk = {
+			...(await exportJWK(idpKeyPair.publicKey)),
+			kid: "idp-jwks-1",
+			alg: "RS256",
+			use: "sig",
+		};
+
+		// 1. Mismatched metadata issuer -> returns null and ID-JAG exchange fails with invalid_grant
+		const mismatchedFetch: XaaFetch = async () =>
+			new Response(
+				JSON.stringify({
+					issuer: "https://evil-idp.example.com",
+					jwks_uri: "https://idp.example.com/jwks",
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		const resourceAs = await getTestInstance({
+			baseURL: resourceAsBaseUrl,
+			advanced: { useSecureCookies: false },
+			plugins: [
+				jwt({ jwt: { issuer: resourceAsBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [resourceIdentifier],
+					enforcePerClientResources: false,
+					scopes: ["openid", "chat.read"],
+				}),
+				xaa({
+					resourceServer: {
+						fetch: mismatchedFetch,
+						trustedIssuers: [
+							{
+								issuer: idpBaseUrl,
+								algorithms: ["RS256"],
+								matchUserByEmail: true,
+							},
+						],
+					},
+				}),
+			],
+		});
+		const { user, headers } = await resourceAs.signInWithTestUser();
+		const client = await registerConfidentialClient(resourceAs.auth, headers, {
+			grantTypes: [XAA_JWT_BEARER_GRANT_TYPE],
+			scopes: ["chat.read"],
+			resources: [resourceIdentifier],
+		});
+		const now = Math.floor(Date.now() / 1000);
+		const jag = await new SignJWT({
+			iss: idpBaseUrl,
+			sub: "user-1",
+			aud: resourceAsBaseUrl,
+			client_id: client.clientId,
+			jti: "jti-mismatch-meta",
+			iat: now,
+			exp: now + 120,
+			resource: resourceIdentifier,
+			scope: "chat.read",
+			email: user.email,
+		})
+			.setProtectedHeader({
+				alg: "RS256",
+				kid: "idp-jwks-1",
+				typ: XAA_ID_JAG_JWT_TYP,
+			})
+			.sign(idpKeyPair.privateKey);
+
+		const mismatchRes = await postToken(
+			resourceAs.customFetchImpl,
+			`${resourceAsBaseUrl}/api/auth/oauth2/token`,
+			{ grant_type: XAA_JWT_BEARER_GRANT_TYPE, assertion: jag },
+			{
+				authorization: basicAuthHeader(client.clientId, client.clientSecret),
+			},
+		);
+		expect(mismatchRes.status).toBe(400);
+		expect(mismatchRes.body.error).toBe("invalid_grant");
+
+		// 2. Streaming byte limit cancels oversized stream before consuming all chunks
+		let chunksPulled = 0;
+		const oversizedFetch: XaaFetch = async () => {
+			const stream = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					chunksPulled++;
+					if (chunksPulled > 20) {
+						controller.close();
+						return;
+					}
+					controller.enqueue(new Uint8Array(16 * 1024).fill(65));
+				},
+			});
+			return new Response(stream, {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		};
+		const oversizedResolver = createRemoteJwksResolver({
+			fetch: oversizedFetch,
+		});
+		const oversizedResult = await oversizedResolver.getJwks(
+			idpBaseUrl,
+			`${idpBaseUrl}/jwks`,
+		);
+		expect(oversizedResult).toBeNull();
+		// 64 KiB limit hit on the 5th 16 KiB chunk — stream cancelled well before 20 chunks
+		expect(chunksPulled).toBeLessThan(10);
+
+		// 3. Concurrent in-flight deduplication and forceRefresh cooldown
+		let fetchCount = 0;
+		const countingFetch: XaaFetch = async () => {
+			fetchCount++;
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			return new Response(JSON.stringify({ keys: [idpPublicJwk] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		};
+		const resolver = createRemoteJwksResolver({
+			fetch: countingFetch,
+			forceRefreshCooldownMs: 60_000,
+		});
+		// 3 concurrent calls share a single outbound request
+		const [a, b, c] = await Promise.all([
+			resolver.getJwks(idpBaseUrl, `${idpBaseUrl}/jwks`),
+			resolver.getJwks(idpBaseUrl, `${idpBaseUrl}/jwks`),
+			resolver.getJwks(idpBaseUrl, `${idpBaseUrl}/jwks`),
+		]);
+		expect(a).not.toBeNull();
+		expect(b).not.toBeNull();
+		expect(c).not.toBeNull();
+		expect(fetchCount).toBe(1);
+
+		// First forceRefresh hits network (count -> 2); subsequent forceRefreshes within cooldown use cache
+		await resolver.getJwks(idpBaseUrl, `${idpBaseUrl}/jwks`, {
+			forceRefresh: true,
+		});
+		expect(fetchCount).toBe(2);
+		await resolver.getJwks(idpBaseUrl, `${idpBaseUrl}/jwks`, {
+			forceRefresh: true,
+		});
+		await resolver.getJwks(idpBaseUrl, `${idpBaseUrl}/jwks`, {
+			forceRefresh: true,
+		});
+		expect(fetchCount).toBe(2);
 	});
 });

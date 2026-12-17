@@ -79,7 +79,7 @@ export const DEFAULT_ID_JAG_MAX_LIFETIME = 600;
  * Default JWS algorithms accepted for ID-JAG signatures
  * (draft-ietf-oauth-identity-assertion-authz-grant §3).
  */
-export const DEFAULT_ID_JAG_ALGORITHMS = ["RS256", "ES256"] as const;
+export const DEFAULT_ID_JAG_ALGORITHMS = ["RS256", "ES256", "EdDSA"] as const;
 
 /**
  * Default JWT clock tolerance in seconds.

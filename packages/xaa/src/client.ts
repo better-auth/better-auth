@@ -1,3 +1,4 @@
+import { encodeBasicCredentials } from "@better-auth/core/oauth2";
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import {
 	XAA_ID_JAG_GRANT_PROFILE,
@@ -162,16 +163,6 @@ export interface RequestCrossAppAccessOptions {
 	fetch?: XaaFetch | undefined;
 }
 
-function encodeBasicAuth(clientId: string, clientSecret: string): string {
-	const raw = `${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`;
-	const bytes = new TextEncoder().encode(raw);
-	let binary = "";
-	for (const byte of bytes) {
-		binary += String.fromCharCode(byte);
-	}
-	return `Basic ${btoa(binary)}`;
-}
-
 function applyClientAuth(
 	params: URLSearchParams,
 	headers: Record<string, string>,
@@ -180,7 +171,7 @@ function applyClientAuth(
 	if (!clientAuth) return;
 	switch (clientAuth.method) {
 		case "client_secret_basic":
-			headers.Authorization = encodeBasicAuth(
+			headers.Authorization = encodeBasicCredentials(
 				clientAuth.clientId,
 				clientAuth.clientSecret,
 			);

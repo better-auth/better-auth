@@ -164,6 +164,7 @@ export interface XaaIdpAuthorizeInput {
 	subjectTokenType: string;
 	requestedScopes: string[];
 	requestedResources: string[];
+	resolvedResources: string[];
 	requestedAuthorizationDetails?: XaaAuthorizationDetail[] | undefined;
 	actorToken?: string | undefined;
 	actorTokenType?: string | undefined;
@@ -350,7 +351,7 @@ export interface XaaTrustedIssuerConfig {
 	/**
 	 * Allowed JWS signing algorithms for this issuer.
 	 *
-	 * @default ["RS256", "ES256"]
+	 * @default ["RS256", "ES256", "EdDSA"]
 	 */
 	algorithms?: string[] | undefined;
 	/**

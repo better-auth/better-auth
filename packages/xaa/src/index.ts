@@ -50,6 +50,18 @@ export function createXaaOAuthExtension(
 		);
 	}
 
+	if (
+		options.idp?.signingAlgorithm &&
+		options.idp?.signingAlgorithmsSupported &&
+		!options.idp.signingAlgorithmsSupported.includes(
+			options.idp.signingAlgorithm,
+		)
+	) {
+		throw new BetterAuthError(
+			`xaa \`idp.signingAlgorithm\` ("${options.idp.signingAlgorithm}") must be included in \`idp.signingAlgorithmsSupported\`.`,
+		);
+	}
+
 	const grants: NonNullable<OAuthProviderExtension["grants"]> = {};
 
 	if (options.idp) {

@@ -1,3 +1,4 @@
+import { decodeBasicCredentials } from "@better-auth/core/oauth2";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import {
@@ -76,7 +77,7 @@ describe("XAA client helpers", () => {
 
 	it("detects silent DPoP downgrade in exchangeForIdJag (§9.11.1.1)", async () => {
 		const { privateKey } = await generateKeyPair("RS256");
-		const unsignedCnfIdJag = await new SignJWT({
+		const unboundIdJag = await new SignJWT({
 			iss: "https://idp.example.com",
 			sub: "user-1",
 			aud: "https://chat.example.com",
@@ -92,7 +93,7 @@ describe("XAA client helpers", () => {
 			new Response(
 				JSON.stringify({
 					issued_token_type: XAA_ID_JAG_TOKEN_TYPE,
-					access_token: unsignedCnfIdJag,
+					access_token: unboundIdJag,
 					token_type: "N_A",
 					expires_in: 300,
 				}),
@@ -163,5 +164,39 @@ describe("XAA client helpers", () => {
 		expect(capturedDpop).toBe("dpop-proof-token");
 		expect(result.tokenType).toBe("DPoP");
 		expect(result.accessToken).toBe("dpop-access-token");
+	});
+
+	it("form-URL-encodes client_secret_basic credentials containing '+' and reserved characters", async () => {
+		let capturedAuthorization = "";
+		const mockFetch: XaaFetch = async (_input, init) => {
+			capturedAuthorization =
+				(init?.headers as Record<string, string> | undefined)?.Authorization ??
+				"";
+			return new Response(
+				JSON.stringify({
+					access_token: "token",
+					token_type: "Bearer",
+					expires_in: 300,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		};
+
+		await exchangeIdJagForAccessToken({
+			tokenEndpoint: "https://chat.example.com/oauth2/token",
+			idJag: "dummy-id-jag",
+			clientAuth: {
+				method: "client_secret_basic",
+				clientId: "client+id!1",
+				clientSecret: "sec+ret:with spaces&chars",
+			},
+			fetch: mockFetch,
+		});
+
+		const decoded = decodeBasicCredentials(capturedAuthorization);
+		expect(decoded).toEqual({
+			clientId: "client+id!1",
+			clientSecret: "sec+ret:with spaces&chars",
+		});
 	});
 });

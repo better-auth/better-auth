@@ -66,8 +66,7 @@
     }
   },
   "dependencies": {
-    "jose": "^6.2.3",
-    "zod": "catalog:"
+    "jose": "^6.2.3"
   },
   "devDependencies": {
     "@better-auth/core": "workspace:*",

@@ -3,7 +3,6 @@ import type { OAuthOptions, Scope } from "@better-auth/oauth-provider";
 import { APIError } from "better-auth/api";
 import {
 	SAML_TRANSIENT_NAMEID_FORMAT,
-	XAA_ID_JAG_JWT_TYP,
 	XAA_SAML_NAMEID_FORMAT,
 } from "./constants";
 import type {
@@ -11,24 +10,10 @@ import type {
 	XaaSamlNameIdSubjectIdentifier,
 } from "./types";
 
-/**
- * Known explicit JWT `typ` values that identify tokens other than an OIDC ID
- * Token. An IdP MUST reject these as `subject_token` when `subject_token_type`
- * is `urn:ietf:params:oauth:token-type:id_token` (§4.3.3).
- */
-const NON_ID_TOKEN_JWT_TYPES = new Set([
-	"at+jwt",
-	"application/at+jwt",
-	XAA_ID_JAG_JWT_TYP,
-	`application/${XAA_ID_JAG_JWT_TYP}`,
-	"logout+jwt",
-	"application/logout+jwt",
-	"dpop+jwt",
-	"application/dpop+jwt",
-	"secevent+jwt",
-	"application/secevent+jwt",
-	"client-authentication+jwt",
-	"application/client-authentication+jwt",
+const DANGEROUS_RESOURCE_SCHEMES = new Set([
+	"javascript:",
+	"data:",
+	"vbscript:",
 ]);
 
 export function oauthError(
@@ -44,13 +29,48 @@ export function oauthError(
 	});
 }
 
+/**
+ * Returns `true` when a JWT `typ` header explicitly identifies a token type
+ * other than an OIDC ID Token. Per RFC 8725 §3.11 and XAA §4.3.3, an ID Token
+ * either omits `typ` or uses the generic `"JWT"` / `"application/jwt"` media
+ * type; any other explicit `typ` (such as `at+jwt`, `oauth-id-jag+jwt`,
+ * `logout+jwt`, `dpop+jwt`, `secevent+jwt`, etc.) MUST be rejected.
+ */
 export function isNonIdTokenJwtType(typ: unknown): boolean {
-	if (typeof typ !== "string") return false;
+	if (typ === undefined || typ === null) return false;
+	if (typeof typ !== "string") return true;
 	const normalized = typ.trim().toLowerCase();
 	if (!normalized || normalized === "jwt" || normalized === "application/jwt") {
 		return false;
 	}
-	return NON_ID_TOKEN_JWT_TYPES.has(normalized);
+	return true;
+}
+
+export function isValidResourceUri(value: string): boolean {
+	if (!value || value.includes("#")) return false;
+	let parsed: URL;
+	try {
+		parsed = new URL(value);
+	} catch {
+		return false;
+	}
+	return !DANGEROUS_RESOURCE_SCHEMES.has(parsed.protocol);
+}
+
+export function getConfirmationX5tS256(
+	confirmation: unknown,
+): string | undefined {
+	if (
+		!confirmation ||
+		typeof confirmation !== "object" ||
+		Array.isArray(confirmation)
+	) {
+		return undefined;
+	}
+	const thumbprint = (confirmation as Record<string, unknown>)["x5t#S256"];
+	return typeof thumbprint === "string" && thumbprint.length > 0
+		? thumbprint
+		: undefined;
 }
 
 export function parseScopeString(scope: unknown): string[] {
@@ -60,10 +80,24 @@ export function parseScopeString(scope: unknown): string[] {
 	return Array.from(new Set(trimmed.split(/\s+/).filter(Boolean)));
 }
 
-export function normalizeResourceInput(value: unknown): string[] {
+export function normalizeResourceInput(
+	value: unknown,
+	errorCode:
+		| "invalid_grant"
+		| "invalid_target"
+		| "invalid_request" = "invalid_grant",
+): string[] {
 	if (value === undefined || value === null) return [];
 	if (typeof value === "string") {
-		return value.length > 0 ? [value] : [];
+		if (value.length === 0) return [];
+		if (!isValidResourceUri(value)) {
+			oauthError(
+				"BAD_REQUEST",
+				errorCode,
+				"resource must be a valid RFC 8707 absolute URI without a fragment",
+			);
+		}
+		return [value];
 	}
 	if (Array.isArray(value)) {
 		const out: string[] = [];
@@ -71,8 +105,15 @@ export function normalizeResourceInput(value: unknown): string[] {
 			if (typeof item !== "string" || item.length === 0) {
 				oauthError(
 					"BAD_REQUEST",
-					"invalid_grant",
-					"resource claim must contain only non-empty strings",
+					errorCode,
+					"resource must contain only non-empty strings",
+				);
+			}
+			if (!isValidResourceUri(item)) {
+				oauthError(
+					"BAD_REQUEST",
+					errorCode,
+					"resource must be a valid RFC 8707 absolute URI without a fragment",
 				);
 			}
 			out.push(item);
@@ -81,8 +122,86 @@ export function normalizeResourceInput(value: unknown): string[] {
 	}
 	oauthError(
 		"BAD_REQUEST",
-		"invalid_grant",
-		"resource claim must be a string or non-empty array of strings",
+		errorCode,
+		"resource must be a string or non-empty array of strings",
+	);
+}
+
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== typeof b || a === null || b === null) return false;
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+			return false;
+		}
+		return a.every((item, idx) => stableJsonEqual(item, b[idx]));
+	}
+	if (typeof a === "object" && typeof b === "object") {
+		const aObj = a as Record<string, unknown>;
+		const bObj = b as Record<string, unknown>;
+		const aKeys = Object.keys(aObj);
+		const bKeys = Object.keys(bObj);
+		if (aKeys.length !== bKeys.length) return false;
+		return aKeys.every(
+			(key) =>
+				Object.prototype.hasOwnProperty.call(bObj, key) &&
+				stableJsonEqual(aObj[key], bObj[key]),
+		);
+	}
+	return false;
+}
+
+const RAR_ARRAY_SUBSET_FIELDS = new Set([
+	"locations",
+	"actions",
+	"datatypes",
+	"privileges",
+]);
+
+function detailIsCoveredBy(
+	requested: XaaAuthorizationDetail,
+	granted: XaaAuthorizationDetail,
+): boolean {
+	if (requested.type !== granted.type) return false;
+	for (const [key, reqVal] of Object.entries(requested)) {
+		if (key === "type" || reqVal === undefined) continue;
+		const grantVal = granted[key];
+		if (grantVal === undefined) return false;
+		if (
+			RAR_ARRAY_SUBSET_FIELDS.has(key) &&
+			Array.isArray(reqVal) &&
+			Array.isArray(grantVal)
+		) {
+			if (
+				!reqVal.every((item) =>
+					grantVal.some((allowed) => stableJsonEqual(item, allowed)),
+				)
+			) {
+				return false;
+			}
+			continue;
+		}
+		if (!stableJsonEqual(reqVal, grantVal)) {
+			return false;
+		}
+	}
+	// Any narrowing constraint present on the granted detail (e.g. identifier)
+	// must not be dropped by the requested detail.
+	for (const [key, grantVal] of Object.entries(granted)) {
+		if (key === "type" || grantVal === undefined) continue;
+		if (requested[key] === undefined) {
+			return false;
+		}
+	}
+	return true;
+}
+
+export function isAuthorizationDetailSubset(
+	requested: XaaAuthorizationDetail[],
+	granted: XaaAuthorizationDetail[],
+): boolean {
+	return requested.every((req) =>
+		granted.some((allowed) => detailIsCoveredBy(req, allowed)),
 	);
 }
 

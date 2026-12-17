@@ -41,12 +41,39 @@ import {
 	getDpopProofHeader,
 	getTokenEndpointUrl,
 	hasClientCredentialsInRequest,
+	isAuthorizationDetailSubset,
 	normalizeResourceInput,
 	oauthError,
 	parseAuthorizationDetails,
 	parseScopeString,
 	validateSamlNameIdSubjectIdentifier,
 } from "./utils";
+
+function clientRequiresDpopBoundAccessTokens(
+	client: SchemaClient<Scope[]>,
+): boolean {
+	if (client.dpopBoundAccessTokens === true) {
+		return true;
+	}
+	const rawMetadata = client.metadata as unknown;
+	if (!rawMetadata) {
+		return false;
+	}
+	if (typeof rawMetadata === "string") {
+		try {
+			const parsed = JSON.parse(rawMetadata) as Record<string, unknown>;
+			return parsed?.dpop_bound_access_tokens === true;
+		} catch {
+			return false;
+		}
+	}
+	if (typeof rawMetadata === "object" && !Array.isArray(rawMetadata)) {
+		return (
+			(rawMetadata as Record<string, unknown>).dpop_bound_access_tokens === true
+		);
+	}
+	return false;
+}
 
 async function resolveTrustedIssuer(
 	rsOptions: XaaResourceServerOptions,
@@ -66,11 +93,7 @@ async function resolveTrustedIssuer(
 					continue;
 				}
 			}
-			if (
-				candidate.audTenant &&
-				audTenant !== undefined &&
-				candidate.audTenant !== audTenant
-			) {
+			if (candidate.audTenant && candidate.audTenant !== audTenant) {
 				continue;
 			}
 			return candidate;
@@ -197,7 +220,6 @@ async function sha256Base64Url(input: string): Promise<string> {
 
 async function consumeIdJagJti(
 	ctx: GenericEndpointContext,
-	inFlightTokenIds: Set<string>,
 	issuer: string,
 	jti: string,
 	expiresAtSeconds: number,
@@ -205,31 +227,17 @@ async function consumeIdJagJti(
 ): Promise<void> {
 	const digest = await sha256Base64Url(`${issuer}\0${jti}`);
 	const identifier = `xaa:id-jag:jti:${digest}`;
-	if (inFlightTokenIds.has(identifier)) {
+	const reserved = await ctx.context.internalAdapter.reserveVerificationValue({
+		identifier,
+		value: "1",
+		expiresAt: new Date((expiresAtSeconds + clockTolerance) * 1000),
+	});
+	if (!reserved) {
 		oauthError(
 			"BAD_REQUEST",
 			"invalid_grant",
 			"ID-JAG assertion has already been used",
 		);
-	}
-	inFlightTokenIds.add(identifier);
-	try {
-		const existing =
-			await ctx.context.internalAdapter.findVerificationValue(identifier);
-		if (existing && new Date(existing.expiresAt).getTime() > Date.now()) {
-			oauthError(
-				"BAD_REQUEST",
-				"invalid_grant",
-				"ID-JAG assertion has already been used",
-			);
-		}
-		await ctx.context.internalAdapter.createVerificationValue({
-			identifier,
-			value: "1",
-			expiresAt: new Date((expiresAtSeconds + clockTolerance) * 1000),
-		});
-	} finally {
-		inFlightTokenIds.delete(identifier);
 	}
 }
 
@@ -244,7 +252,6 @@ export function createResourceServerGrantHandler(
 		fetch: rsOptions.fetch,
 		allowPrivateNetwork: rsOptions.allowPrivateNetwork,
 	});
-	const inFlightTokenIds = new Set<string>();
 
 	return async ({ ctx, opts, grantType, provider }) => {
 		const body = ctx.body as Record<string, unknown>;
@@ -256,6 +263,27 @@ export function createResourceServerGrantHandler(
 				"invalid_request",
 				"assertion parameter is required",
 			);
+		}
+
+		// Authenticate the client before any remote metadata/JWKS fetches when
+		// client authentication is required or credentials were presented, so
+		// unauthenticated invalid assertions cannot trigger outbound fetches.
+		const requireClientAuth = rsOptions.requireClientAuthentication !== false;
+		const clientPresentedCredentials = hasClientCredentialsInRequest(ctx);
+		let authenticatedClient:
+			| { clientId: string; client: SchemaClient<Scope[]> }
+			| undefined;
+		if (requireClientAuth || clientPresentedCredentials) {
+			if (!clientPresentedCredentials) {
+				oauthError(
+					"UNAUTHORIZED",
+					"invalid_client",
+					"Client authentication is required",
+				);
+			}
+			authenticatedClient = await provider.authenticateClient({
+				requireCredentials: true,
+			});
 		}
 
 		// 1. Validate JWS protected header (§4.4.1, RFC 8725 §3.11).
@@ -475,7 +503,6 @@ export function createResourceServerGrantHandler(
 		}
 		if (
 			trustedIssuer.audTenant &&
-			verifiedPayload.aud_tenant !== undefined &&
 			verifiedPayload.aud_tenant !== trustedIssuer.audTenant
 		) {
 			oauthError(
@@ -498,23 +525,18 @@ export function createResourceServerGrantHandler(
 		}
 
 		// 6. Client authentication & client_id continuity (§4.4, §4.4.1, §9.1).
-		const requireClientAuth = rsOptions.requireClientAuthentication !== false;
-		const clientPresentedCredentials = hasClientCredentialsInRequest(ctx);
 		let client: SchemaClient<Scope[]>;
 
-		if (requireClientAuth || clientPresentedCredentials) {
-			const authenticated = await provider.authenticateClient({
-				requireCredentials: true,
-			});
+		if (authenticatedClient) {
 			// §4.4.1: `client_id` claim MUST identify the authenticated client.
-			if (authenticated.clientId !== clientIdClaim) {
+			if (authenticatedClient.clientId !== clientIdClaim) {
 				oauthError(
 					"BAD_REQUEST",
 					"invalid_grant",
 					"ID-JAG client_id does not match the authenticated client",
 				);
 			}
-			client = authenticated.client;
+			client = authenticatedClient.client;
 		} else {
 			// §4.4: MUST reject a request that has neither client authentication
 			// nor a sender-constrained ID-JAG with `invalid_client`.
@@ -638,13 +660,22 @@ export function createResourceServerGrantHandler(
 			}
 		}
 
-		// §9.11.1.2.4 / §9.11.2.2: Reject unconstrained tokens when sender-constrained
-		// tokens are required by Resource AS policy or client metadata.
+		// §9.11.1.2.4 / RFC 9449 §5.2: Clients requiring DPoP-bound access tokens
+		// must receive a DPoP (`jkt`) confirmation — mTLS binding cannot satisfy it.
 		if (
-			!confirmation &&
-			(rsOptions.requireSenderConstrained === true ||
-				client.dpopBoundAccessTokens === true)
+			clientRequiresDpopBoundAccessTokens(client) &&
+			(!confirmation || !("jkt" in confirmation))
 		) {
+			oauthError(
+				"BAD_REQUEST",
+				"invalid_dpop_proof",
+				"DPoP proof header is required for this client",
+			);
+		}
+
+		// §9.11.1.2.4 / §9.11.2.2: Reject unconstrained tokens when sender-constrained
+		// tokens are required by Resource AS policy.
+		if (rsOptions.requireSenderConstrained === true && !confirmation) {
 			oauthError(
 				"BAD_REQUEST",
 				"invalid_grant",
@@ -700,7 +731,7 @@ export function createResourceServerGrantHandler(
 
 		const claimResources =
 			claims.resource !== undefined
-				? normalizeResourceInput(claims.resource)
+				? normalizeResourceInput(claims.resource, "invalid_grant")
 				: [];
 		if (claims.resource !== undefined && claimResources.length === 0) {
 			oauthError(
@@ -728,7 +759,7 @@ export function createResourceServerGrantHandler(
 			// down-scoping only — never widening beyond the ID-JAG.
 			const bodyResources =
 				body.resource !== undefined
-					? normalizeResourceInput(body.resource)
+					? normalizeResourceInput(body.resource, "invalid_target")
 					: [];
 			if (bodyResources.length > 0) {
 				const claimSet = new Set(claimResources);
@@ -758,8 +789,14 @@ export function createResourceServerGrantHandler(
 		}
 
 		// 10. Validate `scope` and `authorization_details` (§4.4.1, §4.4.4).
-		const hasClaimScope =
-			typeof claims.scope === "string" && claims.scope.trim().length > 0;
+		if (claims.scope !== undefined && typeof claims.scope !== "string") {
+			oauthError(
+				"BAD_REQUEST",
+				"invalid_grant",
+				"Malformed scope claim in ID-JAG",
+			);
+		}
+		const hasClaimScope = claims.scope !== undefined;
 		const claimScopes = parseScopeString(claims.scope).filter(
 			(s) => s !== "offline_access",
 		);
@@ -801,6 +838,30 @@ export function createResourceServerGrantHandler(
 			claims.authorization_details,
 			"invalid_grant",
 		);
+		const bodyAuthorizationDetails = parseAuthorizationDetails(
+			body.authorization_details,
+			"invalid_request",
+		);
+		let resolvedAuthorizationDetails = claimAuthorizationDetails;
+		if (bodyAuthorizationDetails !== undefined) {
+			if (claimAuthorizationDetails !== undefined) {
+				if (
+					!isAuthorizationDetailSubset(
+						bodyAuthorizationDetails,
+						claimAuthorizationDetails,
+					)
+				) {
+					oauthError(
+						"BAD_REQUEST",
+						"invalid_authorization_details",
+						"Requested authorization_details are not authorized by the ID-JAG",
+					);
+				}
+				resolvedAuthorizationDetails = bodyAuthorizationDetails;
+			} else {
+				resolvedAuthorizationDetails = bodyAuthorizationDetails;
+			}
+		}
 
 		// 11. Subject resolution (§2.2, §4.4.3).
 		const user = rsOptions.resolveSubject
@@ -823,7 +884,7 @@ export function createResourceServerGrantHandler(
 		let grantedScopes = requestedScopes;
 		let grantedResources = resolvedResources;
 		let grantedAuthorizationDetails: XaaAuthorizationDetail[] | undefined =
-			claimAuthorizationDetails;
+			resolvedAuthorizationDetails;
 		let extraAccessTokenClaims: Record<string, unknown> | undefined;
 
 		if (rsOptions.authorize) {
@@ -835,7 +896,7 @@ export function createResourceServerGrantHandler(
 				user,
 				requestedScopes,
 				requestedResources: resolvedResources,
-				requestedAuthorizationDetails: claimAuthorizationDetails,
+				requestedAuthorizationDetails: resolvedAuthorizationDetails,
 				confirmation,
 			});
 			if (!decision.allow) {
@@ -900,7 +961,6 @@ export function createResourceServerGrantHandler(
 		if (rsOptions.replayProtection !== false) {
 			await consumeIdJagJti(
 				ctx,
-				inFlightTokenIds,
 				trustedIssuer.issuer,
 				jti,
 				exp,

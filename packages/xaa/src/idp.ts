@@ -41,14 +41,41 @@ import type {
 import {
 	extractFormParamValues,
 	formatResourceClaim,
+	getConfirmationX5tS256,
 	getDpopProofHeader,
 	getTokenEndpointUrl,
+	hasClientCredentialsInRequest,
 	isNonIdTokenJwtType,
+	normalizeResourceInput,
 	oauthError,
 	parseAuthorizationDetails,
 	parseScopeString,
 	validateSamlNameIdSubjectIdentifier,
 } from "./utils";
+
+const RESERVED_ID_JAG_CLAIMS = new Set([
+	"iss",
+	"sub",
+	"aud",
+	"client_id",
+	"jti",
+	"iat",
+	"exp",
+	"nbf",
+	"resource",
+	"scope",
+	"authorization_details",
+	"sub_id",
+	"act",
+	"tenant",
+	"aud_tenant",
+	"aud_sub",
+	"email",
+	"auth_time",
+	"acr",
+	"amr",
+	"cnf",
+]);
 
 function getJwtPluginOptions(ctx: GenericEndpointContext): JwtOptions {
 	const jwtPlugin = ctx.context.getPlugin("jwt") as
@@ -142,6 +169,18 @@ async function verifyLocalIdToken(
 			"subject_token is missing a valid sub claim",
 		);
 	}
+	if (
+		typeof payload.exp !== "number" ||
+		!Number.isFinite(payload.exp) ||
+		typeof payload.iat !== "number" ||
+		!Number.isFinite(payload.iat)
+	) {
+		oauthError(
+			"BAD_REQUEST",
+			"invalid_request",
+			"subject_token is missing required exp or iat claim",
+		);
+	}
 
 	const user = await ctx.context.adapter
 		.findOne<User & Record<string, unknown>>({
@@ -170,6 +209,33 @@ async function verifyLocalIdToken(
 	};
 }
 
+async function isRefreshTokenSessionEnded(
+	ctx: GenericEndpointContext,
+	refreshToken: Pick<
+		OAuthRefreshToken<Scope[]>,
+		"scopes" | "sessionId" | "authorizationCodeId"
+	>,
+): Promise<boolean> {
+	const isSessionBound =
+		!refreshToken.scopes?.includes("offline_access") &&
+		Boolean(refreshToken.sessionId || refreshToken.authorizationCodeId);
+	if (!isSessionBound) {
+		return false;
+	}
+	if (!refreshToken.sessionId) {
+		// Code-issued refresh token whose session row was deleted (FK set null).
+		return true;
+	}
+	const session = await ctx.context.adapter.findOne<{
+		id: string;
+		expiresAt: Date | string;
+	}>({
+		model: "session",
+		where: [{ field: "id", value: refreshToken.sessionId }],
+	});
+	return !session || new Date(session.expiresAt).getTime() <= Date.now();
+}
+
 async function verifyLocalRefreshToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -177,6 +243,7 @@ async function verifyLocalRefreshToken(
 	client: SchemaClient<Scope[]>,
 	hashToken: (token: string, type: "refresh_token") => Promise<string> | string,
 	presentedDpopJkt: string | undefined,
+	presentedCertThumbprint: string | undefined,
 ): Promise<XaaVerifiedSubjectToken> {
 	let rawToken = subjectToken;
 	if (opts.prefix?.refreshToken) {
@@ -228,15 +295,62 @@ async function verifyLocalRefreshToken(
 	if (new Date(refreshToken.expiresAt).getTime() <= Date.now()) {
 		oauthError("BAD_REQUEST", "invalid_request", "Refresh token is expired");
 	}
-
-	// Enforce DPoP binding if the refresh token was sender-constrained.
-	const boundJkt = getConfirmationJkt(refreshToken.confirmation);
-	if (boundJkt && boundJkt !== presentedDpopJkt) {
+	if (await isRefreshTokenSessionEnded(ctx, refreshToken)) {
 		oauthError(
 			"BAD_REQUEST",
 			"invalid_request",
-			"DPoP proof does not match refresh token key binding",
+			"Refresh token session has ended",
 		);
+	}
+
+	// Ensure the refresh token represents an OIDC identity grant for this IdP
+	// rather than a non-OIDC or external resource-scoped refresh token.
+	const expectedIssuer = getIssuer(ctx, opts);
+	if (!refreshToken.scopes?.includes("openid")) {
+		oauthError(
+			"BAD_REQUEST",
+			"invalid_request",
+			"Refresh token is not an OpenID Connect identity grant",
+		);
+	}
+	if (
+		refreshToken.resources &&
+		refreshToken.resources.length > 0 &&
+		!refreshToken.resources.includes(expectedIssuer)
+	) {
+		oauthError(
+			"BAD_REQUEST",
+			"invalid_request",
+			"Refresh token is restricted to a different resource audience",
+		);
+	}
+
+	// Enforce sender-constraint binding (DPoP or mTLS) if the refresh token was
+	// sender-constrained; fail closed on unknown confirmation shapes.
+	if (refreshToken.confirmation != null) {
+		const boundJkt = getConfirmationJkt(refreshToken.confirmation);
+		const boundX5tS256 = getConfirmationX5tS256(refreshToken.confirmation);
+		if (!boundJkt && !boundX5tS256) {
+			oauthError(
+				"BAD_REQUEST",
+				"invalid_request",
+				"Unsupported refresh token confirmation binding",
+			);
+		}
+		if (boundJkt && boundJkt !== presentedDpopJkt) {
+			oauthError(
+				"BAD_REQUEST",
+				"invalid_request",
+				"DPoP proof does not match refresh token key binding",
+			);
+		}
+		if (boundX5tS256 && boundX5tS256 !== presentedCertThumbprint) {
+			oauthError(
+				"BAD_REQUEST",
+				"invalid_request",
+				"Client certificate does not match refresh token certificate binding",
+			);
+		}
 	}
 
 	const user = await ctx.context.adapter.findOne<
@@ -262,6 +376,11 @@ async function verifyLocalRefreshToken(
 		user,
 		email: typeof user.email === "string" ? user.email : undefined,
 		authTime: authTimeSeconds,
+		claims: {
+			scopes: refreshToken.scopes,
+			...(refreshToken.resources ? { resources: refreshToken.resources } : {}),
+			...(refreshToken.sessionId ? { sid: refreshToken.sessionId } : {}),
+		},
 	};
 }
 
@@ -298,6 +417,13 @@ export function createIdpTokenExchangeHandler(
 
 		// §4.3.3: The IdP MUST authenticate the Client and reject without client
 		// authentication with `invalid_client`.
+		if (!hasClientCredentialsInRequest(ctx)) {
+			oauthError(
+				"UNAUTHORIZED",
+				"invalid_client",
+				"Client authentication is required",
+			);
+		}
 		const { client } = await provider.authenticateClient({
 			requireCredentials: true,
 		});
@@ -402,13 +528,14 @@ export function createIdpTokenExchangeHandler(
 			}
 		}
 
-		// Optional mTLS certificate binding (§9.11.2.1). §9.11: SHOULD NOT bind to both
-		// DPoP and mTLS; prefer DPoP when a DPoP proof was explicitly presented.
-		if (!confirmation && idpOptions.getClientCertificateThumbprint) {
-			const thumbprint = await idpOptions.getClientCertificateThumbprint(ctx);
-			if (thumbprint) {
-				confirmation = { "x5t#S256": thumbprint };
-			}
+		// Optional mTLS certificate binding (§9.11.2.1). Always resolve when a
+		// thumbprint callback is configured so mTLS-bound refresh tokens can be
+		// validated; §9.11 prefers DPoP for the issued ID-JAG `cnf` when both exist.
+		const presentedCertThumbprint = idpOptions.getClientCertificateThumbprint
+			? ((await idpOptions.getClientCertificateThumbprint(ctx)) ?? undefined)
+			: undefined;
+		if (!confirmation && presentedCertThumbprint) {
+			confirmation = { "x5t#S256": presentedCertThumbprint };
 		}
 
 		// Validate subject_token (§4.3.3).
@@ -446,6 +573,7 @@ export function createIdpTokenExchangeHandler(
 				client,
 				provider.hashToken,
 				dpopJkt,
+				presentedCertThumbprint,
 			);
 		} else {
 			oauthError(
@@ -472,12 +600,10 @@ export function createIdpTokenExchangeHandler(
 		const targetIssuer = audienceConfig.issuer ?? audienceConfig.audience;
 
 		// Process RFC 8707 `resource` parameter (§4.3.3).
-		const requestedResources =
-			typeof body.resource === "string"
-				? [body.resource]
-				: Array.isArray(body.resource)
-					? body.resource.filter((r): r is string => typeof r === "string")
-					: [];
+		const requestedResources = normalizeResourceInput(
+			body.resource,
+			"invalid_target",
+		);
 		const requireResource =
 			audienceConfig.requireResource ?? idpOptions.requireResource ?? false;
 
@@ -515,11 +641,24 @@ export function createIdpTokenExchangeHandler(
 			"invalid_request",
 		);
 
-		let grantedScopes = requestedScopes;
-		if (audienceConfig.allowedScopes && requestedScopes.length > 0) {
-			const allowed = new Set(audienceConfig.allowedScopes);
-			grantedScopes = requestedScopes.filter((sc) => allowed.has(sc));
+		const hasAllowedScopes = audienceConfig.allowedScopes !== undefined;
+		let grantedScopes: string[];
+		if (requestedScopes.length > 0) {
+			if (hasAllowedScopes) {
+				const allowed = new Set(audienceConfig.allowedScopes);
+				grantedScopes = requestedScopes.filter((sc) => allowed.has(sc));
+			} else {
+				grantedScopes = requestedScopes;
+			}
+		} else if (hasAllowedScopes) {
+			// When an audience defines `allowedScopes` and the client omits `scope`,
+			// stamp the allowlist onto the ID-JAG so redemption cannot escalate to
+			// arbitrary Resource AS scopes.
+			grantedScopes = Array.from(new Set(audienceConfig.allowedScopes));
+		} else {
+			grantedScopes = [];
 		}
+		let policySetScopes = false;
 
 		let grantedResources = resolvedResources;
 		let grantedAuthorizationDetails: XaaAuthorizationDetail[] | undefined =
@@ -550,7 +689,8 @@ export function createIdpTokenExchangeHandler(
 				subject: verifiedSubject,
 				subjectTokenType,
 				requestedScopes,
-				requestedResources: resolvedResources,
+				requestedResources,
+				resolvedResources,
 				requestedAuthorizationDetails,
 				actorToken,
 				actorTokenType,
@@ -586,6 +726,7 @@ export function createIdpTokenExchangeHandler(
 				subId = decision.subId;
 			}
 			if (decision.scopes !== undefined) {
+				policySetScopes = true;
 				const allowed = audienceConfig.allowedScopes
 					? new Set(audienceConfig.allowedScopes)
 					: null;
@@ -625,6 +766,19 @@ export function createIdpTokenExchangeHandler(
 			);
 		}
 
+		// Never drop scope restrictions by emitting a scope-less ID-JAG when
+		// scopes were requested, configured via `allowedScopes`, or restricted by policy.
+		if (
+			(requestedScopes.length > 0 || policySetScopes || hasAllowedScopes) &&
+			grantedScopes.length === 0
+		) {
+			oauthError(
+				"BAD_REQUEST",
+				"invalid_scope",
+				"None of the requested scopes are permitted for this audience",
+			);
+		}
+
 		const jwtPluginOptions = getJwtPluginOptions(ctx);
 		const iss = getIssuer(ctx, opts);
 		const iat = Math.floor(Date.now() / 1000);
@@ -635,10 +789,20 @@ export function createIdpTokenExchangeHandler(
 		const scopeClaim =
 			grantedScopes.length > 0 ? grantedScopes.join(" ") : undefined;
 
-		// Core ID-JAG claims stamped AFTER extraClaims so policy extras can never
-		// overwrite protocol-critical claims (`iss`, `sub`, `aud`, `client_id`, etc.).
+		// Strip all reserved ID-JAG protocol claim names from policy `extraClaims`
+		// so optional claims (such as `cnf`, `scope`, `resource`, `sub_id`, etc.)
+		// can never be injected when omitted by the IdP.
+		const sanitizedExtraClaims: Record<string, unknown> = {};
+		if (extraClaims) {
+			for (const [key, value] of Object.entries(extraClaims)) {
+				if (!RESERVED_ID_JAG_CLAIMS.has(key)) {
+					sanitizedExtraClaims[key] = value;
+				}
+			}
+		}
+
 		const claims: XaaIdJagClaims = {
-			...(extraClaims ?? {}),
+			...sanitizedExtraClaims,
 			iss,
 			sub: targetSub,
 			aud: targetIssuer,
