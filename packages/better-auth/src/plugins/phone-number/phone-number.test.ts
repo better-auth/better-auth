@@ -2663,9 +2663,6 @@ describe("phone-number verification rows", () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("phone number OTP issuance vetoed by a verification hook", () => {
 	const phoneNumberValue = "+251911121314";
 

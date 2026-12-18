@@ -1,5 +1,11 @@
 # @better-auth/core
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13301](https://github.com/better-auth/better-auth/pull/13301) [`75bfb5e`](https://github.com/better-auth/better-auth/commit/75bfb5e4397c20bb3a0da46f3e24cc4a8b31c1be) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `adapter.findMany` with `select` now omits unselected fields from returned rows and skips running field and adapter output transforms on them, matching `findOne`. Adapters that remap output keys (such as `_id` to `id`) keep selected fields matched by their output name.
+
 ## 1.7.30
 
 ### Patch Changes

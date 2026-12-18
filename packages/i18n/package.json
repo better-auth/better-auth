@@ -1,6 +1,6 @@
 {
   "name": "@better-auth/i18n",
-  "version": "1.7.30",
+  "version": "1.7.31",
   "description": "i18n plugin for Better Auth - translate error messages",
   "type": "module",
   "license": "MIT",
@@ -73,6 +73,7 @@
   },
   "peerDependencies": {
     "@better-auth/core": "workspace:^",
-    "better-auth": "workspace:^"
+    "better-auth": "workspace:^",
+    "better-call": "catalog:peer"
   }
 }

@@ -1,5 +1,13 @@
 # @better-auth/scim
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13469](https://github.com/better-auth/better-auth/pull/13469) [`753d4be`](https://github.com/better-auth/better-auth/commit/753d4beb86b380f032eebb51a4ae9949d4c7ac09) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Declaration emit no longer fails when a project exports a Better Auth instance that uses the SCIM plugin.
+
+- [#13466](https://github.com/better-auth/better-auth/pull/13466) [`faa646a`](https://github.com/better-auth/better-auth/commit/faa646af70d459399081980c71197cfc28f39024) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Projects that enable `exactOptionalPropertyTypes` can use the `scim()` plugin again. Adding the plugin to `betterAuth()` failed to type-check with a TS2322 error because the managed-connection tables did not satisfy the plugin schema type.
+
 ## 1.7.30
 
 ## 1.7.29

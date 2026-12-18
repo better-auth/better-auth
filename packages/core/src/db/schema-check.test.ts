@@ -24,9 +24,6 @@ const issuerDrift: SchemaFinding = {
 	column: "issuer",
 };
 
-/**
- * @see https://www.better-auth.com/docs/concepts/database#programmatic-migrations
- */
 describe("createSchemaCheck", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11651

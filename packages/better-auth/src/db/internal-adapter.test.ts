@@ -2104,9 +2104,6 @@ describe("internal adapter test", async () => {
 			expect(ttl).toBeLessThanOrEqual(300);
 		});
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([
 			{ mode: "database", secondary: false, storeInDatabase: false },
 			{ mode: "secondary storage", secondary: true, storeInDatabase: false },
@@ -2150,9 +2147,6 @@ describe("internal adapter test", async () => {
 			},
 		);
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([{ transaction: false }, { transaction: true }])(
 			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
 			async ({ transaction }) => {
