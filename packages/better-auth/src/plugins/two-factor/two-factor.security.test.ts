@@ -1037,4 +1037,63 @@ describe("two-factor security: verifyBackupCode consumes challenge before spendi
 		expect(afterReplay.backupCodes).toHaveLength(initialBackupCodes.length - 1);
 		expect(afterReplay.backupCodes).toContain(initialBackupCodes[1]!);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13476
+	 */
+	it("retries the backup-code CAS write when another distinct code lands concurrently", async () => {
+		const challengeA = await startChallenge();
+		const challengeB = await startChallenge();
+		const backupCodeA = initialBackupCodes[3]!;
+		const backupCodeB = initialBackupCodes[4]!;
+		const sessionsBefore = await countSessions();
+		const { backupCodes: codesBefore } = await auth.api.viewBackupCodes({
+			body: { userId },
+		});
+
+		const { adapter } = await auth.$context;
+		const originalIncrementOne = adapter.incrementOne.bind(adapter);
+		let interleaved = false;
+		const innerResponses: Response[] = [];
+		const incrementSpy = vi
+			.spyOn(adapter, "incrementOne")
+			.mockImplementation(async (data) => {
+				if (!interleaved && data.model === "twoFactor") {
+					interleaved = true;
+					// Complete a concurrent sign-in with a different backup code so the
+					// outer call's first CAS sees a stale backupCodes snapshot.
+					innerResponses.push(
+						await auth.api.verifyBackupCode({
+							body: { code: backupCodeA },
+							headers: challengeA,
+							asResponse: true,
+						}),
+					);
+				}
+				return originalIncrementOne(data);
+			});
+
+		let outerResponse: Response;
+		try {
+			outerResponse = await auth.api.verifyBackupCode({
+				body: { code: backupCodeB },
+				headers: challengeB,
+				asResponse: true,
+			});
+		} finally {
+			incrementSpy.mockRestore();
+		}
+
+		expect(innerResponses).toHaveLength(1);
+		expect(innerResponses[0]?.status).toBe(200);
+		expect(outerResponse.status).toBe(200);
+		expect((await countSessions()).length).toBe(sessionsBefore.length + 2);
+
+		const { backupCodes: codesAfter } = await auth.api.viewBackupCodes({
+			body: { userId },
+		});
+		expect(codesAfter).toHaveLength(codesBefore.length - 2);
+		expect(codesAfter).not.toContain(backupCodeA);
+		expect(codesAfter).not.toContain(backupCodeB);
+	});
 });
