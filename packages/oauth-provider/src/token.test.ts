@@ -2748,7 +2748,7 @@ describe("oauth token - client_credentials", async () => {
 		await auth.api.adminLinkClientResource({
 			headers,
 			params: {
-				identifier: encodeURIComponent(validResource),
+				identifier: validResource,
 				client_id: resourceServer.client_id,
 			},
 		});

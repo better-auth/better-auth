@@ -92,6 +92,8 @@ Each instance reads the table once per configured resource to seed it. If you bu
 
 To change resources without a restart, call these server-only endpoints. Each one needs a session. `resourcePrivileges` decides which users may call them. Without `resourcePrivileges`, any signed-in user may.
 
+Pass the exact stored `identifier` and `client_id` to `auth.api`, including any literal percent escapes. Remove any `encodeURIComponent` calls previously used to prepare these arguments. If you wrap a server method in a custom HTTP route, decode each raw path segment once at the HTTP boundary and pass the resulting string directly. Some routers already decode path segments for you.
+
 | Server method               | Method   | Path                                                     |
 | --------------------------- | -------- | -------------------------------------------------------- |
 | `adminCreateOAuthResource`  | `POST`   | `/admin/oauth2/resources`                                |
