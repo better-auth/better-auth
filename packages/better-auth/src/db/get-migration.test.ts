@@ -1160,3 +1160,68 @@ it("preserves external table references in generated migrations", async () => {
 		'"externalUserId" text not null references "external_user" ("id")',
 	);
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12965
+ */
+describe("get-migration: core table indexes from options", () => {
+	it("creates an index declared in a core table's options, on the mapped column", async () => {
+		const db = new DatabaseSync(":memory:");
+		const config: BetterAuthOptions = {
+			database: db,
+			user: {
+				fields: { createdAt: "created_at" },
+				indexes: [{ fields: ["createdAt"] }],
+			},
+		};
+
+		const migrations = await getMigrations(config);
+		const sql = (await migrations.compileMigrations()).toLowerCase();
+		expect(sql).toMatch(/create index "[^"]+" on "user" \("created_at"\)/);
+
+		await migrations.runMigrations();
+		const indexes = db.prepare(`PRAGMA index_list("user")`).all() as {
+			name: string;
+		}[];
+		const columns = indexes.flatMap(({ name }) =>
+			(
+				db.prepare(`PRAGMA index_info("${name}")`).all() as { name: string }[]
+			).map((column) => column.name),
+		);
+		expect(columns).toContain("created_at");
+
+		const nextMigration = await getMigrations(config);
+		expect(nextMigration.toBeAdded).toHaveLength(0);
+		expect(nextMigration.toBeCreated).toHaveLength(0);
+		expect(nextMigration.toBeAddedIndexes).toHaveLength(0);
+	});
+
+	it("merges option indexes with plugin indexes on the same core table", async () => {
+		const sessionIndex = { fields: ["userId", "expiresAt"] } as const;
+		const config: BetterAuthOptions = {
+			database: new DatabaseSync(":memory:"),
+			session: {
+				indexes: [sessionIndex, { fields: ["createdAt"] }],
+			},
+			plugins: [
+				{
+					id: "session-audit",
+					schema: {
+						session: { fields: {}, indexes: [sessionIndex] },
+					},
+				},
+			],
+		};
+
+		expect(getSchema(config).session?.indexes?.map(({ name }) => name)).toEqual(
+			["session_userId_expiresAt_idx", "session_createdAt_idx"],
+		);
+		const sql = (
+			await (await getMigrations(config)).compileMigrations()
+		).toLowerCase();
+		expect(sql.match(/on "session" \("userid", "expiresat"\)/g)).toHaveLength(
+			1,
+		);
+		expect(sql).toMatch(/create index "[^"]+" on "session" \("createdat"\)/);
+	});
+});
