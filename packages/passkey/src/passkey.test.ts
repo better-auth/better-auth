@@ -365,6 +365,12 @@ describe("passkey", async () => {
 				reason: "origin_mismatch",
 			},
 			{
+				error: new Error(
+					'Unexpected registration response origin "https://fictional-origin.example\n    at fictional-origin", expected "http://localhost:3000"',
+				),
+				reason: "origin_mismatch",
+			},
+			{
 				error: Object.assign(new Error("Unexpected RP ID hash"), {
 					name: "UnexpectedRPIDHash",
 				}),
@@ -407,6 +413,7 @@ describe("passkey", async () => {
 				| undefined;
 			expect(cause?.code).toBe(reason);
 			expect(cause?.message).not.toContain("fictional");
+			expect(cause?.stack).not.toContain("fictional");
 			expect(JSON.stringify(captured?.body)).not.toContain("fictional");
 		}
 

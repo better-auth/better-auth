@@ -119,7 +119,8 @@ type PasskeyFailureReason =
  * challenge and origin and storage errors can quote credential details.
  * Operators still get the category plus, when the original error has them, a
  * safe error name, a safe machine code, and the original stack frames with
- * the message line stripped, which is enough to find the failing operation.
+ * the complete message removed, which is enough to find the failing
+ * operation.
  */
 const passkeyFailureCause = (
 	reason: PasskeyFailureReason,
@@ -148,9 +149,20 @@ const passkeyFailureCause = (
 		) {
 			cause.originalCode = originalCode;
 		}
-		const frames = original.stack
-			?.split("\n")
-			.filter((line) => /^\s+at\s/.test(line));
+		// Remove the complete original message before keeping frames. A
+		// multiline message can contain a line that looks like a stack frame,
+		// so filtering frame-shaped lines from the whole stack would copy
+		// quoted submitted values into the sanitized cause. When the stack
+		// does not start with the exact name and message, drop it entirely.
+		const messagePrefix = `${original.name}: ${original.message}`;
+		const frames = original.stack?.startsWith(messagePrefix)
+			? original.stack
+					.slice(messagePrefix.length)
+					.split("\n")
+					.filter((line) =>
+						/^\s+at\s+.*(?:\(.+:\d+:\d+\)|:\d+:\d+|\(native\))$/.test(line),
+					)
+			: undefined;
 		if (frames && frames.length > 0) {
 			cause.stack = `${cause.name}: ${cause.message}\n${frames.join("\n")}`;
 		}
