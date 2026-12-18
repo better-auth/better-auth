@@ -329,6 +329,10 @@ export type Where = {
 	value: string | number | boolean | string[] | number[] | Date | null;
 	field: string;
 	/**
+	 * `"AND"` (the default) or `"OR"`. Every `AND` clause must match. If any
+	 * clause uses `"OR"`, at least one of those must also match. The list
+	 * cannot nest, so `(A AND B) OR C` cannot be expressed.
+	 *
 	 * @default AND
 	 */
 	connector?: ("AND" | "OR") | undefined;

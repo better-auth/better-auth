@@ -654,7 +654,13 @@ export async function authorizeEndpoint(
 	if (!isValidRedirectUri) {
 		return handleRedirect(
 			ctx,
-			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
+			getErrorURL(
+				ctx,
+				"invalid_redirect",
+				query.redirect_uri
+					? "invalid redirect uri"
+					: "redirect_uri is required",
+			),
 		);
 	}
 	// Check for invalid scopes if requested from query
