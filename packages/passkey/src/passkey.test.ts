@@ -345,6 +345,223 @@ describe("passkey", async () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("should carry a sanitized failure category on the registration error cause", async () => {
+		const { headers } = await signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		const cases: Array<{ error: Error; reason: string }> = [
+			{
+				error: new Error(
+					'Unexpected registration response challenge "fictional-submitted-challenge", expected "fictional-expected-challenge"',
+				),
+				reason: "challenge_mismatch",
+			},
+			{
+				error: new Error(
+					'Unexpected registration response origin "https://fictional-origin.example", expected "http://localhost:3000"',
+				),
+				reason: "origin_mismatch",
+			},
+			{
+				error: Object.assign(new Error("Unexpected RP ID hash"), {
+					name: "UnexpectedRPIDHash",
+				}),
+				reason: "rp_id_mismatch",
+			},
+			{
+				error: new SyntaxError(
+					"Unexpected token fictional-attestation in JSON",
+				),
+				reason: "undecodable_response",
+			},
+		];
+
+		for (const { error, reason } of cases) {
+			await client.$fetch("/passkey/generate-register-options", {
+				method: "GET",
+				headers,
+				onResponse: cookieSetter(headers),
+			});
+			serverMocks.verifyRegistrationResponse.mockRejectedValueOnce(error);
+
+			let captured: APIError | undefined;
+			try {
+				await auth.api.verifyPasskeyRegistration({
+					headers,
+					body: { response: mockRegistrationResponse },
+				});
+			} catch (e) {
+				captured = e as APIError;
+			}
+
+			expect(captured).toBeInstanceOf(APIError);
+			expect(captured?.status).toBe("BAD_REQUEST");
+			expect(captured?.body).toEqual({
+				code: "FAILED_TO_VERIFY_REGISTRATION",
+				message: "Failed to verify registration",
+			});
+			const cause = (captured as APIError & { cause?: unknown })?.cause as
+				| (Error & { code?: string })
+				| undefined;
+			expect(cause?.code).toBe(reason);
+			expect(cause?.message).not.toContain("fictional");
+			expect(JSON.stringify(captured?.body)).not.toContain("fictional");
+		}
+
+		await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValueOnce({
+			verified: false,
+			registrationInfo: undefined,
+		});
+		let captured: APIError | undefined;
+		try {
+			await auth.api.verifyPasskeyRegistration({
+				headers,
+				body: { response: mockRegistrationResponse },
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string })
+			| undefined;
+		expect(captured?.status).toBe("BAD_REQUEST");
+		expect(cause?.code).toBe("verification_failed");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("should carry a sanitized category when registration fails after verification", async () => {
+		const {
+			auth: failingAuth,
+			client: failingClient,
+			cookieSetter: failingCookieSetter,
+		} = await getTestInstance({
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "after-verification-user",
+							name: "after-verification@example.com",
+						}),
+						afterVerification: async () => {
+							throw new Error("fictional-storage-detail");
+						},
+					},
+				}),
+			],
+		});
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await failingClient.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			onResponse: failingCookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValueOnce(
+			mockRegistrationVerification,
+		);
+
+		let captured: APIError | undefined;
+		try {
+			await failingAuth.api.verifyPasskeyRegistration({
+				headers,
+				body: { response: mockRegistrationResponse },
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+
+		expect(captured?.status).toBe("INTERNAL_SERVER_ERROR");
+		expect(captured?.body).toEqual({
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+			message: "Failed to verify registration",
+		});
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string })
+			| undefined;
+		expect(cause?.code).toBe("post_verification_failure");
+		expect(cause?.message).not.toContain("fictional-storage-detail");
+		expect(JSON.stringify(captured?.body)).not.toContain(
+			"fictional-storage-detail",
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("should carry a sanitized failure category on the authentication error cause", async () => {
+		const { headers, user } = await signInWithTestUser();
+		const context = await auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "mockName",
+				counter: 0,
+				deviceType: "singleDevice",
+				credentialID: "fictional-credential-id",
+				createdAt: new Date(),
+				backedUp: false,
+				transports: "internal",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		headers.set("origin", "http://localhost:3000");
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockRejectedValueOnce(
+			new Error(
+				'Unexpected authentication response challenge "fictional-submitted-challenge", expected "fictional-expected-challenge"',
+			),
+		);
+
+		let captured: APIError | undefined;
+		try {
+			await auth.api.verifyPasskeyAuthentication({
+				headers,
+				body: {
+					response: {
+						id: "fictional-credential-id",
+						rawId: "fictional-credential-id",
+						response: {
+							clientDataJSON: "mockClientDataJSON",
+							authenticatorData: "mockAuthenticatorData",
+							signature: "mockSignature",
+							userHandle: "mockUserHandle",
+						},
+						type: "public-key",
+						clientExtensionResults: {},
+					},
+				},
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+
+		expect(captured?.status).toBe("BAD_REQUEST");
+		expect(captured?.body).toEqual({
+			code: "AUTHENTICATION_FAILED",
+			message: "Authentication failed",
+		});
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string })
+			| undefined;
+		expect(cause?.code).toBe("challenge_mismatch");
+		expect(cause?.message).not.toContain("fictional");
+		expect(JSON.stringify(captured?.body)).not.toContain("fictional");
+	});
+
 	it("should generate register options", async () => {
 		const { headers } = await signInWithTestUser();
 		const options = await auth.api.generatePasskeyRegistrationOptions({
