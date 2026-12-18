@@ -1,5 +1,11 @@
 # @better-auth/i18n
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13472](https://github.com/better-auth/better-auth/pull/13472) [`cba25a1`](https://github.com/better-auth/better-auth/commit/cba25a1c32c3bbefcd5408904a4ceb872064df7e) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Declaration emit no longer fails when a project exports a Better Auth instance that uses the i18n plugin.
+
 ## 1.7.30
 
 ## 1.7.29

@@ -21,9 +21,8 @@ export const schema = {
 			},
 			// Algorithm/curve metadata for each persisted key. Nullable so
 			// rows created before these columns existed continue to work —
-			// when `alg` is missing, readers use the public JWK's recognized
-			// ML-DSA algorithm or mapped curve, with the configured default
-			// as a fallback.
+			// readers take the alg from the stored key when `alg` is null,
+			// and resolve RSA keys with `getKeyAlg` in `adapter.ts`.
 			//
 			// Required by per-resource signing in oauth-provider: different
 			// protected resources can pin different algorithms, which is only meaningful

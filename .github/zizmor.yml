@@ -8,8 +8,10 @@ rules:
       # never checks out fork code. The pull_request_target trigger is required
       # for the action to post/delete PR comments.
       - semantic-pull-request.yml
-      # Intentional: reads .changeset/*.md content via GitHub API only.
-      # No checkout of fork code. No code execution.
+      # Intentional: the detect job checks out the default branch and runs
+      # repository tooling with a read-only token, reading the PR only through
+      # the GitHub API. The App token exists only in the retarget job, which
+      # checks out and installs nothing.
       - auto-retarget.yml
       # Intentional: applies labels from repository-owned config only. It does
       # not check out or execute PR code; pull_request_target is required so
@@ -22,9 +24,10 @@ rules:
       # Intentional: runs trusted code from main and validates the triggering
       # branch and commit before creating a token. It never executes that revision.
       - sync-version-docs.yml
-      # Intentional: /changeset and /release-notes gate on author_association
-      # and check out the default branch, reading the PR only as git data or
-      # through the GitHub API. The changeset apply job never checks out code.
+      # Intentional: /changeset and /release-notes require write permission
+      # through .github/actions/require-write-permission and check out the
+      # default branch, reading the PR only as git data or through the GitHub
+      # API. The changeset apply job never checks out code.
       - auto-changeset.yml
       - release-notes-command.yml
   use-trusted-publishing:

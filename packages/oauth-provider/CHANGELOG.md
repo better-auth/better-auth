@@ -1,5 +1,15 @@
 # @better-auth/oauth-provider
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13421](https://github.com/better-auth/better-auth/pull/13421) [`c39714b`](https://github.com/better-auth/better-auth/commit/c39714b7537becd95438459c55054eca1006bdb5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - An authorization request without `redirect_uri` now shows "redirect_uri is required" on the error page instead of "invalid redirect uri". The error code stays `invalid_redirect`, and the provider still does not redirect to the client.
+
+- [#13422](https://github.com/better-auth/better-auth/pull/13422) [`054ac0e`](https://github.com/better-auth/better-auth/commit/054ac0ed9d56efc91af165bb866f2687b39ec968) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Confirming an RP-initiated logout in Chromium-based browsers now follows the redirect to the client's registered `post_logout_redirect_uri`, including any redirect the client makes after it. The confirmation page no longer sends a `form-action` Content-Security-Policy directive, which those browsers also applied to the redirects after the form submission and used to block them.
+
+- [#13135](https://github.com/better-auth/better-auth/pull/13135) [`dc7e2c3`](https://github.com/better-auth/better-auth/commit/dc7e2c3a6e303e1006bef66edd7058968c114b3b) Thanks [@bytaesu](https://github.com/bytaesu)! - Discovery metadata now lists `none` in `revocation_endpoint_auth_methods_supported` whenever the token endpoint list includes it. `/oauth2/revoke` already accepted public clients sending only their `client_id`, but clients that follow RFC 8414 read the old list and concluded they could not revoke their own tokens.
+
 ## 1.7.30
 
 ### Patch Changes
