@@ -1138,7 +1138,11 @@ async function persistOAuthClientRegistration(
 					? []
 					: await adapter.findMany<OAuthClientResource>({
 							model: clientResourceModel,
-							where: [{ field: "clientId", value: clientId }],
+							where: [
+								{ field: "clientId", value: clientId },
+								{ field: "resourceId", operator: "in", value: resources },
+							],
+							limit: resources.length,
 						});
 			const linkedResourceIds = new Set(
 				linkedResources.map((link) => link.resourceId),
