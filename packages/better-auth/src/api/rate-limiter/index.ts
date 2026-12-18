@@ -2,7 +2,7 @@ import type {
 	AuthContext,
 	BetterAuthRateLimitStorage,
 } from "@better-auth/core";
-import { BetterAuthError } from "@better-auth/core/error";
+import { BASE_ERROR_CODES, BetterAuthError } from "@better-auth/core/error";
 import { createRateLimitKey, getIP } from "@better-auth/core/utils/ip";
 import { normalizePathname } from "@better-auth/core/utils/url";
 import type { RateLimit } from "../../types";
@@ -92,19 +92,14 @@ function decideConsume(
 }
 
 function rateLimitResponse(retryAfter: number) {
-	return new Response(
-		JSON.stringify({
-			message: "Too many requests. Please try again later.",
-		}),
-		{
-			status: 429,
-			statusText: "Too Many Requests",
-			headers: {
-				"Content-Type": "application/json",
-				"X-Retry-After": retryAfter.toString(),
-			},
+	return new Response(JSON.stringify(BASE_ERROR_CODES.RATE_LIMIT_EXCEEDED), {
+		status: 429,
+		statusText: "Too Many Requests",
+		headers: {
+			"Content-Type": "application/json",
+			"X-Retry-After": retryAfter.toString(),
 		},
-	);
+	});
 }
 
 function getRetryAfter(lastRequest: number, window: number) {
