@@ -1439,6 +1439,33 @@ const canCreateProjectAndCreateSale =
   });
 ```
 
+**Check Member Permission**:
+
+On the server you can check the permissions of a member without their session, for example when handling an API key or a background job. `checkMemberPermission` uses the roles the user has in the organization at the time of the call, including dynamic roles, and returns `success: false` if the user isn't a member. This function can only be invoked on the server.
+
+<APIMethod path="/organization/check-member-permission" method="POST" isServerOnly>
+  ```ts
+  type checkMemberPermission = {
+      /**
+       * The ID of the user whose permissions to check.
+       */
+      userId: string = "user-id"
+      /**
+       * The ID of the organization the user is a member of.
+       */
+      organizationId: string = "org-id"
+      /**
+       * The permissions to check. The member must have all of them.
+       */
+      permissions: Record<string, string[]> = { project: ["create"] }
+  }
+  ```
+</APIMethod>
+
+<Callout type="warn">
+  `checkMemberPermission` answers for whichever `userId` you pass it. Take it from data you trust, such as the owner of a verified API key, not from a request body.
+</Callout>
+
 **Check Role Permission**:
 
 Once you have defined the roles and permissions to avoid checking the permission from the server you can use the `checkRolePermission` function provided by the client.
