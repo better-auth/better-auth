@@ -1117,10 +1117,18 @@ describe("jwt - signing algorithm comes from the key", async () => {
 				typ: SESSION_COOKIE_JWT_TYPE,
 			})
 			.sign(pssKey);
+		const keySigned = await new SignJWT(decodeJwt(token))
+			.setProtectedHeader({
+				alg: "RS256",
+				kid: "rsa-key-without-alg",
+				typ: SESSION_COOKIE_JWT_TYPE,
+			})
+			.sign(rsaKey.privateKey);
 		const ctx = { context: await auth.$context } as GenericEndpointContext;
 		const signer = createCookieCacheSigner(jwtOptions);
 
 		await expect(signer.verify(ctx, token)).resolves.not.toBeNull();
+		await expect(signer.verify(ctx, keySigned)).resolves.not.toBeNull();
 		await expect(signer.verify(ctx, headerSigned)).resolves.toBeNull();
 	});
 });
