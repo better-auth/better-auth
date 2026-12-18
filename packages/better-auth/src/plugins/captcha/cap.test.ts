@@ -111,6 +111,7 @@ describe("cap", async () => {
 		["siteVerifyURLOverride", "https:siteverify"],
 		["siteVerifyURLOverride", "file:///siteverify"],
 		["siteVerifyURLOverride", "https://user:pass@cap.example.com/siteverify"],
+		["siteVerifyURLOverride", "https://cap.example.com/site/siteverify#"],
 		["secretKey", undefined],
 		["secretKey", ""],
 		["secretKey", " "],
@@ -209,6 +210,12 @@ describe("cap", async () => {
 			expect.anything(),
 			expect.anything(),
 		);
+		// A wrong site key in the URL makes every token look foreign.
+		expect(log).toHaveBeenCalledWith("warn", "Cap verification failed", {
+			provider: "cap",
+			reason: "foreign_site_key",
+			expectedSiteKey: "site",
+		});
 	});
 
 	it("treats a site key mismatch as a configuration error without a site key in the URL", async () => {
@@ -304,6 +311,29 @@ describe("cap", async () => {
 		});
 		const result = await signIn();
 		expect(timeout).toHaveBeenCalledWith(CAPTCHA_VERIFY_TIMEOUT_MS);
+		expect(verify).toHaveBeenCalledOnce();
+		expect(result.error).toMatchObject({ status: 500, code: "UNKNOWN_ERROR" });
+	});
+
+	it("keeps the timeout active while the response body is read", async () => {
+		const controller = new AbortController();
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+		verify.mockImplementationOnce(async (_, init) => {
+			// Headers arrive, then the body stalls until the request is aborted.
+			const body = new ReadableStream({
+				start(stream) {
+					stream.enqueue(new TextEncoder().encode('{"success":'));
+					init?.signal?.addEventListener("abort", () =>
+						stream.error(init.signal?.reason),
+					);
+				},
+			});
+			setTimeout(() => controller.abort(), 0);
+			return new Response(body, {
+				headers: { "content-type": "application/json" },
+			});
+		});
+		const result = await signIn();
 		expect(verify).toHaveBeenCalledOnce();
 		expect(result.error).toMatchObject({ status: 500, code: "UNKNOWN_ERROR" });
 	});

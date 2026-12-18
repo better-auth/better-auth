@@ -1,3 +1,4 @@
+import type { InternalLogger } from "@better-auth/core/env";
 import { betterFetch } from "@better-fetch/fetch";
 import { middlewareResponse } from "../../../utils/middleware-response";
 import { CAPTCHA_VERIFY_TIMEOUT_MS } from "../constants";
@@ -7,6 +8,7 @@ type Params = {
 	siteVerifyURL: string;
 	secretKey: string;
 	captchaResponse: string;
+	logger: InternalLogger;
 };
 
 type SiteVerifyResponse = {
@@ -22,20 +24,16 @@ const tokenErrors: Record<number, string> = {
 	404: "Token not found",
 };
 
-// Cap also answers 404 "Invalid site key or secret" when the token's site-key
-// prefix differs from the site key in the URL. Anyone can send such a token,
-// so treat it as a rejection rather than a configuration error.
-const isForeignSiteKey = (url: URL, token: string) => {
+const getSiteKey = (url: URL) => {
 	const [siteKey, endpoint] = url.pathname.split("/").slice(-2);
-	return (
-		endpoint === "siteverify" && !!siteKey && token.split(":")[0] !== siteKey
-	);
+	return endpoint === "siteverify" ? siteKey : undefined;
 };
 
 export const cap = async ({
 	siteVerifyURL,
 	secretKey,
 	captchaResponse,
+	logger,
 }: Params) => {
 	if (typeof secretKey !== "string" || !secretKey.trim()) {
 		throw new Error(INTERNAL_ERROR_CODES.MISSING_SECRET_KEY.message);
@@ -50,7 +48,7 @@ export const cap = async ({
 		!/^https?:\/\/[^/\\\s]/i.test(siteVerifyURL) ||
 		url.username ||
 		url.password ||
-		url.hash
+		siteVerifyURL.includes("#")
 	) {
 		throw new Error("Invalid Cap verification URL");
 	}
@@ -87,20 +85,44 @@ export const cap = async ({
 
 	if (data?.success === true) return undefined;
 
-	if (
-		data?.success === false ||
-		(error?.success === false &&
-			typeof error.error === "string" &&
-			(error.error === tokenErrors[error.status] ||
-				(error.status === 404 &&
-					error.error === "Invalid site key or secret" &&
-					isForeignSiteKey(url, captchaResponse))))
-	) {
+	const verificationFailed = (details: Record<string, unknown>) => {
+		logger.warn("Cap verification failed", { provider: "cap", ...details });
 		return middlewareResponse({
 			message: EXTERNAL_ERROR_CODES.VERIFICATION_FAILED.message,
 			code: EXTERNAL_ERROR_CODES.VERIFICATION_FAILED.code,
 			status: 403,
 		});
+	};
+
+	if (data?.success === false) {
+		return verificationFailed({ reason: "siteverify_rejected", status: 200 });
+	}
+
+	if (error?.success === false && typeof error.error === "string") {
+		if (error.error === tokenErrors[error.status]) {
+			return verificationFailed({
+				reason: "siteverify_rejected",
+				status: error.status,
+				error: error.error,
+			});
+		}
+
+		// Cap also answers 404 "Invalid site key or secret" for a token issued
+		// for another site key. Anyone can send one, so reject it as a token.
+		// A wrong site key in the URL triggers this for every token, hence the
+		// warning with the configured site key.
+		const siteKey = getSiteKey(url);
+		if (
+			error.status === 404 &&
+			error.error === "Invalid site key or secret" &&
+			siteKey &&
+			captchaResponse.split(":")[0] !== siteKey
+		) {
+			return verificationFailed({
+				reason: "foreign_site_key",
+				expectedSiteKey: siteKey,
+			});
+		}
 	}
 
 	throw new Error(INTERNAL_ERROR_CODES.SERVICE_UNAVAILABLE.message);

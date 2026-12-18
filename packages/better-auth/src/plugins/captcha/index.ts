@@ -86,6 +86,7 @@ export const captcha = (options: CaptchaOptions) =>
 						siteVerifyURL: options.siteVerifyURLOverride,
 						secretKey: options.secretKey,
 						captchaResponse,
+						logger: ctx.logger,
 					});
 				}
 
