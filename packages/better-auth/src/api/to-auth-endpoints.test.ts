@@ -1813,4 +1813,205 @@ describe("before hook APIError routed through after hooks", () => {
 		expect(redirectedRes.headers.get("location")).toBe("/login");
 		expect(redirectedRes.headers.getSetCookie()).toEqual(["from_redirect=1"]);
 	});
+
+	it("keeps header changes an after hook makes to a rethrown APIError", async () => {
+		const endpoints = {
+			redirected: createAuthEndpoint(
+				"/redirected",
+				{ method: "GET" },
+				async () => ({ ok: true }),
+			),
+		};
+		const authContext = init({
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					c.setCookie("from_redirect", "1");
+					throw c.redirect("/login");
+				}),
+				after: createAuthMiddleware(async (c) => {
+					const returned = c.context.returned;
+					if (!isAPIError(returned) || !(returned.headers instanceof Headers)) {
+						return;
+					}
+					returned.headers.set("location", "/login?next=%2Fdashboard");
+					returned.headers.append("set-cookie", "from_after=2");
+					throw returned;
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const res = await api.redirected({ asResponse: true });
+		expect(res.status).toBe(302);
+		expect(res.headers.get("location")).toBe("/login?next=%2Fdashboard");
+		expect(res.headers.getSetCookie()).toEqual([
+			"from_redirect=1",
+			"from_after=2",
+		]);
+	});
+
+	it("keeps a header an earlier after hook set when a later one rethrows returned", async () => {
+		const endpoints = {
+			redirected: createAuthEndpoint(
+				"/redirected",
+				{ method: "GET" },
+				async () => ({ ok: true }),
+			),
+		};
+		const authContext = init({
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					throw c.redirect("/login");
+				}),
+				after: createAuthMiddleware(async (c) => {
+					c.setHeader("location", "/login?next=%2Fdashboard");
+				}),
+			},
+			plugins: [
+				{
+					id: "rethrow-returned",
+					hooks: {
+						after: [
+							{
+								matcher() {
+									return true;
+								},
+								handler: createAuthMiddleware(async (c) => {
+									const returned = c.context.returned;
+									if (isAPIError(returned)) {
+										throw returned;
+									}
+								}),
+							},
+						],
+					},
+				},
+			],
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const res = await api.redirected({ asResponse: true });
+		expect(res.status).toBe(302);
+		expect(res.headers.get("location")).toBe("/login?next=%2Fdashboard");
+	});
+
+	it("answers with the status of the error an after hook replaced a before-hook error with", async () => {
+		const endpoints = {
+			guarded: createAuthEndpoint("/guarded", { method: "GET" }, async () => ({
+				ok: true,
+			})),
+		};
+		const authContext = init({
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					throw c.error("FORBIDDEN", { message: "denied" });
+				}),
+				after: createAuthMiddleware(async (c) => {
+					if (isAPIError(c.context.returned)) {
+						throw new APIError("BAD_REQUEST", { message: "replaced" });
+					}
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const res = await api.guarded({ asResponse: true });
+		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({ message: "replaced" });
+
+		const withStatus = await api
+			.guarded({
+				asResponse: false,
+				returnStatus: true,
+			})
+			.catch((e: unknown) => e);
+		expect(isAPIError(withStatus)).toBe(true);
+		expect((withStatus as APIError).statusCode).toBe(400);
+	});
+
+	it("still reports a before-hook APIError to onAPIError.onError on auth.handler", async () => {
+		const onError = vi.fn();
+		const { auth } = await getTestInstance({
+			onAPIError: { onError },
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					if (c.path === "/get-session") {
+						throw c.error("FORBIDDEN", {
+							code: "DENIED_BY_POLICY",
+							message: "denied",
+						});
+					}
+				}),
+				after: createAuthMiddleware(async (c) => {
+					const returned = c.context.returned;
+					if (!isAPIError(returned)) {
+						return;
+					}
+					throw new APIError(returned.status, {
+						code: (returned.body as { code?: string } | undefined)?.code,
+						message: "[de] denied",
+					});
+				}),
+			},
+		});
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session"),
+		);
+		expect(res.status).toBe(403);
+		expect(await res.json()).toEqual({
+			code: "DENIED_BY_POLICY",
+			message: "[de] denied",
+		});
+		expect(onError).toHaveBeenCalledTimes(1);
+		const reported = onError.mock.calls[0]?.[0];
+		expect(isAPIError(reported)).toBe(true);
+		expect((reported as APIError).message).toBe("[de] denied");
+
+		const direct = await auth.api.getSession({
+			headers: new Headers(),
+			asResponse: true,
+		});
+		expect(direct.status).toBe(403);
+		expect(onError).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([{ throwOnError: false }, { throwOnError: true }])(
+		"keeps before- and after-hook headers on auth.handler (onAPIError.throw: $throwOnError)",
+		async ({ throwOnError }) => {
+			const { auth } = await getTestInstance({
+				onAPIError: { throw: throwOnError },
+				hooks: {
+					before: createAuthMiddleware(async (c) => {
+						if (c.path === "/get-session") {
+							c.setCookie("from_before", "1");
+							throw c.redirect("/login");
+						}
+					}),
+					after: createAuthMiddleware(async (c) => {
+						const returned = c.context.returned;
+						if (
+							!isAPIError(returned) ||
+							!(returned.headers instanceof Headers)
+						) {
+							return;
+						}
+						returned.headers.set("location", "/login?next=%2Fdashboard");
+						returned.headers.append("set-cookie", "from_after=2");
+						throw returned;
+					}),
+				},
+			});
+
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session"),
+			);
+			expect(res.status).toBe(302);
+			expect(res.headers.get("location")).toBe("/login?next=%2Fdashboard");
+			expect(res.headers.getSetCookie()).toEqual([
+				"from_before=1",
+				"from_after=2",
+			]);
+		},
+	);
 });
