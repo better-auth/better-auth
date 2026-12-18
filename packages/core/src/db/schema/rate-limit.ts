@@ -15,7 +15,7 @@ export const rateLimitSchema = z.object({
 	 */
 	count: z.number(),
 	/**
-	 * The last request time in milliseconds
+	 * When the current window ends, in epoch milliseconds
 	 */
 	lastRequest: z.number(),
 });
