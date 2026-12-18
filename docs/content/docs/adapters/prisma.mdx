@@ -209,8 +209,9 @@ On PostgreSQL, MySQL, CockroachDB, and MongoDB, the value is matched as written.
 
 <Callout type="info">
   On SQLite and SQL Server, `_` and `%` in the value still follow Prisma's SQL
-  pattern matching. A search for `a_b` can also match `axb`. Prefer a different
-  filter when you need an exact substring on those databases.
+  pattern matching. A search for `a_b` can also match `axb`. On SQL Server, `[`
+  can also match a set of characters. Prefer a different filter when you need
+  an exact substring on those databases.
 </Callout>
 
 ## Additional Information
