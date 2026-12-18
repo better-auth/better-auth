@@ -11,6 +11,7 @@ import {
 	createGenerator,
 	remarkAutoTypeTable,
 } from "fumadocs-typescript";
+import convert from "npm-to-yarn";
 import * as z from "zod";
 import packageMetadata from "../packages/better-auth/package.json" with {
 	type: "json",
@@ -100,6 +101,33 @@ export const blogCollection = defineCollections({
 	},
 });
 
+// Same as Fumadocs' default package managers, plus vlt.
+function convertLines(cmd: string, to: "pnpm" | "yarn" | "bun") {
+	return cmd
+		.split("\n")
+		.map((line) => convert(line, to))
+		.join("\n");
+}
+
+// npm-to-yarn has no vlt target. `vlx` and `vlt create` read flags before
+// `--` as their own, so `--` goes before the package's first flag.
+function toVlt(line: string) {
+	const command = line
+		.replace(/^npx /, "vlx ")
+		.replace(/^npm (?:install|i)(?=\s|$)/, "vlt install")
+		.replace(/^npm (?:uninstall|remove|rm)(?=\s|$)/, "vlt uninstall")
+		.replace(/^npm (?:init|create) /, "vlt create ");
+	if (!/^(?:vlx|vlt create) /.test(command)) return command;
+	const words = command.split(" ");
+	const end = words.findIndex((w) => w.startsWith("#") || w.includes("$("));
+	const flag = words.findIndex(
+		(w, i) => w.startsWith("-") && (end === -1 || i < end),
+	);
+	if (flag === -1 || words.includes("--")) return command;
+	words.splice(flag, 0, "--");
+	return words.join(" ");
+}
+
 const generator = createGenerator({
 	cache: createFileSystemGeneratorCache(".next/fumadocs-typescript"),
 });
@@ -110,6 +138,16 @@ export default defineConfig({
 			persist: {
 				id: "persist-install",
 			},
+			packageManagers: [
+				{ name: "npm", command: (cmd) => cmd },
+				{ name: "pnpm", command: (cmd) => convertLines(cmd, "pnpm") },
+				{ name: "yarn", command: (cmd) => convertLines(cmd, "yarn") },
+				{ name: "bun", command: (cmd) => convertLines(cmd, "bun") },
+				{
+					name: "vlt",
+					command: (cmd) => cmd.split("\n").map(toVlt).join("\n"),
+				},
+			],
 		},
 		remarkPlugins: [[remarkAutoTypeTable, { generator }]],
 	},
