@@ -484,9 +484,14 @@ describe("passkey", async () => {
 			message: "Failed to verify registration",
 		});
 		const cause = (captured as APIError & { cause?: unknown })?.cause as
-			| (Error & { code?: string })
+			| (Error & { code?: string; errorName?: string })
 			| undefined;
 		expect(cause?.code).toBe("post_verification_failure");
+		// Operators keep the original error name and stack frames for
+		// diagnosis, with the raw message stripped out.
+		expect(cause?.errorName).toBe("Error");
+		expect(cause?.stack).toContain("at ");
+		expect(cause?.stack).not.toContain("fictional-storage-detail");
 		expect(cause?.message).not.toContain("fictional-storage-detail");
 		expect(JSON.stringify(captured?.body)).not.toContain(
 			"fictional-storage-detail",
@@ -560,6 +565,195 @@ describe("passkey", async () => {
 		expect(cause?.code).toBe("challenge_mismatch");
 		expect(cause?.message).not.toContain("fictional");
 		expect(JSON.stringify(captured?.body)).not.toContain("fictional");
+
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValueOnce({
+			verified: false,
+			authenticationInfo: undefined,
+		});
+		captured = undefined;
+		try {
+			await auth.api.verifyPasskeyAuthentication({
+				headers,
+				body: {
+					response: {
+						id: "fictional-credential-id",
+						rawId: "fictional-credential-id",
+						response: {
+							clientDataJSON: "mockClientDataJSON",
+							authenticatorData: "mockAuthenticatorData",
+							signature: "mockSignature",
+							userHandle: "mockUserHandle",
+						},
+						type: "public-key",
+						clientExtensionResults: {},
+					},
+				},
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+		const unverifiedCause = (captured as APIError & { cause?: unknown })
+			?.cause as (Error & { code?: string }) | undefined;
+		expect(captured?.status).toBe("UNAUTHORIZED");
+		expect(captured?.body).toEqual({
+			code: "AUTHENTICATION_FAILED",
+			message: "Authentication failed",
+		});
+		expect(unverifiedCause?.code).toBe("verification_failed");
+		expect(unverifiedCause?.message).not.toContain("fictional");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("should carry a sanitized category when authentication fails after verification", async () => {
+		const instance = await getTestInstance({
+			plugins: [
+				passkey({
+					authentication: {
+						afterVerification: async () => {
+							throw new Error("fictional-hook-detail");
+						},
+					},
+				}),
+			],
+		});
+		const { headers, user } = await instance.signInWithTestUser();
+		const context = await instance.auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "mockName",
+				counter: 0,
+				deviceType: "singleDevice",
+				credentialID: "fictional-credential-id",
+				createdAt: new Date(),
+				backedUp: false,
+				transports: "internal",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		headers.set("origin", "http://localhost:3000");
+		await instance.client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: instance.cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValueOnce({
+			verified: true,
+			authenticationInfo: { newCounter: 1 },
+		});
+
+		let captured: APIError | undefined;
+		try {
+			await instance.auth.api.verifyPasskeyAuthentication({
+				headers,
+				body: {
+					response: {
+						id: "fictional-credential-id",
+						rawId: "fictional-credential-id",
+						response: {
+							clientDataJSON: "mockClientDataJSON",
+							authenticatorData: "mockAuthenticatorData",
+							signature: "mockSignature",
+							userHandle: "mockUserHandle",
+						},
+						type: "public-key",
+						clientExtensionResults: {},
+					},
+				},
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+
+		expect(captured?.status).toBe("BAD_REQUEST");
+		expect(captured?.body).toEqual({
+			code: "AUTHENTICATION_FAILED",
+			message: "Authentication failed",
+		});
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string; errorName?: string })
+			| undefined;
+		expect(cause?.code).toBe("post_verification_failure");
+		expect(cause?.errorName).toBe("Error");
+		expect(cause?.stack).toContain("at ");
+		expect(cause?.stack).not.toContain("fictional-hook-detail");
+		expect(cause?.message).not.toContain("fictional-hook-detail");
+		expect(JSON.stringify(captured?.body)).not.toContain(
+			"fictional-hook-detail",
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("should not label a corrupt stored public key as an undecodable response", async () => {
+		const { headers, user } = await signInWithTestUser();
+		const context = await auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "!!!",
+				name: "mockName",
+				counter: 0,
+				deviceType: "singleDevice",
+				credentialID: "fictional-corrupt-credential-id",
+				createdAt: new Date(),
+				backedUp: false,
+				transports: "internal",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		headers.set("origin", "http://localhost:3000");
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+
+		let captured: APIError | undefined;
+		try {
+			await auth.api.verifyPasskeyAuthentication({
+				headers,
+				body: {
+					response: {
+						id: "fictional-corrupt-credential-id",
+						rawId: "fictional-corrupt-credential-id",
+						response: {
+							clientDataJSON: "mockClientDataJSON",
+							authenticatorData: "mockAuthenticatorData",
+							signature: "mockSignature",
+							userHandle: "mockUserHandle",
+						},
+						type: "public-key",
+						clientExtensionResults: {},
+					},
+				},
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+
+		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
+		expect(captured?.status).toBe("BAD_REQUEST");
+		expect(captured?.body).toEqual({
+			code: "AUTHENTICATION_FAILED",
+			message: "Authentication failed",
+		});
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string })
+			| undefined;
+		expect(cause?.code).toBe("server_failure");
+		expect(cause?.message).not.toContain("fictional");
 	});
 
 	it("should generate register options", async () => {
