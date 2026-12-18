@@ -461,6 +461,12 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 		where: Where[];
 		update: Record<string, any>;
 	}) => Promise<number>;
+	/**
+	 * Delete matching rows.
+	 *
+	 * Empty `where` clauses leave rows unchanged; use `deleteMany` for
+	 * intentional bulk deletes.
+	 */
 	delete: <_T>(data: { model: string; where: Where[] }) => Promise<void>;
 	deleteMany: (data: { model: string; where: Where[] }) => Promise<number>;
 	/**

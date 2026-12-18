@@ -227,6 +227,10 @@ updateMany: async ({ model, where, update }) => {
 
 The `delete` method is used to delete a record from the database.
 
+<Callout>
+  Better Auth does not call `delete` with an empty `where`. You do not need to handle that case.
+</Callout>
+
 parameters:
 
 * `model`: The model/table name that the record will be deleted from.
@@ -248,7 +252,7 @@ The `deleteMany` method is used to delete multiple records from the database.
 parameters:
 
 * `model`: The model/table name that the records will be deleted from.
-* `where`: The `where` clause to delete the records by.
+* `where`: The `where` clause to delete the records by. If it is empty, delete every row.
 
 **Returns** `Promise<number>`: the number of records that were deleted.
 
