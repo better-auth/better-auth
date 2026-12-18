@@ -52,6 +52,13 @@ export interface CaptchaFoxOptions extends BaseCaptchaOptions {
 	siteKey?: string | undefined;
 }
 
+/** Verify tokens with a self-hosted Cap instance. */
+export interface CapOptions extends BaseCaptchaOptions {
+	provider: typeof Providers.CAP;
+	/** Full verification URL, e.g. `https://cap.example.com/<site-key>/siteverify`. */
+	siteVerifyURLOverride: string;
+}
+
 /**
  * BotID verdict fields available to custom request validation.
  *
@@ -103,4 +110,5 @@ export type CaptchaOptions =
 	| CloudflareTurnstileOptions
 	| HCaptchaOptions
 	| CaptchaFoxOptions
+	| CapOptions
 	| VercelBotIdOptions;

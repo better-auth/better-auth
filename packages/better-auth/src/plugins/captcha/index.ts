@@ -81,6 +81,14 @@ export const captcha = (options: CaptchaOptions) =>
 					});
 				}
 
+				if (options.provider === Providers.CAP) {
+					return await verifyHandlers.cap({
+						siteVerifyURL: options.siteVerifyURLOverride,
+						secretKey: options.secretKey,
+						captchaResponse,
+					});
+				}
+
 				const siteVerifyURL =
 					options.siteVerifyURLOverride || siteVerifyMap[options.provider];
 
