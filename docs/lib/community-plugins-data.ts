@@ -649,4 +649,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/rolebook-authz.png",
 		},
 	},
+	{
+		name: "better-nudge",
+		url: "https://github.com/Benoitded/better-nudge",
+		description:
+			"Reminder email sequences written in code, with a dry run by default, one-click unsubscribe, email preferences, and an admin to preview and switch them live.",
+		author: {
+			name: "Benoitded",
+			github: "Benoitded",
+			avatar: "https://github.com/Benoitded.png",
+		},
+	},
 ];
