@@ -1,5 +1,38 @@
 # better-auth
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13182](https://github.com/better-auth/better-auth/pull/13182) [`9ec7f6c`](https://github.com/better-auth/better-auth/commit/9ec7f6cf1b7e6f4b0990fc3ce2fe725bc733e5b5) Thanks [@bytaesu](https://github.com/bytaesu)! - Requests authenticated by an API key with `enableSessionForAPIKeys` no longer receive session cookies or a stored session. Before, `/update-user`, email verification and two-factor enrollment answered such a request with `session_token` and `session_data` cookies, which kept working after the key was deleted.
+
+- [#13493](https://github.com/better-auth/better-auth/pull/13493) [`97d4a41`](https://github.com/better-auth/better-auth/commit/97d4a418c4360ceb898e3e922f601831a8f6b8a3) Thanks [@bytaesu](https://github.com/bytaesu)! - The captcha plugin now verifies sign-up, sign-in and password reset requests when the auth path comes from `baseURL`, `BETTER_AUTH_URL` or a dynamic `fallback`, such as `https://example.com/auth`. Before, these requests skipped captcha unless `basePath` named the same path. `endpoints` entries that include that path, such as `/auth/sign-in/email`, no longer match and should be written without it.
+
+- [#13358](https://github.com/better-auth/better-auth/pull/13358) [`648f2e1`](https://github.com/better-auth/better-auth/commit/648f2e157d0ed955e756354ba054ae8e52e4d89d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The browser client now reads `navigator.onLine` again when it mounts after every client unmounted, so connectivity changes made while nothing was mounted are no longer missed. Before, a client remounted after going offline could keep refetching the session as if online, and a client remounted after coming back online could skip refetches. Mounting does not trigger a session fetch, and runtimes without `navigator.onLine` keep the last known state.
+
+- [#13182](https://github.com/better-auth/better-auth/pull/13182) [`9ec7f6c`](https://github.com/better-auth/better-auth/commit/9ec7f6cf1b7e6f4b0990fc3ce2fe725bc733e5b5) Thanks [@bytaesu](https://github.com/bytaesu)! - The compact cookie cache is now read only when its text is exactly what the server signed.
+
+- [#13136](https://github.com/better-auth/better-auth/pull/13136) [`cc5e5c3`](https://github.com/better-auth/better-auth/commit/cc5e5c372ebb501be612e39dec0da8703a300e38) Thanks [@bytaesu](https://github.com/bytaesu)! - `password.hash` from `auth.$context` no longer throws "No auth context found" outside a request when `haveIBeenPwned` is enabled, such as in a seed or migration script. Those passwords are hashed without a breach check, the same as on any path the plugin does not check.
+
+- [#13492](https://github.com/better-auth/better-auth/pull/13492) [`9e4b5ce`](https://github.com/better-auth/better-auth/commit/9e4b5ceb22dea20ea01d94b7e0ac8f8b89c95465) Thanks [@bytaesu](https://github.com/bytaesu)! - RSA keys saved before the JWT plugin stored each key's algorithm now keep signing and verifying with RS256 when `keyPairConfig.alg` is set to a non-RSA algorithm, instead of being published under that algorithm and failing.
+
+- [#13145](https://github.com/better-auth/better-auth/pull/13145) [`6bb25a5`](https://github.com/better-auth/better-auth/commit/6bb25a5764be15d72e1973e6cd284818e08005e9) Thanks [@bytaesu](https://github.com/bytaesu)! - The JWT plugin now generates new `RS256` and `PS256` keys with a 3072-bit modulus instead of 2048-bit. Existing keys are unchanged, and `keyPairConfig.modulusLength` still sets the size.
+
+- [#13475](https://github.com/better-auth/better-auth/pull/13475) [`0caccfd`](https://github.com/better-auth/better-auth/commit/0caccfd7d5b0513d031328ae25ed3945e78c445b) Thanks [@bytaesu](https://github.com/bytaesu)! - `getMigrations()` no longer warns that `string[]` and `number[]` fields have a different type in the database on SQLite and MSSQL, where migrations store them in text columns.
+
+- [#13478](https://github.com/better-auth/better-auth/pull/13478) [`c6ca8a7`](https://github.com/better-auth/better-auth/commit/c6ca8a7272806d2b935df10f66a5d27ca67eaf8b) Thanks [@bytaesu](https://github.com/bytaesu)! - Migrations now create enum fields (`type: [...]`) with the same column type as string fields, so new MSSQL enum columns are `varchar` and can be filtered and indexed, and MySQL enum fields marked `unique` or `index` no longer fail to create. Existing MSSQL `text` enum columns are not altered and still show the type warning.
+
+- [#12866](https://github.com/better-auth/better-auth/pull/12866) [`7c909b2`](https://github.com/better-auth/better-auth/commit/7c909b2001d35b5bfe8f920c95c6c08e980f6ab8) Thanks [@umeraamir69](https://github.com/umeraamir69)! - Fixed a server memory leak where each Vue SSR render that called `useSession()`, `useSession(useFetch)` or a plugin hook on a shared auth client left a store listener behind. Long-running Nuxt servers no longer grow with every page render.
+
+- Updated dependencies [[`78879e3`](https://github.com/better-auth/better-auth/commit/78879e39c23a93f0923ff1ebd6096425dbb6ab73), [`75bfb5e`](https://github.com/better-auth/better-auth/commit/75bfb5e4397c20bb3a0da46f3e24cc4a8b31c1be), [`5ba8bb2`](https://github.com/better-auth/better-auth/commit/5ba8bb2c3c7aa3797bc0f443ba81eb6b538ee65c)]:
+  - @better-auth/kysely-adapter@1.7.31
+  - @better-auth/drizzle-adapter@1.7.31
+  - @better-auth/prisma-adapter@1.7.31
+  - @better-auth/core@1.7.31
+  - @better-auth/memory-adapter@1.7.31
+  - @better-auth/mongo-adapter@1.7.31
+  - @better-auth/telemetry@1.7.31
+
 ## 1.7.30
 
 ### Patch Changes
