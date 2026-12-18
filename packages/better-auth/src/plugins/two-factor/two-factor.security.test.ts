@@ -806,3 +806,235 @@ describe("two-factor security: OTP attempts are atomic under concurrency", async
 		expect(successCount).toBeLessThanOrEqual(1);
 	});
 });
+
+/**
+ * On the sign-in path, `verifyBackupCode` must atomically consume the `2fa-`
+ * sign-in challenge before spending a single-use backup code or resetting
+ * account lockout failures. Otherwise, if the challenge expires or is revoked
+ * between `beginAttempt` and `valid`, the request fails with
+ * `INVALID_TWO_FACTOR_COOKIE` after already burning the user's backup code.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/13476
+ */
+describe("two-factor security: verifyBackupCode consumes challenge before spending backup code", async () => {
+	const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
+		secret: DEFAULT_SECRET,
+		plugins: [twoFactor()],
+	});
+
+	const { headers } = await signInWithTestUser();
+	const dbUser = await db.findOne<User>({
+		model: "user",
+		where: [{ field: "email", value: testUser.email }],
+	});
+	const userId = dbUser?.id as string;
+
+	const enrollment = await auth.api.enableTwoFactor({
+		body: { password: testUser.password },
+		headers,
+	});
+	if (enrollment.method !== "totp") {
+		throw new Error("expected totp enrollment");
+	}
+	const initialBackupCodes = enrollment.backupCodes;
+	const row = await db.findOne<TwoFactorTable>({
+		model: "twoFactor",
+		where: [{ field: "userId", value: userId }],
+	});
+	const secret = await symmetricDecrypt({
+		key: DEFAULT_SECRET,
+		data: row!.secret,
+	});
+	await auth.api.verifyTOTP({
+		body: { code: await createOTP(secret).totp() },
+		headers,
+	});
+
+	async function startChallenge(): Promise<Headers> {
+		const res = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			asResponse: true,
+		});
+		expect(res.status).toBe(200);
+		return convertSetCookieToCookie(res.headers);
+	}
+
+	async function findChallengeRow(challengeHeaders: Headers) {
+		const cookie = challengeHeaders.get("cookie") ?? "";
+		const signed = decodeURIComponent(
+			/(?:^|;\s*)better-auth\.two_factor=([^;]+)/.exec(cookie)?.[1] ?? "",
+		);
+		const identifier = signed.slice(0, signed.lastIndexOf("."));
+		const verification = await db.findOne<Verification>({
+			model: "verification",
+			where: [{ field: "identifier", value: identifier }],
+		});
+		expect(verification?.value).toBe(userId);
+		return verification!;
+	}
+
+	function countSessions(): Promise<Session[]> {
+		return db.findMany<Session>({
+			model: "session",
+			where: [{ field: "userId", value: userId }],
+		});
+	}
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13476
+	 */
+	it("does not spend the backup code when the challenge is deleted after beginAttempt", async () => {
+		const challengeHeaders = await startChallenge();
+		const challengeRow = await findChallengeRow(challengeHeaders);
+		const backupCode = initialBackupCodes[0]!;
+		const sessionsBefore = await countSessions();
+
+		// Record a prior failed attempt to verify lockout state is not reset either.
+		await db.update({
+			model: "twoFactor",
+			where: [{ field: "userId", value: userId }],
+			update: { failedVerificationCount: 1 },
+		});
+
+		const { internalAdapter } = await auth.$context;
+		const originalConsume =
+			internalAdapter.consumeVerificationValue.bind(internalAdapter);
+		const consumeSpy = vi
+			.spyOn(internalAdapter, "consumeVerificationValue")
+			.mockImplementation(async (identifier: string) => {
+				const result = await originalConsume(identifier);
+				if (identifier === `2fa-attempts-${challengeRow.identifier}`) {
+					await db.delete({
+						model: "verification",
+						where: [{ field: "id", value: challengeRow.id }],
+					});
+				}
+				return result;
+			});
+
+		try {
+			const res = await auth.api.verifyBackupCode({
+				body: { code: backupCode },
+				headers: challengeHeaders,
+				asResponse: true,
+			});
+			expect(res.status).toBe(401);
+			const json = (await res.json()) as { message: string };
+			expect(json.message).toBe(
+				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE.message,
+			);
+		} finally {
+			consumeSpy.mockRestore();
+		}
+
+		expect((await countSessions()).length).toBe(sessionsBefore.length);
+		const { backupCodes } = await auth.api.viewBackupCodes({
+			body: { userId },
+		});
+		expect(backupCodes).toHaveLength(initialBackupCodes.length);
+		expect(backupCodes).toContain(backupCode);
+
+		const twoFactorAfter = await db.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: userId }],
+		});
+		expect(twoFactorAfter?.failedVerificationCount).toBe(1);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13476
+	 */
+	it("does not spend the backup code when the challenge expires after beginAttempt", async () => {
+		const challengeHeaders = await startChallenge();
+		const challengeRow = await findChallengeRow(challengeHeaders);
+		const backupCode = initialBackupCodes[1]!;
+		const sessionsBefore = await countSessions();
+
+		const { internalAdapter } = await auth.$context;
+		const originalConsume =
+			internalAdapter.consumeVerificationValue.bind(internalAdapter);
+		const consumeSpy = vi
+			.spyOn(internalAdapter, "consumeVerificationValue")
+			.mockImplementation(async (identifier: string) => {
+				const result = await originalConsume(identifier);
+				if (identifier === `2fa-attempts-${challengeRow.identifier}`) {
+					await db.update({
+						model: "verification",
+						where: [{ field: "id", value: challengeRow.id }],
+						update: { expiresAt: new Date(Date.now() - 60 * 1000) },
+					});
+				}
+				return result;
+			});
+
+		try {
+			const res = await auth.api.verifyBackupCode({
+				body: { code: backupCode },
+				headers: challengeHeaders,
+				asResponse: true,
+			});
+			expect(res.status).toBe(401);
+			const json = (await res.json()) as { message: string };
+			expect(json.message).toBe(
+				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE.message,
+			);
+		} finally {
+			consumeSpy.mockRestore();
+		}
+
+		expect((await countSessions()).length).toBe(sessionsBefore.length);
+		const { backupCodes } = await auth.api.viewBackupCodes({
+			body: { userId },
+		});
+		expect(backupCodes).toHaveLength(initialBackupCodes.length);
+		expect(backupCodes).toContain(backupCode);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13476
+	 */
+	it("consumes the challenge once and spends the backup code on valid sign-in", async () => {
+		const challengeHeaders = await startChallenge();
+		const challengeRow = await findChallengeRow(challengeHeaders);
+		const backupCode = initialBackupCodes[2]!;
+		const sessionsBefore = await countSessions();
+
+		const { internalAdapter } = await auth.$context;
+		const consumeSpy = vi.spyOn(internalAdapter, "consumeVerificationValue");
+
+		try {
+			const res = await auth.api.verifyBackupCode({
+				body: { code: backupCode },
+				headers: challengeHeaders,
+				asResponse: true,
+			});
+			expect(res.status).toBe(200);
+		} finally {
+			const challengeConsumeCalls = consumeSpy.mock.calls.filter(
+				([identifier]) => identifier === challengeRow.identifier,
+			);
+			expect(challengeConsumeCalls).toHaveLength(1);
+			consumeSpy.mockRestore();
+		}
+
+		expect((await countSessions()).length).toBe(sessionsBefore.length + 1);
+		const { backupCodes } = await auth.api.viewBackupCodes({
+			body: { userId },
+		});
+		expect(backupCodes).toHaveLength(initialBackupCodes.length - 1);
+		expect(backupCodes).not.toContain(backupCode);
+
+		// Replaying the consumed challenge must fail without spending another code.
+		const replay = await auth.api.verifyBackupCode({
+			body: { code: initialBackupCodes[1]! },
+			headers: challengeHeaders,
+			asResponse: true,
+		});
+		expect(replay.status).toBe(401);
+		const afterReplay = await auth.api.viewBackupCodes({
+			body: { userId },
+		});
+		expect(afterReplay.backupCodes).toHaveLength(initialBackupCodes.length - 1);
+		expect(afterReplay.backupCodes).toContain(initialBackupCodes[1]!);
+	});
+});

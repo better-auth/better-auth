@@ -328,7 +328,8 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					},
 				},
 				async (ctx) => {
-					const { session, valid, beginAttempt } = await verifyTwoFactor(ctx);
+					const { session, valid, beginAttempt, consumeChallenge } =
+						await verifyTwoFactor(ctx);
 					const user = session.user as UserWithTwoFactor;
 					const isSignIn = !session.session;
 					const twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
@@ -384,6 +385,14 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 						ctx.context.secretConfig,
 						opts,
 					);
+
+					if (isSignIn && !ctx.body.disableSession) {
+						// Consume the single-use 2FA challenge before spending the backup
+						// code so an expired or revoked challenge fails with
+						// INVALID_TWO_FACTOR_COOKIE without burning a code or resetting
+						// lockout failures.
+						await consumeChallenge(ctx);
+					}
 
 					const updated = await ctx.context.adapter.incrementOne({
 						model: twoFactorTable,
