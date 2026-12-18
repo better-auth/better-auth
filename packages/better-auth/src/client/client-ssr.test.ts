@@ -56,17 +56,31 @@ it.for([
 	{ basePath: "/auth", url: "/auth/get-session" },
 	{ basePath: "/", url: "/get-session" },
 	{ basePath: "auth/", url: "/auth/get-session" },
-])("keeps the vue session fetch on basePath $basePath", ({ basePath, url }) => {
-	const pendingFetch = new Promise<never>(() => undefined);
-	const useFetch = vi.fn(() => pendingFetch);
-	const client = createVueClient({
-		basePath,
-	});
+	{
+		baseURL: "https://example.com/custom/auth/",
+		url: "https://example.com/custom/auth/get-session",
+	},
+	{
+		baseURL: "https://example.com",
+		basePath: "/custom/auth/",
+		url: "https://example.com/custom/auth/get-session",
+	},
+	{
+		baseURL: "https://example.com/",
+		basePath: "/custom/auth/",
+		url: "https://example.com/custom/auth/get-session",
+	},
+])(
+	"keeps the vue session fetch on the configured mount ($baseURL, $basePath)",
+	({ url, ...options }) => {
+		const pendingFetch = new Promise<never>(() => undefined);
+		const useFetch = vi.fn(() => pendingFetch);
 
-	void client.useSession(useFetch);
+		void createVueClient(options).useSession(useFetch);
 
-	expect(useFetch).toHaveBeenCalledWith(url, expect.anything());
-});
+		expect(useFetch).toHaveBeenCalledWith(url, expect.anything());
+	},
+);
 
 /**
  * @see https://github.com/better-auth/better-auth/issues/5358
