@@ -722,6 +722,37 @@ describe("missing client IP warning", () => {
 		expect(log).toHaveBeenCalledWith("warn", warningMessage);
 	});
 
+	it("should not warn about a missing client IP when a custom rule disables the limit for that path", async () => {
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("TEST", "false");
+		vi.resetModules();
+
+		const { getTestInstance: getTestInstanceReloaded } = await import(
+			"../../test-utils/test-instance"
+		);
+		const log = vi.fn();
+		const { client } = await getTestInstanceReloaded({
+			rateLimit: {
+				enabled: true,
+				window: 10,
+				max: 3,
+				customRules: {
+					"/get-session": false,
+				},
+			},
+			logger: {
+				level: "warn",
+				log,
+			},
+		});
+
+		for (let i = 0; i < 5; i++) {
+			const response = await client.getSession();
+			expect(response.error?.status).not.toBe(429);
+		}
+		expect(log).not.toHaveBeenCalledWith("warn", warningMessage);
+	});
+
 	it("should fail closed and still enforce the limit when no client IP is available", async () => {
 		vi.stubEnv("NODE_ENV", "production");
 		vi.stubEnv("TEST", "false");
