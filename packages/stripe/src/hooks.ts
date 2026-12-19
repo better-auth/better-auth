@@ -496,15 +496,19 @@ export async function onSubscriptionDeleted(
 	try {
 		const stripeSubscriptionDeleted = event.data.object as Stripe.Subscription;
 		const subscriptionId = stripeSubscriptionDeleted.id;
-		const subscription = await ctx.context.adapter.findOne<Subscription>({
+		const where = [{ field: "stripeSubscriptionId", value: subscriptionId }];
+		let subscription = await ctx.context.adapter.findOne<Subscription>({
 			model: "subscription",
-			where: [
-				{
-					field: "stripeSubscriptionId",
-					value: subscriptionId,
-				},
-			],
+			where,
 		});
+		if (!subscription) {
+			// `deleted` arrived before `created`: save the row so the late `created` skips it.
+			await onSubscriptionCreated(ctx, options, event);
+			subscription = await ctx.context.adapter.findOne<Subscription>({
+				model: "subscription",
+				where,
+			});
+		}
 		if (subscription) {
 			const trial =
 				stripeSubscriptionDeleted.trial_start &&
