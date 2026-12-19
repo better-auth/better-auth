@@ -1,5 +1,11 @@
 # @better-auth/cimd
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13474](https://github.com/better-auth/better-auth/pull/13474) [`86f1efd`](https://github.com/better-auth/better-auth/commit/86f1efdb7666758fc6dbcf8dd1877e04973ab857) Thanks [@bytaesu](https://github.com/bytaesu)! - A second `betterAuth` instance built from the same `cimd` and `oauthProvider` plugin objects now initializes instead of failing with `register client discovery id "cimd" more than once`.
+
 ## 1.7.30
 
 ### Patch Changes

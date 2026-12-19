@@ -31,7 +31,6 @@ import {
 	insensitiveIn,
 	insensitiveNe,
 	insensitiveNotIn,
-	normalizeLikeValue,
 } from "./query-builders";
 import { findSchemaProblems } from "./schema-check";
 import type { KyselyDatabaseType } from "./types";
@@ -50,10 +49,8 @@ interface KyselyAdapterConfig {
 	 * `flags: '-FOUND_ROWS'` in your pool config), MySQL will report
 	 * "rows changed" semantics: an idempotent `UPDATE` (where the new
 	 * value equals the old value) will show zero affected rows, causing
-	 * `updateMany` to return `0` even if a row matched the predicate.
-	 * `update` confirms a zero count against the stored row, and
-	 * `incrementOne` reads back the row it locked, so neither depends
-	 * on the flag.
+	 * adapter methods like `update`, `incrementOne`, or `updateMany` to
+	 * return `null` or `0` even if a row matched the predicate.
 	 */
 	type?: KyselyDatabaseType | undefined;
 	/**
@@ -179,40 +176,20 @@ export const kyselyAdapter = (
 					// first, then re-select only after the row count confirms
 					// that the predicate matched. This keeps guarded updates
 					// from reporting success after zero rows matched.
+					//
+					// The gate assumes "rows matched" semantics in
+					// `numUpdatedRows` (mysql2 default via `CLIENT_FOUND_ROWS`).
+					// See `KyselyAdapterConfig.type` JSDoc. Disabling that
+					// flag swaps to "rows changed" and surfaces idempotent
+					// updates as null.
 					if (where.length > 0) {
 						type Builder = UpdateQueryBuilder<any, string, string, any>;
 						const updateResult = await (builder as Builder).executeTakeFirst();
-						if (Number(updateResult?.numUpdatedRows ?? 0) === 0) {
-							// A driver that reports changed rows (`-FOUND_ROWS`)
-							// also returns 0 when the predicate matched but every
-							// assignment already held. Return a row only when it
-							// still satisfies the predicate and holds this call's
-							// values, so a missed guard stays null. The read locks
-							// so it sees the current row, as the UPDATE did, rather
-							// than an older REPEATABLE READ snapshot.
-							const { and, or } = convertWhereClause(model, modelKey, where);
-							let unchanged = db.selectFrom(model).selectAll().forUpdate();
-							if (and) {
-								unchanged = unchanged.where((eb) =>
-									eb.and(and.map((expr) => expr(eb))),
-								);
-							}
-							if (or) {
-								unchanged = unchanged.where((eb) =>
-									eb.or(or.map((expr) => expr(eb))),
-								);
-							}
-							for (const [column, value] of Object.entries(
-								encodeJSONArrays(modelKey, values),
-							)) {
-								if (value === undefined) continue;
-								unchanged = unchanged.where(
-									column,
-									value === null ? "is" : "=",
-									value,
-								);
-							}
-							return (await unchanged.limit(1).executeTakeFirst()) ?? null;
+						if (
+							!updateResult ||
+							Number(updateResult.numUpdatedRows ?? 0) === 0
+						) {
+							return null;
 						}
 
 						// The row count proves a match, not which row to return.
@@ -413,16 +390,13 @@ export const kyselyAdapter = (
 							operator === "starts_with" ||
 							operator === "ends_with"
 						) {
-							const escaped = escapeLikePattern(
-								normalizeLikeValue(value, _field, operator),
-								config?.type,
-							);
+							const literal = escapeLikePattern(value, config?.type);
 							const pattern =
 								operator === "contains"
-									? `%${escaped}%`
+									? `%${literal}%`
 									: operator === "starts_with"
-										? `${escaped}%`
-										: `%${escaped}`;
+										? `${literal}%`
+										: `%${literal}`;
 							return escapedLike(
 								f,
 								pattern,
@@ -1008,15 +982,14 @@ export const kyselyAdapter = (
 						return query;
 					};
 					// Each increment field becomes a self-referential assignment
-					// (`field = COALESCE(field, 0) + delta`) so the database, not
-					// the application, performs the arithmetic atomically, and a
-					// NULL counter starts from 0 instead of staying NULL. Absolute
+					// (`field = field + delta`) so the database, not the
+					// application, performs the arithmetic atomically. Absolute
 					// `set` assignments are applied in the same statement.
 					const assignments: Record<string, any> = {
 						...encodeJSONArrays(modelKey, set ?? {}),
 					};
 					for (const [field, delta] of Object.entries(increment)) {
-						assignments[field] = sql`COALESCE(${sql.ref(field)}, 0) + ${delta}`;
+						assignments[field] = sql`${sql.ref(field)} + ${delta}`;
 					}
 					const idField = getFieldName({ model: modelKey, field: "id" });
 
@@ -1024,10 +997,8 @@ export const kyselyAdapter = (
 						// MySQL does not support `UPDATE ... RETURNING`. Hold the
 						// target row under `SELECT ... FOR UPDATE`, apply the guarded
 						// update inside the same transaction, then read the row back.
-						// Concurrent claimants block on the lock, then find no row
-						// once the guard stops matching. The locked row cannot stop
-						// matching, so the update count is not a miss signal: a
-						// driver that reports changed rows returns 0 for a no-op.
+						// Concurrent claimants block on the lock; a racer that
+						// invalidated the guard observes zero updated rows.
 						const incrementInTransaction = async (trx: any) => {
 							const target = await applyWhere(
 								trx.selectFrom(model).select(`${model}.${idField}`).forUpdate(),
@@ -1037,9 +1008,12 @@ export const kyselyAdapter = (
 							if (!target) return null;
 							const targetId = target[idField] ?? target.id;
 							if (targetId === undefined || targetId === null) return null;
-							await applyWhere(trx.updateTable(model).set(assignments))
+							const updated = await applyWhere(
+								trx.updateTable(model).set(assignments),
+							)
 								.where(`${model}.${idField}`, "=", targetId)
 								.executeTakeFirst();
+							if (Number(updated.numUpdatedRows) === 0) return null;
 							return (
 								(await trx
 									.selectFrom(model)

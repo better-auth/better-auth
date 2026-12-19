@@ -6,6 +6,7 @@ import {
 	getAuthoritativeSessionFromCtx,
 	sessionMiddleware,
 } from "../../../api";
+import { isSessionOutsideStore } from "../../../api/state/session-source";
 import type { SecretConfig } from "../../../crypto";
 import { symmetricDecrypt, symmetricEncrypt } from "../../../crypto";
 import { generateRandomString } from "../../../crypto/random";
@@ -327,8 +328,7 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					},
 				},
 				async (ctx) => {
-					const { session, valid, beginAttempt, completeChallenge } =
-						await verifyTwoFactor(ctx);
+					const { session, valid, beginAttempt } = await verifyTwoFactor(ctx);
 					const user = session.user as UserWithTwoFactor;
 					const isSignIn = !session.session;
 					const twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
@@ -379,37 +379,30 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 							TWO_FACTOR_ERROR_CODES.INVALID_BACKUP_CODE,
 						);
 					}
-					let updated: TwoFactorTable | null;
-					try {
-						const updatedBackupCodes = await encodeBackupCodes(
-							validate.updated,
-							ctx.context.secretConfig,
-							opts,
-						);
+					const updatedBackupCodes = await encodeBackupCodes(
+						validate.updated,
+						ctx.context.secretConfig,
+						opts,
+					);
 
-						updated = await ctx.context.adapter.incrementOne<TwoFactorTable>({
-							model: twoFactorTable,
-							where: [
-								{
-									field: "id",
-									value: twoFactor.id,
-								},
-								{
-									field: "backupCodes",
-									value: twoFactor.backupCodes,
-								},
-							],
-							increment: {},
-							set: {
-								backupCodes: updatedBackupCodes,
+					const updated = await ctx.context.adapter.incrementOne({
+						model: twoFactorTable,
+						where: [
+							{
+								field: "id",
+								value: twoFactor.id,
 							},
-						});
-					} catch (error) {
-						await attempt?.restore();
-						throw error;
-					}
+							{
+								field: "backupCodes",
+								value: twoFactor.backupCodes,
+							},
+						],
+						increment: {},
+						set: {
+							backupCodes: updatedBackupCodes,
+						},
+					});
 					if (!updated) {
-						await attempt?.restore();
 						throw APIError.fromStatus("CONFLICT", {
 							message: "Failed to verify backup code. Please try again.",
 						});
@@ -421,7 +414,6 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					if (!ctx.body.disableSession) {
 						return valid(ctx);
 					}
-					await completeChallenge(ctx);
 					return ctx.json({
 						token: session.session?.token,
 						user: parseUserOutput(ctx.context.options, session.user),
@@ -485,10 +477,12 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 				},
 				async (ctx) => {
 					// A cached session can predate enrollment, so read the user from the
-					// store. API-key sessions have no store row to re-read.
-					const session = await getAuthoritativeSessionFromCtx(ctx, {
-						allowOutsideStore: true,
-					});
+					// store. Sessions built outside the store have no row to re-read.
+					const session = (await isSessionOutsideStore(
+						ctx.context.session.session.token,
+					))
+						? ctx.context.session
+						: await getAuthoritativeSessionFromCtx(ctx);
 					if (!session) {
 						throw APIError.from("UNAUTHORIZED", {
 							message: "Unauthorized",

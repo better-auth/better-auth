@@ -1,11 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import type { OAuth2Tokens, OAuthProvider } from "@better-auth/core/oauth2";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import {
-	isLoggedAccountSubjectError,
-	resolveOAuthAccountKey,
-	toOAuthProfileRecord,
-} from "./account-key";
+import { resolveOAuthAccountKey, toOAuthProfileRecord } from "./account-key";
 import { OAUTH_CALLBACK_ERROR_CODES } from "./errors";
 import { getOAuthCallbackPath } from "./utils";
 
@@ -92,16 +88,10 @@ export async function exchangeOAuthCallback(
 		tokens,
 		result.data,
 	).catch((error) => {
-		if (!isLoggedAccountSubjectError(error)) {
-			try {
-				ctx.context.logger.error("Unable to derive provider account identity", {
-					providerId: provider.id,
-					error,
-				});
-			} catch {
-				// Logging failures must not mask account subject rejection.
-			}
-		}
+		ctx.context.logger.error("Unable to derive provider account identity", {
+			providerId: provider.id,
+			error,
+		});
 		return null;
 	});
 	if (!accountKey) {

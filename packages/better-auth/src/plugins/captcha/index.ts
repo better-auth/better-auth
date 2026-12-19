@@ -1,7 +1,7 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { getIP } from "@better-auth/core/utils/ip";
+import { normalizePathname } from "@better-auth/core/utils/url";
 import { middlewareResponse } from "../../utils/middleware-response";
-import { trimTrailingSlashes } from "../../utils/url";
 import { wildcardMatch } from "../../utils/wildcard";
 import { PACKAGE_VERSION } from "../../version";
 import { defaultEndpoints, Providers, siteVerifyMap } from "./constants";
@@ -20,9 +20,6 @@ import * as verifyHandlers from "./verify-handlers";
 
 export type * from "./types";
 
-const normalizeEndpointPath = (pathname: string) =>
-	trimTrailingSlashes(pathname.replace(/\/{2,}/g, "/")) || "/";
-
 export const captcha = (options: CaptchaOptions) =>
 	({
 		id: "captcha",
@@ -30,24 +27,17 @@ export const captcha = (options: CaptchaOptions) =>
 		$ERROR_CODES: EXTERNAL_ERROR_CODES,
 		onRequest: async (request, ctx) => {
 			try {
-				const { pathname } = new URL(request.url);
-				const basePath = trimTrailingSlashes(new URL(ctx.baseURL).pathname);
-				if (pathname !== basePath && !pathname.startsWith(`${basePath}/`)) {
-					return undefined;
-				}
-
-				const paths = [normalizeEndpointPath(pathname.slice(basePath.length))];
 				const endpoints = options.endpoints?.length
 					? options.endpoints
 					: defaultEndpoints;
-				if (options.endpoints?.length && basePath) {
-					paths.push(normalizeEndpointPath(pathname));
-				}
+
+				const basePath = new URL(ctx.baseURL).pathname;
+				const pathname = normalizePathname(request.url, basePath);
 
 				const match = endpoints.some((endpoint) =>
 					endpoint.includes("*")
-						? paths.some(wildcardMatch(endpoint))
-						: paths.includes(endpoint),
+						? wildcardMatch(endpoint)(pathname)
+						: endpoint === pathname,
 				);
 
 				if (!match) {

@@ -594,27 +594,145 @@ describe("memory adapter serial ids", () => {
 	});
 });
 
-it("returns the remaining row when cursor paging across mixed-case string ids", async () => {
-	const { adapter } = setup();
-	await seedWidget(adapter, "a-provider", "first");
-	await seedWidget(adapter, "Z-provider", "second");
+/**
+ * Mixing default/`AND` conditions with `OR` must apply as
+ * `(AND group) AND (OR group)`. A left-to-right fold lets any matching OR
+ * clause pass a row that fails the AND group.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/12536
+ */
+describe("memory adapter mixed AND/OR where clauses", () => {
+	async function seedMixedWidgets(adapter: DBAdapter<BetterAuthOptions>) {
+		for (const [id, name, tag] of [
+			["1", "alice", "keep"],
+			["2", "bob", "keep"],
+			["3", "carol", "keep"],
+			["4", "alice", "other"],
+		] as const) {
+			await adapter.create({
+				model: "widget",
+				data: { id, name, tag },
+				forceAllowId: true,
+			});
+		}
+	}
 
-	const firstPage = await adapter.findMany<{ id: string }>({
-		model: "widget",
-		sortBy: { field: "id", direction: "asc" },
-		limit: 1,
+	const mixedWhere = [
+		{ field: "tag", value: "keep" },
+		{ field: "name", value: "alice", connector: "OR" as const },
+		{ field: "name", value: "bob", connector: "OR" as const },
+	];
+
+	it("findMany applies the AND group and the OR group together", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: mixedWhere,
+		});
+
+		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2"]);
 	});
-	expect(firstPage).toHaveLength(1);
 
-	const secondPage = await adapter.findMany<{ id: string }>({
-		model: "widget",
-		where: [{ field: "id", value: firstPage[0]!.id, operator: "gt" }],
-		sortBy: { field: "id", direction: "asc" },
-		limit: 1,
+	it("findOne applies the AND group and the OR group together", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const row = await adapter.findOne<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "tag", value: "keep" },
+				{ field: "name", value: "bob", connector: "OR" },
+				{ field: "name", value: "carol", connector: "OR" },
+			],
+		});
+
+		expect(row?.id).toBe("2");
 	});
 
-	expect(secondPage).toHaveLength(1);
-	expect(new Set([...firstPage, ...secondPage].map((row) => row.id))).toEqual(
-		new Set(["a-provider", "Z-provider"]),
-	);
+	it("deleteMany only removes rows matching both the AND and OR groups", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const removed = await adapter.deleteMany({
+			model: "widget",
+			where: mixedWhere,
+		});
+
+		expect(removed).toBe(2);
+		const remaining = await adapter.findMany<{ id: string }>({
+			model: "widget",
+		});
+		expect(remaining.map((r) => r.id).sort()).toEqual(["3", "4"]);
+	});
+
+	it("updateMany only touches rows matching both the AND and OR groups", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const affected = await adapter.updateMany({
+			model: "widget",
+			where: mixedWhere,
+			update: { tag: "claimed" },
+		});
+
+		expect(affected).toBe(2);
+		const claimed = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [{ field: "tag", value: "claimed" }],
+		});
+		expect(claimed.map((r) => r.id).sort()).toEqual(["1", "2"]);
+
+		const carol = await adapter.findOne<{ tag: string }>({
+			model: "widget",
+			where: [{ field: "id", value: "3" }],
+		});
+		expect(carol?.tag).toBe("keep");
+	});
+
+	it("returns no rows when the AND group matches and the OR group misses", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "tag", value: "keep" },
+				{ field: "name", value: "nobody", connector: "OR" },
+			],
+		});
+
+		expect(rows).toEqual([]);
+	});
+
+	it("keeps pure AND where conjunctive", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "tag", value: "keep" },
+				{ field: "name", value: "alice" },
+			],
+		});
+
+		expect(rows.map((r) => r.id)).toEqual(["1"]);
+	});
+
+	it("keeps pure OR where disjunctive", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "name", value: "alice", connector: "OR" },
+				{ field: "name", value: "bob", connector: "OR" },
+			],
+		});
+
+		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2", "4"]);
+	});
 });

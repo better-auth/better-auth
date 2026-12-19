@@ -1,4 +1,4 @@
-import type { BetterAuthOptions, UserWriteOptions } from "@better-auth/core";
+import type { BetterAuthOptions } from "@better-auth/core";
 import {
 	getCurrentAdapter,
 	queueAfterTransactionHook,
@@ -6,56 +6,17 @@ import {
 } from "@better-auth/core/context";
 import type { BaseModelNames } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { findAllPages } from "@better-auth/core/db/internal";
 import {
 	ATTR_CONTEXT,
 	ATTR_DB_COLLECTION_NAME,
 	ATTR_HOOK_TYPE,
 	createWithSpan,
 } from "@better-auth/core/instrumentation";
-import { recordObservedUserUpdate, runActiveWriteFence } from "./write-fence";
 
 export type DatabaseHooksEntry = {
 	source: string;
 	hooks: Exclude<BetterAuthOptions["databaseHooks"], undefined>;
 };
-
-function extractBeforeHookData(
-	result: unknown,
-): Record<string, unknown> | null {
-	if (
-		result !== null &&
-		typeof result === "object" &&
-		"data" in result &&
-		result.data !== null &&
-		typeof result.data === "object"
-	) {
-		return result.data as Record<string, unknown>;
-	}
-	return null;
-}
-
-function mergeBeforeHookData<T extends Record<string, unknown>>(
-	actualData: T,
-	patch: Record<string, unknown>,
-): T {
-	const next: Record<string, unknown> = { ...actualData };
-	for (const [key, value] of Object.entries(patch)) {
-		if (value === undefined) {
-			delete next[key];
-		} else {
-			next[key] = value;
-		}
-	}
-	return next as T;
-}
-
-function hasDefinedField(data: unknown): boolean {
-	if (data === null || typeof data !== "object") {
-		return false;
-	}
-	return Object.values(data).some((value) => value !== undefined);
-}
 
 export function getWithHooks(
 	adapter: DBAdapter<BetterAuthOptions>,
@@ -75,15 +36,12 @@ export function getWithHooks(
 					executeMainFn?: boolean;
 			  }
 			| undefined,
-		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
-		let ranBeforeHook = false;
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.create?.before;
 			if (toRun) {
-				ranBeforeHook = true;
 				const result = await withSpan(
 					`db create.before ${model}`,
 					{
@@ -98,20 +56,14 @@ export function getWithHooks(
 				if (result === false) {
 					return null;
 				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					actualData = mergeBeforeHookData(actualData, patch);
+				const isObject = typeof result === "object" && "data" in result;
+				if (isObject) {
+					actualData = {
+						...actualData,
+						...result.data,
+					};
 				}
 			}
-		}
-
-		const validated = await validateWrite?.(actualData);
-		if (validated) {
-			actualData = validated as T;
-		}
-
-		if (ranBeforeHook) {
-			await runActiveWriteFence(model);
 		}
 
 		let created: any = null;
@@ -160,17 +112,13 @@ export function getWithHooks(
 					onUpdated?: (updated: T) => Promise<void>;
 			  }
 			| undefined,
-		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
-		let hookPatched = false;
-		let ranBeforeHook = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
 			if (toRun) {
-				ranBeforeHook = true;
 				const result = await withSpan(
 					`db update.before ${model}`,
 					{
@@ -180,37 +128,19 @@ export function getWithHooks(
 					},
 					() =>
 						// @ts-expect-error context type mismatch
-						toRun({ ...actualData } as any, context),
+						toRun(data as any, context),
 				);
 				if (result === false) {
 					return null;
 				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					hookPatched = true;
-					actualData = mergeBeforeHookData(actualData, patch);
+				const isObject = typeof result === "object" && "data" in result;
+				if (isObject) {
+					actualData = {
+						...actualData,
+						...result.data,
+					};
 				}
 			}
-		}
-
-		const validated = await validateWrite?.(actualData);
-		if (validated) {
-			actualData = validated;
-		}
-
-		if (ranBeforeHook) {
-			await runActiveWriteFence(model);
-		}
-
-		if (
-			hookPatched &&
-			(!customUpdateFn || customUpdateFn.executeMainFn) &&
-			!hasDefinedField(actualData)
-		) {
-			return (await getCurrentAdapter(adapter)).findOne<T>({
-				model,
-				where,
-			});
 		}
 
 		const customUpdated = customUpdateFn?.fn
@@ -227,10 +157,6 @@ export function getWithHooks(
 				: customUpdated;
 		// Nothing matched, so there is no record to hand to the after hooks.
 		if (!updated) return updated;
-
-		if (model === "user") {
-			await recordObservedUserUpdate(updated as Record<string, unknown>);
-		}
 
 		// The update already happened, so the after hooks run even when this
 		// fails; the failure is rethrown once they are queued.
@@ -278,7 +204,6 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
-		let hookPatched = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
@@ -292,25 +217,19 @@ export function getWithHooks(
 					},
 					() =>
 						// @ts-expect-error context type mismatch
-						toRun({ ...actualData } as any, context),
+						toRun(data as any, context),
 				);
 				if (result === false) {
 					return null;
 				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					hookPatched = true;
-					actualData = mergeBeforeHookData(actualData, patch);
+				const isObject = typeof result === "object" && "data" in result;
+				if (isObject) {
+					actualData = {
+						...actualData,
+						...result.data,
+					};
 				}
 			}
-		}
-
-		if (
-			hookPatched &&
-			(!customUpdateFn || customUpdateFn.executeMainFn) &&
-			!hasDefinedField(actualData)
-		) {
-			return 0;
 		}
 
 		const customUpdated = customUpdateFn
@@ -353,9 +272,8 @@ export function getWithHooks(
 		model: BaseModelNames,
 		customDeleteFn?:
 			| {
-					fn?: (where: Where[]) => void | Promise<unknown>;
+					fn: (where: Where[]) => void | Promise<any>;
 					executeMainFn?: boolean;
-					onDeleted?: () => Promise<void>;
 			  }
 			| undefined,
 	) {
@@ -390,7 +308,9 @@ export function getWithHooks(
 			}
 		}
 
-		const customDeleted = (await customDeleteFn?.fn?.(where)) ?? null;
+		const customDeleted = customDeleteFn
+			? await customDeleteFn.fn(where)
+			: null;
 
 		const shouldRunAdapterDelete =
 			!customDeleteFn || customDeleteFn.executeMainFn;
@@ -401,10 +321,6 @@ export function getWithHooks(
 						where,
 					})
 				: customDeleted;
-		const onDeletedError = await customDeleteFn?.onDeleted?.().then(
-			() => undefined,
-			(error: unknown) => ({ error }),
-		);
 
 		if (entityToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -427,7 +343,6 @@ export function getWithHooks(
 			}
 		}
 
-		if (onDeletedError) throw onDeletedError.error;
 		return deleted;
 	}
 
@@ -436,31 +351,17 @@ export function getWithHooks(
 		model: BaseModelNames,
 		customDeleteFn?:
 			| {
-					fn?: (where: Where[]) => void | Promise<unknown>;
+					fn: (where: Where[]) => void | Promise<any>;
 					executeMainFn?: boolean;
-					onDeleted?: () => Promise<void>;
 			  }
 			| undefined,
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
-		const hasDeleteHooks = hooksEntries.some(
-			({ hooks }) =>
-				Boolean(hooks[model]?.delete?.before) ||
-				Boolean(hooks[model]?.delete?.after),
-		);
-		const entitiesToDelete = hasDeleteHooks
-			? await findAllPages<T>(
-					await getCurrentAdapter(adapter),
-					{
-						model,
-						where,
-					},
-					{
-						defaultPageSize:
-							ctx.options.advanced?.database?.defaultFindManyLimit,
-					},
-				)
-			: [];
+		const currentAdapter = await getCurrentAdapter(adapter);
+		const entitiesToDelete = await currentAdapter.findMany<T>({
+			model,
+			where,
+		});
 
 		for (const entity of entitiesToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -484,7 +385,9 @@ export function getWithHooks(
 			}
 		}
 
-		const customDeleted = (await customDeleteFn?.fn?.(where)) ?? null;
+		const customDeleted = customDeleteFn
+			? await customDeleteFn.fn(where)
+			: null;
 
 		const deleted =
 			!customDeleteFn || customDeleteFn.executeMainFn
@@ -493,10 +396,6 @@ export function getWithHooks(
 						where,
 					})
 				: customDeleted;
-		const onDeletedError = await customDeleteFn?.onDeleted?.().then(
-			() => undefined,
-			(error: unknown) => ({ error }),
-		);
 
 		for (const entity of entitiesToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -520,7 +419,6 @@ export function getWithHooks(
 			}
 		}
 
-		if (onDeletedError) throw onDeletedError.error;
 		return deleted;
 	}
 

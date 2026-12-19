@@ -211,7 +211,7 @@ export const memoryAdapter = (
 						}
 						// Handle string comparison
 						else if (typeof aValue === "string" && typeof bValue === "string") {
-							comparison = aValue < bValue ? -1 : aValue > bValue ? 1 : 0;
+							comparison = aValue.localeCompare(bValue);
 						}
 						// Handle date comparison
 						else if (aValue instanceof Date && bValue instanceof Date) {
@@ -230,9 +230,7 @@ export const memoryAdapter = (
 						}
 						// Fallback to string comparison
 						else {
-							const aString = String(aValue);
-							const bString = String(bValue);
-							comparison = aString < bString ? -1 : aString > bString ? 1 : 0;
+							comparison = String(aValue).localeCompare(String(bValue));
 						}
 
 						return sortBy.direction === "asc" ? comparison : -comparison;
@@ -333,23 +331,24 @@ export const memoryAdapter = (
 							}
 						};
 
+						const andGroup = where.filter(
+							(clause) => clause.connector === "AND" || !clause.connector,
+						);
+						const orGroup = where.filter((clause) => clause.connector === "OR");
+
 						let records = table.filter((record: any) => {
-							if (!where.length || where.length === 0) {
+							if (!where.length) {
 								return true;
 							}
 
-							let result = evalClause(record, where[0]!);
-							for (const clause of where) {
-								const clauseResult = evalClause(record, clause);
+							const andMatches =
+								andGroup.length === 0 ||
+								andGroup.every((clause) => evalClause(record, clause));
+							const orMatches =
+								orGroup.length === 0 ||
+								orGroup.some((clause) => evalClause(record, clause));
 
-								if (clause.connector === "OR") {
-									result = result || clauseResult;
-								} else {
-									result = result && clauseResult;
-								}
-							}
-
-							return result;
+							return andMatches && orMatches;
 						});
 						if (select?.length && select.length > 0) {
 							records = records.map((record: any) =>

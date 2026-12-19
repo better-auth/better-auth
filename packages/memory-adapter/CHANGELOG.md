@@ -1,5 +1,11 @@
 # @better-auth/memory-adapter
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13485](https://github.com/better-auth/better-auth/pull/13485) [`5ba8bb2`](https://github.com/better-auth/better-auth/commit/5ba8bb2c3c7aa3797bc0f443ba81eb6b538ee65c) Thanks [@jonathansamines](https://github.com/jonathansamines)! - The memory adapter no longer returns extra rows for mixed `AND`/`OR` `where` lists. Every `AND` clause must match, and if any clause uses `OR`, at least one of those must match as well.
+
 ## 1.7.30
 
 ## 1.7.29

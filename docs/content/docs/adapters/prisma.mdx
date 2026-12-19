@@ -174,10 +174,6 @@ npx prisma migrate dev --name add-better-auth
 npx prisma generate
 ```
 
-On SQL Server, a bare `String` field holds at most 1,000 characters, which OAuth tokens can exceed. If your `Account` model has bare `accessToken`, `refreshToken`, or `idToken` fields, add `@db.NVarChar(Max)` to them, then create and apply a migration.
-
-On MySQL, a bare `String` field holds at most 191 characters, which list and JSON fields such as OAuth redirect URIs can exceed. Add `@db.Text` to those fields that are not unique or indexed, remove any `@default(...)` on them, then create and apply a migration.
-
 ## Joins
 
 Database joins are useful when Better-Auth needs to fetch related data from multiple tables in a single query.
@@ -203,6 +199,19 @@ export const auth = betterAuth({
   Please make sure that your Prisma schema has the necessary relations defined.
   If you do not see any relations in your Prisma schema, you can manually add them using the `@relation` directive
   or run our latest CLI version `npx auth@latest generate` to generate a new Prisma schema with the relations.
+</Callout>
+
+## String filters
+
+`contains`, `starts_with`, and `ends_with` match a substring, prefix, or suffix of the field.
+
+On PostgreSQL, MySQL, CockroachDB, and MongoDB, the value is matched as written.
+
+<Callout type="info">
+  On SQLite and SQL Server, `_` and `%` in the value still follow Prisma's SQL
+  pattern matching. A search for `a_b` can also match `axb`. On SQL Server, `[`
+  can also match a set of characters. Prefer a different filter when you need
+  an exact substring on those databases.
 </Callout>
 
 ## Additional Information

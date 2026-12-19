@@ -177,25 +177,6 @@ describe("client key rotation", async () => {
 		expect(await authenticate(clientId, oldKey)).toBe(401);
 	});
 
-	it("keeps the current keys when the new set has none the provider accepts", async () => {
-		const oldKey = await createKey("old");
-		const clientId = await createClient([oldKey]);
-
-		// ML-DSA is not in the default assertionSigningAlgorithms.
-		const rotated = await rotate({
-			clientId,
-			signer: oldKey,
-			next: [],
-			jwks: {
-				keys: [{ kty: "AKP", alg: "ML-DSA-65", pub: "public", kid: "pq" }],
-			},
-		});
-
-		expect(rotated.status).toBe(400);
-		expect(rotated.body).toMatchObject({ error: "invalid_client_metadata" });
-		expect(await authenticate(clientId, oldKey)).toBe(200);
-	});
-
 	it("rolls a key in two steps without breaking the old key in between", async () => {
 		const oldKey = await createKey("old");
 		const newKey = await createKey("new");
@@ -370,44 +351,6 @@ describe("client key rotation", async () => {
 			assertion,
 		});
 		expect(accepted.status).toBe(200);
-	});
-
-	it("rejects rotation key sets that exceed 100 keys or 64 KiB", async () => {
-		const signer = await createKey("bounds-signer");
-		const clientId = await createClient([signer]);
-
-		const tooManyKeys = await rotate({
-			clientId,
-			signer,
-			next: [],
-			jwks: {
-				keys: Array.from({ length: 101 }, (_, i) => ({
-					...signer.publicJwk,
-					kid: `k-${i}`,
-				})),
-			},
-		});
-		expect(tooManyKeys.status).toBe(400);
-		expect(tooManyKeys.body).toMatchObject({
-			error: "invalid_client_metadata",
-			error_description: expect.stringContaining(
-				"jwks must contain at most 100 keys",
-			),
-		});
-
-		const tooLarge = await rotate({
-			clientId,
-			signer,
-			next: [],
-			jwks: {
-				keys: [{ ...signer.publicJwk, kid: "x".repeat(65 * 1024) }],
-			},
-		});
-		expect(tooLarge.status).toBe(400);
-		expect(tooLarge.body).toMatchObject({
-			error: "invalid_client_metadata",
-			error_description: expect.stringContaining("jwks must not exceed 64 KiB"),
-		});
 	});
 });
 

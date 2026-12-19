@@ -329,6 +329,10 @@ export type Where = {
 	value: string | number | boolean | string[] | number[] | Date | null;
 	field: string;
 	/**
+	 * `"AND"` (the default) or `"OR"`. Every `AND` clause must match. If any
+	 * clause uses `"OR"`, at least one of those must also match. The list
+	 * cannot nest, so `(A AND B) OR C` cannot be expressed.
+	 *
 	 * @default AND
 	 */
 	connector?: ("AND" | "OR") | undefined;
@@ -452,19 +456,17 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 		where: Where[];
 		update: Record<string, any>;
 	}) => Promise<T | null>;
-	/**
-	 * Update every row matching the where clause.
-	 *
-	 * Returns the number of rows the where clause matched, including rows that
-	 * already held the new values. On MySQL, a driver that reports changed rows
-	 * instead, such as a `mysql2` pool with `flags: '-FOUND_ROWS'`, returns 0
-	 * when every matched row already held the new values.
-	 */
 	updateMany: (data: {
 		model: string;
 		where: Where[];
 		update: Record<string, any>;
 	}) => Promise<number>;
+	/**
+	 * Delete matching rows.
+	 *
+	 * Empty `where` clauses leave rows unchanged; use `deleteMany` for
+	 * intentional bulk deletes.
+	 */
 	delete: <_T>(data: { model: string; where: Where[] }) => Promise<void>;
 	deleteMany: (data: { model: string; where: Where[] }) => Promise<number>;
 	/**
@@ -497,24 +499,16 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 	 * The optional `set` map assigns absolute values to fields in the same
 	 * atomic operation, alongside the increments.
 	 *
-	 * Each delta must be a finite number, and a field cannot be both
-	 * incremented and set in one call. Either mistake throws before anything is
-	 * written. A counter that is NULL or missing starts from 0, so the result
-	 * holds the delta. The where clause is evaluated as written: a guard such
-	 * as `count > 0` does not match a NULL counter.
-	 *
 	 * Returns the updated row, or `null` when the guard matched no row. Under
 	 * concurrent invocation against the same row, this is the race-safe
 	 * primitive for guarded counter updates (e.g. decrementing a remaining-uses
 	 * counter only while it is still positive).
 	 *
 	 * Always defined on the factory-wrapped adapter. Without a native method,
-	 * the factory uses bounded compare-and-swap retries. When every retry loses
-	 * and the row no longer matches the where clause, the call returns `null`
-	 * like any other miss. When the row still matches, the call throws a
-	 * contention error instead of returning `null`. Conditional writes must be
-	 * atomic. A no-op may return the read snapshot without writing. A non-null
-	 * result alone does not establish exclusive ownership of the row.
+	 * the factory uses bounded compare-and-swap retries. Contention exhaustion
+	 * throws rather than returning null. Conditional writes must be atomic.
+	 * A no-op may return the read snapshot without writing. A non-null result
+	 * alone does not establish exclusive ownership of the row.
 	 */
 	incrementOne: <T>(data: {
 		model: string;
@@ -576,10 +570,6 @@ export interface CustomAdapter {
 			update: T;
 		},
 	) => Promise<T | null>;
-	/**
-	 * Return the number of rows the where clause matched, including rows that
-	 * already held the new values, not only the rows that changed.
-	 */
 	updateMany: (
 		data: ModelTarget & {
 			where: CleanedWhere[];
@@ -644,13 +634,6 @@ export interface CustomAdapter {
 	 * decrement), with `where` acting as both selector and guard and `set`
 	 * assigning absolute values in the same operation. Returns the updated row,
 	 * or `null` when the guard matched no row.
-	 *
-	 * Every delta is a finite number, and no field appears in both `increment`
-	 * and `set`; the factory rejects other calls. Treat a NULL or missing
-	 * counter as 0, for example with `COALESCE(n, 0) + $delta`. Evaluate `where`
-	 * as given, so a guard such as `n > 0` still does not match a NULL counter.
-	 * Return `null` when no row matches, including after retries that lost a
-	 * race, and throw a contention error only while a matching row remains.
 	 *
 	 * Implementing this natively (e.g. `UPDATE ... SET n = n + $delta WHERE ...
 	 * RETURNING *`) gives one round trip and the strongest race-safety

@@ -264,6 +264,10 @@ export function apiKey(
 
 						if (ctx.path === "/get-session") {
 							return session;
+						} else {
+							return {
+								context: ctx,
+							};
 						}
 					}),
 				},

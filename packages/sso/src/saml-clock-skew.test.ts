@@ -206,7 +206,7 @@ describe("SAML assertion clock skew", () => {
 
 		await expect(
 			postResponse({ notOnOrAfter: minutesFromNow(-6) }),
-		).resolves.toEqual({ error: "invalid_saml_response", signedIn: false });
+		).resolves.toEqual({ error: "saml_error", signedIn: false });
 	});
 
 	it("applies a configured clock skew to the assertion window", async () => {
@@ -215,7 +215,7 @@ describe("SAML assertion clock skew", () => {
 		const notOnOrAfter = minutesFromNow(-2);
 
 		await expect(strict({ notOnOrAfter })).resolves.toEqual({
-			error: "invalid_saml_response",
+			error: "saml_error",
 			signedIn: false,
 		});
 		await expect(lenient({ notOnOrAfter })).resolves.toEqual({
