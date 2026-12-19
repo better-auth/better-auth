@@ -595,6 +595,78 @@ describe("memory adapter serial ids", () => {
 });
 
 /**
+ * SQL and Mongo never match a null or missing column for `lt`, `lte`, `gt`
+ * or `gte`. The memory adapter compared with plain JS, where `null` coerces
+ * to `0`, so a row without the field matched range predicates.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/12995
+ */
+describe("memory adapter range operators on null fields", () => {
+	async function matchingIds(
+		adapter: DBAdapter<BetterAuthOptions>,
+		operator: "lt" | "lte" | "gt" | "gte",
+		value: number,
+	): Promise<string[]> {
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [{ field: "count", value, operator }],
+		});
+		return rows.map((r) => r.id).sort();
+	}
+
+	async function seedCounts(adapter: DBAdapter<BetterAuthOptions>) {
+		await adapter.create({
+			model: "widget",
+			data: { id: "five", name: "five", count: 5 },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "widget",
+			data: { id: "zero", name: "zero", count: 0 },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "widget",
+			data: { id: "null", name: "null", count: null as unknown as number },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "widget",
+			data: { id: "missing", name: "missing" },
+			forceAllowId: true,
+		});
+	}
+
+	it("lt does not match null or missing fields", async () => {
+		const { adapter } = setup();
+		await seedCounts(adapter);
+
+		expect(await matchingIds(adapter, "lt", 10)).toEqual(["five", "zero"]);
+	});
+
+	it("lte does not match null or missing fields", async () => {
+		const { adapter } = setup();
+		await seedCounts(adapter);
+
+		expect(await matchingIds(adapter, "lte", 5)).toEqual(["five", "zero"]);
+	});
+
+	it("gt does not match null or missing fields", async () => {
+		const { adapter } = setup();
+		await seedCounts(adapter);
+
+		expect(await matchingIds(adapter, "gt", -1)).toEqual(["five", "zero"]);
+	});
+
+	it("gte does not match null or missing fields", async () => {
+		const { adapter } = setup();
+		await seedCounts(adapter);
+
+		expect(await matchingIds(adapter, "gte", 0)).toEqual(["five", "zero"]);
+	});
+});
+
+/**
  * Mixing default/`AND` conditions with `OR` must apply as
  * `(AND group) AND (OR group)`. A left-to-right fold lets any matching OR
  * clause pass a row that fails the AND group.
