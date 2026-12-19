@@ -1,5 +1,7 @@
 # @better-auth/redis-storage
 
+## 1.7.32
+
 ## 1.7.31
 
 ## 1.7.30

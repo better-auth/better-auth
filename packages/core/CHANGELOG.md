@@ -1,5 +1,11 @@
 # @better-auth/core
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13497](https://github.com/better-auth/better-auth/pull/13497) [`52fab01`](https://github.com/better-auth/better-auth/commit/52fab016a7663af0c6f312fa9ecabcb91f57e316) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Calling `adapter.delete` with an empty `where` now leaves every row unchanged. Use `deleteMany` when you intend to delete all matching rows.
+
 ## 1.7.31
 
 ### Patch Changes
