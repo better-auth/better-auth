@@ -22,6 +22,10 @@ import { derivePurposeKey } from "../../crypto/purpose";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { oAuthProxy } from ".";
+import {
+	decryptOAuthProxyState,
+	encryptOAuthProxyState,
+} from "./state-package";
 
 let testIdToken: string;
 let handlers: ReturnType<typeof http.post>[];
@@ -93,13 +97,13 @@ describe("oauth-proxy", async () => {
 		if (!signIn.url) throw new Error("OAuth authorization URL missing");
 		const encryptedPackage = new URL(signIn.url).searchParams.get("state");
 		if (!encryptedPackage) throw new Error("OAuth proxy state missing");
-		const payload = parseJSON<{ state: string; isOAuthProxy: boolean }>(
-			await symmetricDecrypt({
-				key: derivePurposeKey(proxySecret, "oauth-proxy-package"),
-				data: encryptedPackage,
-			}),
-		);
-		expect(payload.isOAuthProxy).toBe(true);
+		const payload = await decryptOAuthProxyState({
+			state: encryptedPackage,
+			packageKey: derivePurposeKey(proxySecret, "oauth-proxy-package"),
+			stateKey: derivePurposeKey(proxySecret, "oauth-proxy-state"),
+		});
+		expect(payload.state).toBeTruthy();
+		expect(payload.stateData.callbackURL).toBeTruthy();
 		expect(
 			await (await auth.$context).internalAdapter.findVerificationValue(
 				`auth-state:${payload.state}`,
@@ -732,7 +736,7 @@ describe("oauth-proxy", async () => {
 				},
 			});
 
-			const { secret } = await auth.$context;
+			const { secretConfig } = await auth.$context;
 
 			// Perform OAuth flow to get encrypted state
 			const res = await client.signIn.social(
@@ -749,22 +753,16 @@ describe("oauth-proxy", async () => {
 			expect(encryptedState).toBeTruthy();
 
 			// Verify we can decrypt the state package
-			const decrypted = await symmetricDecrypt({
-				key: derivePurposeKey(secret, "oauth-proxy-package"),
-				data: encryptedState!,
+			const decrypted = await decryptOAuthProxyState({
+				state: encryptedState!,
+				packageKey: derivePurposeKey(secretConfig, "oauth-proxy-package"),
+				stateKey: derivePurposeKey(secretConfig, "oauth-proxy-state"),
 			});
 
-			const statePackage = parseJSON<{
-				state: string;
-				stateCookie: string;
-				isOAuthProxy: boolean;
-			}>(decrypted);
-
-			// Verify state package structure
-			expect(statePackage).toHaveProperty("state");
-			expect(statePackage).toHaveProperty("stateCookie");
-			expect(statePackage).toHaveProperty("isOAuthProxy");
-			expect(statePackage.isOAuthProxy).toBe(true);
+			// Verify decrypted state package structure
+			expect(decrypted.state).toBeTruthy();
+			expect(decrypted.stateData).toHaveProperty("callbackURL");
+			expect(decrypted.stateData).toHaveProperty("codeVerifier");
 		});
 
 		it("should work on same origin without proxy", async () => {
@@ -2617,5 +2615,185 @@ describe("oauth-proxy callback binding", () => {
 		});
 
 		expect(location.searchParams.get("error")).toBe("invalid_code");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/9408
+ */
+describe("oauth-proxy compact state parameter", () => {
+	it.each([
+		{ mode: "stateless cookie", database: undefined },
+		{ mode: "database", database: "default" as const },
+	])(
+		"keeps proxied Twitter/X state within 500 characters in $mode mode",
+		async ({ database }) => {
+			const proxySecret = "shared-twitter-proxy-secret-for-test";
+			const { client } = await getTestInstance({
+				...(database === undefined ? { database: undefined } : {}),
+				baseURL: "https://my-app-git-feature-auth-team.vercel.app",
+				plugins: [
+					oAuthProxy({
+						currentURL: "https://my-app-git-feature-auth-team.vercel.app",
+						productionURL: "https://app.example.com",
+						secret: proxySecret,
+					}),
+				],
+				socialProviders: {
+					twitter: {
+						clientId: "twitter-client-id",
+						clientSecret: "twitter-client-secret",
+					},
+				},
+			});
+
+			const res = await client.signIn.social(
+				{
+					provider: "twitter",
+					callbackURL: "/dashboard",
+				},
+				{ throw: true },
+			);
+
+			expect(res.url).toBeTruthy();
+			const state = new URL(res.url!).searchParams.get("state");
+			expect(state).toBeTruthy();
+			expect(state!.length).toBeLessThanOrEqual(500);
+			expect(state).toMatch(/^[A-Za-z0-9._-]+$/);
+		},
+	);
+
+	it("still accepts legacy double-encrypted hex state packages during rolling deploys", async () => {
+		const proxySecret = "shared-legacy-compat-proxy-secret";
+		const { client } = await getTestInstance({
+			database: undefined,
+			baseURL: "http://localhost:3000",
+			trustedOrigins: ["http://preview-localhost:3000"],
+			plugins: [
+				oAuthProxy({
+					productionURL: "http://localhost:3000",
+					secret: proxySecret,
+				}),
+			],
+			socialProviders: {
+				google: {
+					clientId: "test",
+					clientSecret: "test",
+				},
+			},
+		});
+
+		const originalState = "legacy-state-token-1234567890";
+		const plaintextState = JSON.stringify({
+			callbackURL:
+				"http://preview-localhost:3000/api/auth/callback/google/oauth-proxy?callbackURL=%2Fdashboard",
+			codeVerifier: "legacy-code-verifier-1234567890",
+			expiresAt: Date.now() + 60_000,
+			oauthState: originalState,
+		});
+		const stateCookie = await symmetricEncrypt({
+			key: derivePurposeKey(proxySecret, "oauth-proxy-state"),
+			data: plaintextState,
+		});
+		const legacyEncryptedPackage = await symmetricEncrypt({
+			key: derivePurposeKey(proxySecret, "oauth-proxy-package"),
+			data: JSON.stringify({
+				state: originalState,
+				stateCookie,
+				isOAuthProxy: true,
+			}),
+		});
+
+		let location: string | null = null;
+		await client.$fetch(
+			`/callback/google?code=test&state=${legacyEncryptedPackage}`,
+			{
+				onError(context) {
+					location = context.response.headers.get("location");
+				},
+			},
+		);
+
+		expect(location).toContain("/callback/google/oauth-proxy");
+		expect(location).toContain("profile=");
+	});
+
+	it("supports SecretConfig key rotation and rejects tampered compact state", async () => {
+		const v1Config = {
+			currentVersion: 1,
+			keys: new Map([[1, "secret-v1-for-oauth-proxy-rotation"]]),
+		};
+		const v2Config = {
+			currentVersion: 2,
+			keys: new Map([
+				[1, "secret-v1-for-oauth-proxy-rotation"],
+				[2, "secret-v2-for-oauth-proxy-rotation"],
+			]),
+		};
+		const plaintextState = JSON.stringify({
+			callbackURL:
+				"https://preview.example.com/api/auth/callback/twitter/oauth-proxy?callbackURL=%2Fdashboard",
+			codeVerifier: "a".repeat(128),
+			expiresAt: Date.now() + 60_000,
+			oauthState: "original-oauth-state-value",
+		});
+
+		const encrypted = await encryptOAuthProxyState({
+			key: derivePurposeKey(v1Config, "oauth-proxy-package"),
+			state: "original-oauth-state-value",
+			plaintextState,
+		});
+		expect(encrypted.startsWith("p1.1.")).toBe(true);
+		expect(encrypted.length).toBeLessThanOrEqual(500);
+
+		const decrypted = await decryptOAuthProxyState({
+			state: encrypted,
+			packageKey: derivePurposeKey(v2Config, "oauth-proxy-package"),
+			stateKey: derivePurposeKey(v2Config, "oauth-proxy-state"),
+		});
+		expect(decrypted.state).toBe("original-oauth-state-value");
+		expect(decrypted.stateData.codeVerifier).toBe("a".repeat(128));
+
+		const lastChar = encrypted.at(-1);
+		const tampered = encrypted.slice(0, -1) + (lastChar === "A" ? "B" : "A");
+		await expect(
+			decryptOAuthProxyState({
+				state: tampered,
+				packageKey: derivePurposeKey(v2Config, "oauth-proxy-package"),
+				stateKey: derivePurposeKey(v2Config, "oauth-proxy-state"),
+			}),
+		).rejects.toThrow();
+	});
+
+	it("round-trips compact state when CompressionStream is unavailable (raw framing fallback)", async () => {
+		const originalCompressionStream = globalThis.CompressionStream;
+		vi.stubGlobal("CompressionStream", undefined);
+		try {
+			const secret = "raw-fallback-test-secret";
+			const plaintextState = JSON.stringify({
+				callbackURL:
+					"https://preview.example.com/api/auth/callback/google/oauth-proxy",
+				codeVerifier: "verifier-123",
+				expiresAt: Date.now() + 60_000,
+				oauthState: "raw-state-123",
+			});
+
+			const encrypted = await encryptOAuthProxyState({
+				key: derivePurposeKey(secret, "oauth-proxy-package"),
+				state: "raw-state-123",
+				plaintextState,
+			});
+			expect(encrypted.startsWith("p1.")).toBe(true);
+
+			const decrypted = await decryptOAuthProxyState({
+				state: encrypted,
+				packageKey: derivePurposeKey(secret, "oauth-proxy-package"),
+				stateKey: derivePurposeKey(secret, "oauth-proxy-state"),
+			});
+			expect(decrypted.state).toBe("raw-state-123");
+			expect(decrypted.stateData.codeVerifier).toBe("verifier-123");
+		} finally {
+			vi.stubGlobal("CompressionStream", originalCompressionStream);
+		}
 	});
 });
