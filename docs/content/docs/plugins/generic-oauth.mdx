@@ -309,7 +309,7 @@ Better Auth builds the standard grant parameters, while `customizeRequest` adds 
 
 **mapProfileToUser**: (Optional) A function to map the provider profile to mutable fields on your app's user. It cannot set provider identity; use `accountSubject` for a non-standard immutable identifier.
 
-**getAccountFields**: (Optional) Receives the tokens and normalized user info and returns values for [`account.additionalFields`](/docs/concepts/oauth#getaccountfields) to store on the provider account.
+**getAccountFields**: (Optional) Receives the tokens and normalized user info and returns values for [`account.additionalFields`](/docs/concepts/oauth#getaccountfields). Better Auth stores these values when it creates or links the provider account. On subsequent sign-ins, it updates them unless you set [`account.updateAccountOnSignIn`](/docs/reference/options#updateaccountonsignin) to `false`.
 
 **authorizationUrlParams**: (Optional) Additional query parameters to add to the authorization URL. Reserved OAuth keys (`state`, `client_id`, `redirect_uri`, `response_type`, `code_challenge`, `code_challenge_method`, `nonce`, `scope`) are ignored so they cannot replace the values Better Auth manages for the flow; any other key overrides the default.
 
