@@ -608,6 +608,75 @@ describe("Redirect URI", async () => {
 			},
 		);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13504
+	 */
+	it("should send a form_post callback to the custom redirect uri", async () => {
+		const redirectURI = "https://app.example.com/api/v1/auth/callback/apple";
+		const { client } = await getTestInstance({
+			socialProviders: {
+				apple: {
+					clientId: "test-apple-client",
+					clientSecret: "test-apple-secret",
+					redirectURI,
+				},
+			},
+		});
+
+		let status = 0;
+		let locationHeader: string | null = null;
+		await client.$fetch("/callback/apple", {
+			method: "POST",
+			body: {
+				state: "test-state",
+				code: "apple_test_code",
+				user: '{"email":"user@example.com"}',
+			},
+			onError(context) {
+				status = context.response.status;
+				locationHeader = context.response.headers.get("location");
+			},
+		});
+
+		expect(status).toBe(302);
+		const location = new URL(locationHeader!);
+		expect(`${location.origin}${location.pathname}`).toBe(redirectURI);
+		expect(location.searchParams.get("state")).toBe("test-state");
+		expect(location.searchParams.get("code")).toBe("apple_test_code");
+		expect(location.searchParams.get("user")).toBe(
+			'{"email":"user@example.com"}',
+		);
+	});
+
+	it("should send a form_post callback to baseURL without a custom redirect uri", async () => {
+		const { client } = await getTestInstance({
+			socialProviders: {
+				apple: {
+					clientId: "test-apple-client",
+					clientSecret: "test-apple-secret",
+				},
+			},
+		});
+
+		let status = 0;
+		let locationHeader: string | null = null;
+		await client.$fetch("/callback/apple", {
+			method: "POST",
+			body: { state: "test-state", code: "apple_test_code" },
+			onError(context) {
+				status = context.response.status;
+				locationHeader = context.response.headers.get("location");
+			},
+		});
+
+		expect(status).toBe(302);
+		const location = new URL(locationHeader!);
+		expect(`${location.origin}${location.pathname}`).toBe(
+			"http://localhost:3000/api/auth/callback/apple",
+		);
+		expect(location.searchParams.get("state")).toBe("test-state");
+	});
 });
 
 describe("Disable implicit signup", async () => {
