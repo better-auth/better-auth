@@ -135,7 +135,7 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				}
 			}
 
-			const membershipLimit = ctx.context.orgOptions?.membershipLimit || 100;
+			const membershipLimit = ctx.context.orgOptions?.membershipLimit ?? 100;
 			const count = await adapter.countMembers({ organizationId: orgId });
 
 			const organization = await adapter.findOrganizationById(orgId);

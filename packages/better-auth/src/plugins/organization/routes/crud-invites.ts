@@ -711,7 +711,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			const membershipLimit = ctx.context.orgOptions?.membershipLimit || 100;
+			const membershipLimit = ctx.context.orgOptions?.membershipLimit ?? 100;
 			const membersCount = await adapter.countMembers({
 				organizationId: invitation.organizationId,
 			});
