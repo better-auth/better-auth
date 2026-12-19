@@ -284,6 +284,30 @@ const samlConfigSchema = z.object({
 	identifierFormat: z.string().optional(),
 	privateKey: z.string().optional(),
 	mapping: samlMappingSchema,
+	authnRequest: z
+		.object({
+			nameIDPolicy: z.boolean().optional().meta({
+				description:
+					"Send <NameIDPolicy> in the AuthnRequest. Set to false for IdPs that reject a requested NameID format. Defaults to true.",
+			}),
+			forceAuthn: z.boolean().optional().meta({
+				description:
+					'Send ForceAuthn="true" on every AuthnRequest to this provider. Defaults to false.',
+			}),
+			requestedAuthnContext: z
+				.object({
+					comparison: z
+						.enum(["exact", "minimum", "maximum", "better"])
+						.optional(),
+					authnContextClassRefs: z.array(z.string().min(1)).min(1),
+				})
+				.optional()
+				.meta({
+					description:
+						"Authentication context to request, rendered as <RequestedAuthnContext>.",
+				}),
+		})
+		.optional(),
 });
 
 const registerSSOProviderBodySchema = z.object({
