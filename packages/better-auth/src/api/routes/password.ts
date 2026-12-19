@@ -3,6 +3,7 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
+import { hashVerificationSecret } from "../../db/verification-token-storage";
 import { getDate } from "../../utils/date";
 import {
 	assertPasswordNotTooLong,
@@ -12,6 +13,45 @@ import {
 } from "../../utils/password";
 import { originCheck } from "../middlewares";
 import { sensitiveSessionMiddleware } from "./session";
+
+const RESET_PASSWORD_PREFIX = "reset-password:";
+const RESET_PASSWORD_TOKEN_LENGTH = 24;
+/**
+ * Every reset token is `generateId(RESET_PASSWORD_TOKEN_LENGTH)`. A value of
+ * any other shape cannot be one this server issued, so it is rejected before
+ * it reaches the verification lookup.
+ */
+const RESET_PASSWORD_TOKEN_PATTERN = new RegExp(
+	`^[a-zA-Z0-9]{${RESET_PASSWORD_TOKEN_LENGTH}}$`,
+);
+
+/**
+ * Reset tokens are stored as a hash, so the verification table never holds
+ * the value that was emailed.
+ */
+async function getResetPasswordIdentifier(token: string): Promise<string> {
+	return `${RESET_PASSWORD_PREFIX}${await hashVerificationSecret(token)}`;
+}
+
+async function findResetPasswordVerification(ctx: AuthContext, token: string) {
+	if (!RESET_PASSWORD_TOKEN_PATTERN.test(token)) return null;
+	const identifier = await getResetPasswordIdentifier(token);
+	const verification =
+		await ctx.internalAdapter.findVerificationValue(identifier);
+	if (verification) {
+		return { identifier, verification };
+	}
+	// Tokens issued before reset tokens were hashed are stored as sent. Keep
+	// accepting them so links emailed before an upgrade work until they
+	// expire. A stored hash cannot reach this lookup: it fails the pattern.
+	const legacyIdentifier = `${RESET_PASSWORD_PREFIX}${token}`;
+	const legacyVerification =
+		await ctx.internalAdapter.findVerificationValue(legacyIdentifier);
+	if (legacyVerification) {
+		return { identifier: legacyIdentifier, verification: legacyVerification };
+	}
+	return null;
+}
 
 function redirectError(
 	ctx: AuthContext,
@@ -111,7 +151,7 @@ export const requestPasswordReset = createAuthEndpoint(
 			 * We simulate the verification token generation and the database lookup
 			 * to mitigate timing attacks.
 			 */
-			generateId(24);
+			generateId(RESET_PASSWORD_TOKEN_LENGTH);
 			await ctx.context.internalAdapter.findVerificationValue(
 				"dummy-verification-token",
 			);
@@ -128,11 +168,11 @@ export const requestPasswordReset = createAuthEndpoint(
 				defaultExpiresIn,
 			"sec",
 		);
-		const verificationToken = generateId(24);
+		const verificationToken = generateId(RESET_PASSWORD_TOKEN_LENGTH);
 		const verification =
 			await ctx.context.internalAdapter.createVerificationValue({
 				value: user.user.id,
-				identifier: `reset-password:${verificationToken}`,
+				identifier: await getResetPasswordIdentifier(verificationToken),
 				expiresAt,
 			});
 		// A vetoed token is not sent, and the response matches the one for an
@@ -230,11 +270,8 @@ export const requestPasswordResetCallback = createAuthEndpoint(
 				redirectError(ctx.context, callbackURL, { error: "INVALID_TOKEN" }),
 			);
 		}
-		const verification =
-			await ctx.context.internalAdapter.findVerificationValue(
-				`reset-password:${token}`,
-			);
-		if (!verification || verification.expiresAt < new Date()) {
+		const found = await findResetPasswordVerification(ctx.context, token);
+		if (!found || found.verification.expiresAt < new Date()) {
 			throw ctx.redirect(
 				redirectError(ctx.context, callbackURL, { error: "INVALID_TOKEN" }),
 			);
@@ -300,16 +337,14 @@ export const resetPassword = createAuthEndpoint(
 		assertPasswordNotTooShort(ctx, newPassword);
 		assertPasswordNotTooLong(ctx, newPassword);
 
-		const id = `reset-password:${token}`;
-
 		// Look the token up without spending it, so a rejected password (including
 		// a haveIBeenPwned rejection inside `password.hash`) leaves the link usable.
 		// It is consumed inside the reset transaction below.
-		const verification =
-			await ctx.context.internalAdapter.findVerificationValue(id);
-		if (!verification || verification.expiresAt < new Date()) {
+		const found = await findResetPasswordVerification(ctx.context, token);
+		if (!found || found.verification.expiresAt < new Date()) {
 			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
 		}
+		const { identifier: id, verification } = found;
 		const userId = verification.value;
 		const user = await ctx.context.internalAdapter.findUserById(userId);
 		if (!user) {
