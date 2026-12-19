@@ -197,7 +197,11 @@ describe("http redirect URIs on private networks", () => {
 
 		await expect(
 			provider.createClient({ redirect_uris: [lanRedirect] }),
-		).rejects.toThrow();
+		).rejects.toMatchObject({
+			body: {
+				error_description: `web clients require https redirect URIs; set allowInsecureRedirectUri to allow an http development origin: ${lanRedirect}`,
+			},
+		});
 	});
 
 	it("shows the server error page instead of redirecting to a registered http URI the policy rejects", async () => {
@@ -397,6 +401,36 @@ describe("web clients on localhost", () => {
 				application_type: "web",
 			}),
 		).rejects.toThrow();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13473
+	 */
+	it("explains why a web client loopback redirect URI is rejected", async () => {
+		const provider = await setupProvider({});
+
+		await expect(
+			provider.createClient({
+				redirect_uris: [localhostRedirect],
+				application_type: "web",
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_redirect_uri",
+				error_description: `web clients must not use loopback redirect URIs; set allowInsecureRedirectUri to allow an http development origin: ${localhostRedirect}`,
+			},
+		});
+		await expect(
+			provider.createClient({
+				redirect_uris: ["https://localhost:5173/auth/callback"],
+				application_type: "web",
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error_description:
+					"web clients must not use loopback redirect URIs: https://localhost:5173/auth/callback",
+			},
+		});
 	});
 
 	it("accepts a web client localhost redirect URI the predicate allows", async () => {
