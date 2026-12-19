@@ -305,14 +305,32 @@ export const memoryAdapter = (
 										return record[field] != null;
 									}
 									return record[field] !== value;
+								// SQL and Mongo never match null or missing columns
+								// for range comparisons, but JS coerces null to 0.
 								case "gt":
-									return value != null && Boolean(record[field] > value);
+									return (
+										record[field] != null &&
+										value != null &&
+										Boolean(record[field] > value)
+									);
 								case "gte":
-									return value != null && Boolean(record[field] >= value);
+									return (
+										record[field] != null &&
+										value != null &&
+										Boolean(record[field] >= value)
+									);
 								case "lt":
-									return value != null && Boolean(record[field] < value);
+									return (
+										record[field] != null &&
+										value != null &&
+										Boolean(record[field] < value)
+									);
 								case "lte":
-									return value != null && Boolean(record[field] <= value);
+									return (
+										record[field] != null &&
+										value != null &&
+										Boolean(record[field] <= value)
+									);
 								default:
 									if (isInsensitive) {
 										return insensitiveCompare(record[field], value);
