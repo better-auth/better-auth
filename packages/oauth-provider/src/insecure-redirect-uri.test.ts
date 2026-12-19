@@ -199,6 +199,7 @@ describe("http redirect URIs on private networks", () => {
 			provider.createClient({ redirect_uris: [lanRedirect] }),
 		).rejects.toMatchObject({
 			body: {
+				error: "invalid_redirect_uri",
 				error_description: `web clients require https redirect URIs; set allowInsecureRedirectUri to allow an http development origin: ${lanRedirect}`,
 			},
 		});
@@ -427,6 +428,7 @@ describe("web clients on localhost", () => {
 			}),
 		).rejects.toMatchObject({
 			body: {
+				error: "invalid_redirect_uri",
 				error_description:
 					"web clients must not use loopback redirect URIs: https://localhost:5173/auth/callback",
 			},
