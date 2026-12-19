@@ -3,6 +3,7 @@
 import { isProxy } from "node:util/types";
 import { BetterFetchError } from "@better-fetch/fetch";
 import type { ReadableAtom } from "nanostores";
+import { STORE_UNMOUNT_DELAY } from "nanostores";
 import type { Accessor } from "solid-js";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { Ref } from "vue";
@@ -1276,5 +1277,59 @@ describe("client network failure handling", () => {
 			}),
 		).rejects.toBe(abortError);
 		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it("preserves a valid GET session and marks it stale when deferred POST refresh fails over the network", async () => {
+		vi.useFakeTimers();
+		const methods: string[] = [];
+		const fetchMock = vi.fn(
+			async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const method = init?.method ?? "GET";
+				methods.push(method);
+				if (method === "POST") {
+					throw new TypeError("Failed to fetch");
+				}
+				return new Response(
+					JSON.stringify({
+						needsRefresh: true,
+						session: {
+							id: "session-1",
+							expiresAt: new Date(Date.now() + 60_000),
+						},
+						user: { id: "user-1" },
+					}),
+					{
+						status: 200,
+						headers: { "content-type": "application/json" },
+					},
+				);
+			},
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+		});
+		const sessionAtom = client.useSession;
+
+		try {
+			const unsubscribeFirst = sessionAtom.listen(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(sessionAtom.get().data?.session.id).toBe("session-1");
+			expect(sessionAtom.get().error).toBeNull();
+			expect(methods).toEqual(["GET", "POST"]);
+
+			unsubscribeFirst();
+			await vi.advanceTimersByTimeAsync(STORE_UNMOUNT_DELAY);
+
+			const unsubscribeSecond = sessionAtom.listen(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(methods).toEqual(["GET", "POST", "GET", "POST"]);
+			unsubscribeSecond();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

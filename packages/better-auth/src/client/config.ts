@@ -62,6 +62,19 @@ function isAbortError(error: unknown): boolean {
 	);
 }
 
+function hasAbortedSignal(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || !("signal" in value)) {
+		return false;
+	}
+	const { signal } = value;
+	return (
+		typeof signal === "object" &&
+		signal !== null &&
+		"aborted" in signal &&
+		signal.aborted === true
+	);
+}
+
 export const getClientConfig = (
 	options?: BetterAuthClientOptions | undefined,
 	loadEnv?: boolean | undefined,
@@ -112,10 +125,11 @@ export const getClientConfig = (
 			try {
 				return await fetch(input, init);
 			} catch (error) {
-				const isAborted =
-					init?.signal?.aborted ||
-					(input instanceof Request && input.signal?.aborted);
-				if (isAborted || isAbortError(error)) {
+				if (
+					hasAbortedSignal(init) ||
+					hasAbortedSignal(input) ||
+					isAbortError(error)
+				) {
 					throw error;
 				}
 				return Response.error();
