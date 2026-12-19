@@ -58,6 +58,40 @@ const hooksSourceWeakMap = new WeakMap<
 	`user` | `plugin:${string}`
 >();
 
+const completedHandlerContexts = new WeakSet<object>();
+
+/**
+ * Header sets a dispatch attached to an `APIError` it re-threw. They are the
+ * final merged response headers, `e.headers` included.
+ */
+const premergedAPIErrorHeaders = new WeakSet<Headers>();
+
+/**
+ * Returns the merged response headers a dispatch attached to an `APIError`
+ * it re-threw from an HTTP request (a before hook refused it), so the router
+ * can answer with the same headers a direct `asResponse: true` call returns.
+ *
+ * @internal
+ */
+export function getRethrownAPIErrorHeaders(error: APIError): Headers | null {
+	const headers = (error as APIError & { [kAPIErrorHeaderSymbol]?: Headers })[
+		kAPIErrorHeaderSymbol
+	];
+	return headers && premergedAPIErrorHeaders.has(headers) ? headers : null;
+}
+
+/**
+ * Reports whether the endpoint handler completed without throwing an
+ * `APIError` for the current dispatch context. Used by built-in after hooks
+ * that perform cleanup only when the handler ran, even if another after hook
+ * later replaces `ctx.context.returned`.
+ *
+ * @internal
+ */
+export function didEndpointHandlerComplete(context: object): boolean {
+	return completedHandlerContexts.has(context);
+}
+
 /**
  * Resolves the operation id used for spans, preferring an explicit
  * `operationId`, then the OpenAPI one, then the caller's `fallback` (the
@@ -157,6 +191,92 @@ function mergeAPIErrorHeaders(error: APIError): Headers | null {
 	return headers;
 }
 
+/**
+ * Tracks, for each header object an `APIError` carried during a dispatch, what
+ * was already merged onto the response: its `Set-Cookie` values and its other
+ * header values. After hooks that rethrow `returned` or construct a
+ * replacement error reusing `returned.headers` (including `c.redirect()`, where
+ * `headers === ctxHeaders`) then add only what changed on that object: cookies
+ * they appended and headers they changed (such as a redirect's `location`),
+ * without duplicating cookies or undoing headers an earlier after hook set.
+ */
+type MergedAPIErrorHeaderState = WeakMap<
+	object,
+	{ cookies: Set<string>; values: Map<string, string> }
+>;
+
+function snapshotHeaders(headers: Headers) {
+	const values = new Map<string, string>();
+	headers.forEach((value, key) => {
+		if (key.toLowerCase() !== "set-cookie") {
+			values.set(key.toLowerCase(), value);
+		}
+	});
+	return { cookies: new Set(headers.getSetCookie()), values };
+}
+
+/**
+ * The header objects an `APIError` carries, each paired with a `Headers` view:
+ * `ctx.responseHeaders` (`kAPIErrorHeaderSymbol`) first, then the explicit
+ * `e.headers` unless they are the same object.
+ */
+function getAPIErrorHeaderSources(error: APIError): [object, Headers][] {
+	const ctxHeaders = (
+		error as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+	)[kAPIErrorHeaderSymbol];
+	const sources: [object, Headers][] = [];
+	if (ctxHeaders) {
+		sources.push([ctxHeaders, ctxHeaders]);
+	}
+	if (error.headers && error.headers !== ctxHeaders) {
+		sources.push([
+			error.headers,
+			error.headers instanceof Headers
+				? error.headers
+				: new Headers(error.headers),
+		]);
+	}
+	return sources;
+}
+
+function recordMergedAPIErrorHeaders(
+	error: APIError,
+	state: MergedAPIErrorHeaderState,
+) {
+	for (const [source, headers] of getAPIErrorHeaderSources(error)) {
+		state.set(source, snapshotHeaders(headers));
+	}
+}
+
+function mergeUnseenAPIErrorHeaders(
+	target: InternalContext["context"],
+	error: APIError,
+	state: MergedAPIErrorHeaderState,
+) {
+	for (const [source, headers] of getAPIErrorHeaderSources(error)) {
+		const merged = state.get(source);
+		if (!merged) {
+			state.set(source, snapshotHeaders(headers));
+			mergeResponseHeaders(target, headers);
+			continue;
+		}
+		const responseHeaders = (target.responseHeaders ??= new Headers());
+		headers.forEach((value, key) => {
+			const name = key.toLowerCase();
+			if (name !== "set-cookie" && merged.values.get(name) !== value) {
+				merged.values.set(name, value);
+				mergeHeader(responseHeaders, key, value);
+			}
+		});
+		for (const cookie of headers.getSetCookie()) {
+			if (!merged.cookies.has(cookie)) {
+				merged.cookies.add(cookie);
+				responseHeaders.append("set-cookie", cookie);
+			}
+		}
+	}
+}
+
 async function runBeforeHooks(
 	context: InternalContext,
 	hooks: Hook[],
@@ -247,6 +367,7 @@ async function runAfterHooks(
 	hooks: Hook[],
 	endpoint: Endpoint,
 	operationId: string,
+	mergedHeaderState: MergedAPIErrorHeaderState,
 ) {
 	const withSpan = createWithSpan(context.context.options);
 	for (const hook of hooks) {
@@ -268,9 +389,9 @@ async function runAfterHooks(
 				if (shouldPublishLog(context.context.logger.level, "debug")) {
 					e.stack = e.errorStack;
 				}
+				mergeUnseenAPIErrorHeaders(context.context, e, mergedHeaderState);
 				return {
 					response: e,
-					headers: mergeAPIErrorHeaders(e),
 				};
 			}
 			throw e;
@@ -381,69 +502,100 @@ export async function dispatchAuthEndpoint(
 		async () =>
 			runWithEndpointContext(internalContext, async () => {
 				const { beforeHooks, afterHooks } = getHooks(internalContext.context);
-				const before = await runBeforeHooks(
-					internalContext,
-					beforeHooks,
-					endpoint,
-					operationId,
-				);
-				if (
-					"context" in before &&
-					before.context &&
-					typeof before.context === "object"
-				) {
-					const { headers, ...rest } = before.context as { headers: Headers };
-					// Request-header overrides from the hook merge into the request
-					// headers; response headers are already accumulated separately.
-					if (headers) {
-						if (!internalContext.headers) {
-							internalContext.headers = new Headers();
-						}
-						const requestHeaders = internalContext.headers;
-						headers.forEach((value, key) => {
-							requestHeaders.set(key, value);
-						});
+				let beforeError: APIError | undefined;
+				let before: Awaited<ReturnType<typeof runBeforeHooks>> | undefined;
+				try {
+					before = await runBeforeHooks(
+						internalContext,
+						beforeHooks,
+						endpoint,
+						operationId,
+					);
+				} catch (e: unknown) {
+					if (isAPIError(e)) {
+						beforeError = e;
+					} else {
+						throw e;
 					}
-					internalContext = defuReplaceArrays(rest, internalContext);
-				} else if (before) {
-					// A before hook short-circuited. Serialize the response headers it
-					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
-					const responseHeaders = internalContext.context.responseHeaders;
-					return shouldReturnResponse
-						? toResponse(before, { headers: responseHeaders })
-						: input.returnHeaders
-							? { headers: responseHeaders, response: before }
-							: before;
+				}
+				if (!beforeError && before) {
+					if (
+						"context" in before &&
+						before.context &&
+						typeof before.context === "object"
+					) {
+						const { headers, ...rest } = before.context as { headers: Headers };
+						// Request-header overrides from the hook merge into the request
+						// headers; response headers are already accumulated separately.
+						if (headers) {
+							if (!internalContext.headers) {
+								internalContext.headers = new Headers();
+							}
+							const requestHeaders = internalContext.headers;
+							headers.forEach((value, key) => {
+								requestHeaders.set(key, value);
+							});
+						}
+						internalContext = defuReplaceArrays(rest, internalContext);
+					} else {
+						// A before hook short-circuited. Serialize the response headers it
+						// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
+						const responseHeaders = internalContext.context.responseHeaders;
+						return shouldReturnResponse
+							? toResponse(before, { headers: responseHeaders })
+							: input.returnHeaders
+								? { headers: responseHeaders, response: before }
+								: before;
+					}
 				}
 
 				internalContext.asResponse = false;
 				internalContext.returnHeaders = true;
 				internalContext.returnStatus = true;
-				const result = (await runWithEndpointContext(internalContext, () =>
-					withSpan(
-						`handler ${route}`,
-						{
-							[ATTR_HTTP_ROUTE]: route,
-							[ATTR_OPERATION_ID]: operationId,
-						},
-						() => (endpoint as any)(internalContext as any),
-					),
-				).catch((e: unknown) => {
-					if (isAPIError(e)) {
-						return {
-							response: e,
-							status: e.statusCode,
-							headers: mergeAPIErrorHeaders(e),
-						};
-					}
-					throw e;
-				})) as
-					| Response
-					| { headers: Headers | null; response: any; status?: number };
+				const mergedHeaderState: MergedAPIErrorHeaderState = new WeakMap();
 
-				// A raw Response skips after hooks and post-processing.
-				if (result instanceof Response) {
-					return result;
+				let result:
+					| Response
+					| { headers: Headers | null; response: unknown; status?: number };
+				if (beforeError) {
+					recordMergedAPIErrorHeaders(beforeError, mergedHeaderState);
+					result = {
+						response: beforeError,
+						status: beforeError.statusCode,
+						headers: mergeAPIErrorHeaders(beforeError),
+					};
+				} else {
+					result = (await runWithEndpointContext(internalContext, () =>
+						withSpan(
+							`handler ${route}`,
+							{
+								[ATTR_HTTP_ROUTE]: route,
+								[ATTR_OPERATION_ID]: operationId,
+							},
+							() => (endpoint as any)(internalContext as any),
+						),
+					).catch((e: unknown) => {
+						if (isAPIError(e)) {
+							recordMergedAPIErrorHeaders(e, mergedHeaderState);
+							return {
+								response: e,
+								status: e.statusCode,
+								headers: mergeAPIErrorHeaders(e),
+							};
+						}
+						throw e;
+					})) as
+						| Response
+						| { headers: Headers | null; response: unknown; status?: number };
+
+					// A raw Response skips after hooks and post-processing.
+					if (result instanceof Response) {
+						return result;
+					}
+
+					if (!isAPIError(result.response)) {
+						completedHandlerContexts.add(internalContext.context);
+					}
 				}
 
 				internalContext.context.returned = result.response;
@@ -455,11 +607,16 @@ export async function dispatchAuthEndpoint(
 					afterHooks,
 					endpoint,
 					operationId,
+					mergedHeaderState,
 				);
 				if (after.response !== undefined) {
 					result.response = after.response;
 				}
 				result.headers = after.headers ?? result.headers;
+				if (beforeError && isAPIError(result.response)) {
+					// An after hook may replace a before-hook error with another one.
+					result.status = result.response.statusCode;
+				}
 
 				if (
 					isAPIError(result.response) &&
@@ -468,11 +625,18 @@ export async function dispatchAuthEndpoint(
 					result.response.stack = result.response.errorStack;
 				}
 
-				if (isAPIError(result.response) && !shouldReturnResponse) {
-					// Non-response path: re-throw the raw APIError to `auth.api.*`
-					// callers, attaching the merged headers so an outer pipeline sees
-					// the same set we would have written on a response.
+				const isRouterDispatch =
+					"_flag" in input && (input as { _flag?: unknown })._flag === "router";
+				if (
+					isAPIError(result.response) &&
+					(!shouldReturnResponse || (beforeError && isRouterDispatch))
+				) {
+					// Non-response path, or an HTTP request a before hook refused (so the
+					// router's error handling and `onAPIError` still see it): re-throw
+					// the raw APIError, attaching the merged headers so an outer
+					// pipeline sees the same set we would have written on a response.
 					if (result.headers) {
+						premergedAPIErrorHeaders.add(result.headers);
 						Object.defineProperty(result.response, kAPIErrorHeaderSymbol, {
 							enumerable: false,
 							configurable: true,
