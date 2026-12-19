@@ -885,6 +885,7 @@ There are two types of hooks you can define:
   * Endpoints whose reply hides whether an account exists, such as password reset and the email OTP and phone number reset requests, send nothing and return their usual reply.
   * The OAuth authorization endpoint redirects to the client with `error=server_error`.
   * Optional records, such as a trusted device or the `set-ott` header on sign-in, are skipped, and sign-in still succeeds.
+  * Sign-up with the email OTP plugin's `sendVerificationOnSignUp` sends no code and still succeeds, so the user can request a new one.
 
 #### 2. After Hook
 
