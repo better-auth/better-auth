@@ -660,4 +660,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/Benoitded.png",
 		},
 	},
+	{
+		name: "@seereal/better-auth",
+		url: "https://github.com/SeeReal-email/integrations/tree/main/better-auth",
+		description:
+			"Blocks disposable and temp-mail addresses at sign-up with the SeeReal API, including new temp-mail domains that aren't on a blocklist yet. Privacy relays like Hide My Email pass, and sign-up continues if the API times out.",
+		author: {
+			name: "SeeReal",
+			github: "SeeReal-email",
+			avatar: "https://github.com/SeeReal-email.png",
+		},
+	},
 ];
