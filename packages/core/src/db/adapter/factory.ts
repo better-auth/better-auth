@@ -330,7 +330,12 @@ export const createAdapterFactory =
 					type: useNumberId ? "number" : "string",
 				};
 				for (const key in tableSchema) {
-					if (select.length && !select.includes(key)) {
+					const newFieldName: string = newMappedKeys[key] || key;
+					if (
+						select.length &&
+						!select.includes(key) &&
+						!select.includes(newFieldName)
+					) {
 						continue;
 					}
 					const field = tableSchema[key];
@@ -348,8 +353,6 @@ export const createAdapterFactory =
 						if (field.transform?.output) {
 							newValue = await field.transform.output(newValue);
 						}
-
-						const newFieldName: string = newMappedKeys[key] || key;
 
 						if (originalKey === "id" || field.references?.field === "id") {
 							// Even if `useNumberId` is true, we must always return a string `id` output.
@@ -1279,7 +1282,7 @@ export const createAdapterFactory =
 				if (!config.disableTransformOutput) {
 					transformed = await Promise.all(
 						res.map(async (r: Record<string, any>) => {
-							return await transformOutput(r, modelKey, undefined, join);
+							return await transformOutput(r, modelKey, select, join);
 						}),
 					);
 				}
@@ -1308,6 +1311,11 @@ export const createAdapterFactory =
 					where: unsafeWhere,
 					action: "delete",
 				});
+				// `delete` is the singular variant. Empty predicates have no
+				// target, so fail closed and leave bulk deletes to `deleteMany`.
+				if (where.length === 0) {
+					return;
+				}
 				debugLog(
 					{ method: "delete" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 2)}`,

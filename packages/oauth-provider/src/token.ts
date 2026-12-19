@@ -2138,6 +2138,13 @@ async function handleRefreshTokenGrant(
 				error: "invalid_grant",
 			});
 		}
+		// Resource policy is left out so a resource changed since issuance cannot
+		// block reuse detection.
+		await resolveDpopTokenBinding(ctx, opts, {
+			client,
+			grantIssuance: { dpopBoundAccessTokensRequired: false },
+			refreshToken,
+		});
 		await invalidateRefreshFamily(ctx, client_id, refreshToken.userId);
 		throw new APIError("BAD_REQUEST", {
 			error_description: "invalid refresh token",

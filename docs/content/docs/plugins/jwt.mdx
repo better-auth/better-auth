@@ -484,14 +484,14 @@ jwt({
 #### RSA256
 
 * **Optional Property**: `modulusLength`
-  * Expects a number
-  * Default: `2048`
+  * Expects a number of at least `2048`
+  * Default: `3072`
 
 #### PS256
 
 * **Optional Property**: `modulusLength`
-  * Expects a number
-  * Default: `2048`
+  * Expects a number of at least `2048`
+  * Default: `3072`
 
 #### ECDH-ES
 
@@ -585,14 +585,16 @@ jwt({
       // This overrides the default database query
       return await yourCustomStorage.getAllKeys()
     },
-    createJwk: async (ctx, webKey) => {
+    createJwk: async (data, ctx) => {
       // Custom implementation to create a new key
       // This overrides the default database insert
-      return await yourCustomStorage.createKey(webKey)
+      return await yourCustomStorage.createKey(data)
     }
   }
 })
 ```
+
+The plugin uses the key returned by `createJwk` immediately for signing. Both `createJwk` and `getJwks` must return `privateKey` in the same format as originally provided to `createJwk`.
 
 When a verifier in the same process reads the keys, `getJwks` receives the request being verified in `ctx.request` and `ctx.headers`. That applies to introspection, revocation, end-session, and `requireMcpAuth`. `oauthProviderResourceClient(auth)` does not pass its request to `getJwks`, so there `ctx` carries only the auth context in `ctx.context`.
 

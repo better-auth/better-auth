@@ -2285,6 +2285,23 @@ describe("oauth authorize - error destinations and order", async () => {
 		);
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+	 */
+	it("reports a missing redirect URI on the error page", async () => {
+		expectError(
+			await authorize({
+				response_type: "code",
+				client_id: publicClientId,
+				state: "state-1",
+				scope: "openid",
+			}),
+			errorPage,
+			"invalid_redirect",
+			"redirect_uri is required",
+		);
+	});
+
 	it("runs each check in order, one defect at a time", async () => {
 		const request: Record<string, string | undefined> = {
 			response_type: "code",
@@ -2602,7 +2619,6 @@ describe("oauth authorize - without requireOpenId", async () => {
 
 /**
  * @see https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1
- * @see https://better-auth.com/docs/concepts/database#database-hooks
  */
 describe("oauth authorize - authorization code vetoed by a verification hook", () => {
 	it("redirects with server_error instead of a code that was not stored", async () => {
