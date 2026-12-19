@@ -19,11 +19,12 @@ export const Providers = {
 	GOOGLE_RECAPTCHA: "google-recaptcha",
 	HCAPTCHA: "hcaptcha",
 	CAPTCHAFOX: "captchafox",
+	CAP: "cap",
 	VERCEL_BOTID: "vercel-botid",
 } as const;
 
 export const siteVerifyMap: Record<
-	Exclude<Provider, typeof Providers.VERCEL_BOTID>,
+	Exclude<Provider, typeof Providers.VERCEL_BOTID | typeof Providers.CAP>,
 	string
 > = {
 	[Providers.CLOUDFLARE_TURNSTILE]:
