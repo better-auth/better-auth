@@ -36,6 +36,11 @@ export function parseSiweMessage(message: string): ParsedSiweMessage {
 	const result: ParsedSiweMessage = {};
 	// Split tolerantly of CRLF; ERC-4361 uses LF but some wallets emit CRLF.
 	const lines = message.split(/\r?\n/);
+	// A trailing newline is common. Drop it so it is not mistaken for the
+	// statement separator below.
+	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") {
+		lines.pop();
+	}
 
 	const headerMatch = lines[0]?.match(HEADER_REGEX);
 	if (headerMatch) {
@@ -48,10 +53,21 @@ export function parseSiweMessage(message: string): ParsedSiweMessage {
 		result.address = addressLine;
 	}
 
-	// Labeled fields appear in the suffix block. Parse them line-by-line so the
-	// optional statement (which may itself contain `: `) doesn't break parsing.
-	// The suffix fields always win because they come after the statement.
-	for (const line of lines) {
+	// The optional statement is its own blank-line delimited block and may
+	// contain anything, including `Key: value` lines. Only the block after it
+	// holds fields, and that block is the last one of the message, so start
+	// parsing there: a statement can never supply or override a field such as
+	// the nonce. Parse line-by-line so a statement that itself contains `: `
+	// doesn't break parsing.
+	let fieldStart = Math.min(2, lines.length);
+	for (let i = lines.length - 1; i >= 2; i--) {
+		if (lines[i]!.trim() === "") {
+			fieldStart = i + 1;
+			break;
+		}
+	}
+
+	for (const line of lines.slice(fieldStart)) {
 		const match = line.match(FIELD_REGEX);
 		if (!match) continue;
 		const [, key, value] = match;
