@@ -79,7 +79,9 @@ export function createDynamicPathProxy<T extends Record<string, any>>(
 						const visited = new Set<ClientAtomListener["signal"]>();
 						for (const match of matches) {
 							const signal = atoms[match.signal as any];
-							if (!signal) return;
+							// A listener can name a signal its plugin never registered.
+							// Skip it so the remaining listeners still run.
+							if (!signal) continue;
 							if (visited.has(match.signal)) {
 								continue;
 							}
