@@ -1,5 +1,6 @@
 import type { OAuthProvider } from "@better-auth/core/oauth2";
 import type { GoogleProfile } from "@better-auth/core/social-providers";
+import { base64Url } from "@better-auth/utils/base64";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import {
@@ -2658,8 +2659,18 @@ describe("oauth-proxy compact state parameter", () => {
 			expect(res.url).toBeTruthy();
 			const state = new URL(res.url!).searchParams.get("state");
 			expect(state).toBeTruthy();
+			expect(state!.startsWith("p1.")).toBe(true);
 			expect(state!.length).toBeLessThanOrEqual(500);
 			expect(state).toMatch(/^[A-Za-z0-9._-]+$/);
+
+			const decoded = await decryptOAuthProxyState({
+				state: state!,
+				packageKey: derivePurposeKey(proxySecret, "oauth-proxy-package"),
+				stateKey: derivePurposeKey(proxySecret, "oauth-proxy-state"),
+			});
+			expect(decoded.stateData.callbackURL).toContain(
+				"https://my-app-git-feature-auth-team.vercel.app/api/auth/callback/twitter/oauth-proxy",
+			);
 		},
 	);
 
@@ -2754,8 +2765,11 @@ describe("oauth-proxy compact state parameter", () => {
 		expect(decrypted.state).toBe("original-oauth-state-value");
 		expect(decrypted.stateData.codeVerifier).toBe("a".repeat(128));
 
-		const lastChar = encrypted.at(-1);
-		const tampered = encrypted.slice(0, -1) + (lastChar === "A" ? "B" : "A");
+		const encodedPayload = encrypted.slice("p1.1.".length);
+		const rawCiphertext = base64Url.decode(encodedPayload);
+		rawCiphertext[rawCiphertext.length - 1] =
+			rawCiphertext[rawCiphertext.length - 1]! ^ 0xff;
+		const tampered = `p1.1.${base64Url.encode(rawCiphertext, { padding: false })}`;
 		await expect(
 			decryptOAuthProxyState({
 				state: tampered,
@@ -2763,6 +2777,40 @@ describe("oauth-proxy compact state parameter", () => {
 				stateKey: derivePurposeKey(v2Config, "oauth-proxy-state"),
 			}),
 		).rejects.toThrow();
+	});
+
+	it("enforces the 64 KiB payload size bound consistently on encode and decode", async () => {
+		const secret = "size-bound-test-secret";
+		const packageKey = derivePurposeKey(secret, "oauth-proxy-package");
+		const stateKey = derivePurposeKey(secret, "oauth-proxy-state");
+		const state = "bound-state-id";
+		const basePrefix = '{"callbackURL":"https://preview.example.com","pad":"';
+		const baseSuffix = '"}';
+		// 2-byte length prefix + state bytes + plaintextState bytes === 64 KiB
+		const maxPadLength =
+			64 * 1024 - 2 - state.length - basePrefix.length - baseSuffix.length;
+
+		const atLimit = `${basePrefix}${"a".repeat(maxPadLength)}${baseSuffix}`;
+		const encryptedAtLimit = await encryptOAuthProxyState({
+			key: packageKey,
+			state,
+			plaintextState: atLimit,
+		});
+		const decryptedAtLimit = await decryptOAuthProxyState({
+			state: encryptedAtLimit,
+			packageKey,
+			stateKey,
+		});
+		expect(decryptedAtLimit.state).toBe(state);
+
+		const overLimit = `${basePrefix}${"a".repeat(maxPadLength + 1)}${baseSuffix}`;
+		await expect(
+			encryptOAuthProxyState({
+				key: packageKey,
+				state,
+				plaintextState: overLimit,
+			}),
+		).rejects.toThrow("exceeds maximum payload size");
 	});
 
 	it("round-trips compact state when CompressionStream is unavailable (raw framing fallback)", async () => {

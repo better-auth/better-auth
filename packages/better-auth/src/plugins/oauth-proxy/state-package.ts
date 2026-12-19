@@ -134,9 +134,11 @@ function packInnerPayload(
 		throw new Error("Invalid OAuth state length");
 	}
 	const plaintextBytes = utf8ToBytes(plaintextState);
-	const inner = new Uint8Array(
-		2 + stateBytes.byteLength + plaintextBytes.byteLength,
-	);
+	const totalLength = 2 + stateBytes.byteLength + plaintextBytes.byteLength;
+	if (totalLength > MAX_DECOMPRESSED_BYTES) {
+		throw new Error("OAuth proxy state exceeds maximum payload size");
+	}
+	const inner = new Uint8Array(totalLength);
 	inner[0] = (stateBytes.byteLength >> 8) & 0xff;
 	inner[1] = stateBytes.byteLength & 0xff;
 	inner.set(stateBytes, 2);
@@ -187,6 +189,9 @@ async function decodePayloadFrame(framed: Uint8Array): Promise<Uint8Array> {
 	const flag = framed[0];
 	const body = framed.subarray(1);
 	if (flag === FLAG_RAW) {
+		if (body.byteLength > MAX_DECOMPRESSED_BYTES) {
+			throw new Error("OAuth proxy state exceeds maximum payload size");
+		}
 		return body;
 	}
 	if (flag === FLAG_DEFLATE) {
