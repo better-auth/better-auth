@@ -1282,27 +1282,35 @@ describe("client network failure handling", () => {
 	it("preserves a valid GET session and marks it stale when deferred POST refresh fails over the network", async () => {
 		vi.useFakeTimers();
 		const methods: string[] = [];
+		let resolveInitialGet: ((response: Response) => void) | undefined;
+		const makeNeedsRefreshResponse = () =>
+			new Response(
+				JSON.stringify({
+					needsRefresh: true,
+					session: {
+						id: "session-1",
+						expiresAt: new Date(Date.now() + 60_000),
+					},
+					user: { id: "user-1" },
+				}),
+				{
+					status: 200,
+					headers: { "content-type": "application/json" },
+				},
+			);
 		const fetchMock = vi.fn(
 			async (_input: RequestInfo | URL, init?: RequestInit) => {
 				const method = init?.method ?? "GET";
 				methods.push(method);
+				if (method === "GET" && !resolveInitialGet) {
+					return new Promise<Response>((resolve) => {
+						resolveInitialGet = resolve;
+					});
+				}
 				if (method === "POST") {
 					throw new TypeError("Failed to fetch");
 				}
-				return new Response(
-					JSON.stringify({
-						needsRefresh: true,
-						session: {
-							id: "session-1",
-							expiresAt: new Date(Date.now() + 60_000),
-						},
-						user: { id: "user-1" },
-					}),
-					{
-						status: 200,
-						headers: { "content-type": "application/json" },
-					},
-				);
+				return makeNeedsRefreshResponse();
 			},
 		);
 		vi.stubGlobal("fetch", fetchMock);
@@ -1313,15 +1321,23 @@ describe("client network failure handling", () => {
 		const sessionAtom = client.useSession;
 
 		try {
+			// Unmount while the initial GET is still in flight so STORE_UNMOUNT_DELAY
+			// elapses before settleFlight runs; a wrongly "fresh" outcome would then
+			// still be within freshUntil on immediate remount and skip the second GET.
 			const unsubscribeFirst = sessionAtom.listen(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+			unsubscribeFirst();
+			await vi.advanceTimersByTimeAsync(STORE_UNMOUNT_DELAY);
+
+			if (!resolveInitialGet) {
+				throw new Error("Initial GET request did not start");
+			}
+			resolveInitialGet(makeNeedsRefreshResponse());
 			await vi.advanceTimersByTimeAsync(0);
 
 			expect(sessionAtom.get().data?.session.id).toBe("session-1");
 			expect(sessionAtom.get().error).toBeNull();
 			expect(methods).toEqual(["GET", "POST"]);
-
-			unsubscribeFirst();
-			await vi.advanceTimersByTimeAsync(STORE_UNMOUNT_DELAY);
 
 			const unsubscribeSecond = sessionAtom.listen(() => {});
 			await vi.advanceTimersByTimeAsync(0);
