@@ -45,6 +45,86 @@ async function seedWidget(
 	});
 }
 
+describe("findMany with select", () => {
+	it("sorts by a field that is not selected", async () => {
+		const { adapter } = setup();
+		for (const [id, count] of [
+			["b", 2],
+			["c", 3],
+			["a", 1],
+		] as const) {
+			await adapter.create({
+				model: "widget",
+				data: { id, name: `widget-${id}`, count },
+				forceAllowId: true,
+			});
+		}
+
+		const widgets = await adapter.findMany<{ name: string; count?: number }>({
+			model: "widget",
+			select: ["name"],
+			sortBy: { field: "count", direction: "desc" },
+			limit: 2,
+		});
+
+		expect(widgets.map((widget) => widget.name)).toEqual([
+			"widget-c",
+			"widget-b",
+		]);
+		expect(widgets[0]?.count).toBeUndefined();
+	});
+
+	it("returns every joined row when the id is not selected", async () => {
+		const db: MemoryDB = { user: [], session: [] };
+		const adapter = memoryAdapter(db)({
+			advanced: { database: { joins: true } },
+		});
+		const now = new Date();
+		for (const name of ["ada", "grace"]) {
+			await adapter.create({
+				model: "user",
+				data: {
+					id: name,
+					name,
+					email: `${name}@example.com`,
+					emailVerified: false,
+					createdAt: now,
+					updatedAt: now,
+				},
+				forceAllowId: true,
+			});
+			await adapter.create({
+				model: "session",
+				data: {
+					id: `session-${name}`,
+					token: `token-${name}`,
+					userId: name,
+					expiresAt: new Date(now.getTime() + 60_000),
+					createdAt: now,
+					updatedAt: now,
+				},
+				forceAllowId: true,
+			});
+		}
+
+		const sessions = await adapter.findMany<{
+			token: string;
+			user: { email: string };
+		}>({
+			model: "session",
+			select: ["token"],
+			join: { user: true },
+		});
+
+		expect(
+			sessions.map((session) => [session.token, session.user.email]),
+		).toEqual([
+			["token-ada", "ada@example.com"],
+			["token-grace", "grace@example.com"],
+		]);
+	});
+});
+
 it("keeps model identity when a custom name matches another schema key", async () => {
 	const db: MemoryDB = { account: [], identity: [], session: [] };
 	const adapter = memoryAdapter(db)({
