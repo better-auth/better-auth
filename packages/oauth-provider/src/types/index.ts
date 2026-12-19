@@ -829,6 +829,17 @@ export interface OAuthOptions<
 	 */
 	codeExpiresIn?: number;
 	/**
+	 * The amount of time in seconds that the signed authorize query is valid
+	 * for. The query carries the authorize request through the login and
+	 * consent pages, so it has to outlive a sign-in that waits on the user.
+	 *
+	 * Separate from `codeExpiresIn`, which limits the authorization code
+	 * exchanged at the token endpoint.
+	 *
+	 * @default codeExpiresIn (600, or 10 minutes)
+	 */
+	signedQueryExpiresIn?: number;
+	/**
 	 * Create access token expirations based on scope.
 	 *
 	 * This is useful for higher-privilege scopes that

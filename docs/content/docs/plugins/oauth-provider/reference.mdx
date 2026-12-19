@@ -239,6 +239,10 @@ Refresh token lifetime in seconds. Defaults to `2592000`. Each refresh starts a 
 
 Authorization code lifetime in seconds. Defaults to `600`.
 
+`signedQueryExpiresIn` <span className="opacity-70">`number`</span>
+
+Lifetime in seconds of the signed authorize query that carries the request through the login and consent pages. Defaults to `codeExpiresIn`.
+
 `scopeExpirations` <span className="opacity-70">`Record<scope, number | string | Date>`</span>
 
 Shorter access token lifetimes per scope. The earliest expiry wins.

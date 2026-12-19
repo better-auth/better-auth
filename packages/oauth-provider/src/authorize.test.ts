@@ -1295,6 +1295,64 @@ describe("oauth authorize - authenticated", async () => {
 			url: expect.stringContaining(`${redirectUri}?code=`),
 		});
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11204
+	 */
+	it("uses signedQueryExpiresIn for the signed authorize query", async () => {
+		const instance = await getTestInstance({
+			baseURL: authServerBaseUrl,
+			plugins: [
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					codeExpiresIn: 300,
+					signedQueryExpiresIn: 1200,
+				}),
+				jwt(),
+			],
+		});
+		const { headers: instanceHeaders } = await instance.signInWithTestUser();
+		const instanceClient = createAuthClient({
+			plugins: [oauthProviderClient()],
+			baseURL: authServerBaseUrl,
+			fetchOptions: {
+				customFetchImpl: instance.customFetchImpl,
+				headers: instanceHeaders,
+			},
+		});
+		const registered = await instance.auth.api.adminCreateOAuthClient({
+			headers: instanceHeaders,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: false,
+			},
+		});
+		if (!registered?.client_id) throw Error("failed to register client");
+
+		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		authUrl.searchParams.set("client_id", registered.client_id);
+		authUrl.searchParams.set("redirect_uri", redirectUri);
+		authUrl.searchParams.set("response_type", "code");
+		authUrl.searchParams.set("scope", "openid");
+		authUrl.searchParams.set("state", "signed-query-expiry");
+		authUrl.searchParams.set("code_challenge", generateRandomString(43));
+		authUrl.searchParams.set("code_challenge_method", "S256");
+
+		let consentRedirectUrl = "";
+		await instanceClient.$fetch(authUrl.toString(), {
+			onError(context) {
+				consentRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		const consentUrl = new URL(consentRedirectUrl, authServerBaseUrl);
+		expect(consentUrl.pathname).toBe("/consent");
+
+		const exp = Number(consentUrl.searchParams.get("exp"));
+		const issuedAt = Number(consentUrl.searchParams.get(signedQueryIssuedAtParam));
+		expect(exp - Math.floor(issuedAt / 1000)).toBe(1200);
+	});
 });
 
 describe("oauth authorize - consented resources", async () => {
