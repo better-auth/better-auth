@@ -1,5 +1,12 @@
 # @better-auth/mcp
 
+## 1.7.32
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/oauth-provider@1.7.32
+
 ## 1.7.31
 
 ### Patch Changes
