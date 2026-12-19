@@ -317,9 +317,17 @@ function validateClientRedirectUri(
 
 	if (applicationType === "web") {
 		if (isHttp && isInsecureRedirectUriAllowed(opts, url)) return;
-		if (!isHttps || isRedirectLoopback) {
+		const hint = isHttp
+			? "; set allowInsecureRedirectUri to allow an http development origin"
+			: "";
+		if (isRedirectLoopback) {
 			invalidRedirectUri(
-				`web clients require https redirect URIs on non-loopback hosts: ${redirectUri}`,
+				`web clients must not use loopback redirect URIs${hint}: ${redirectUri}`,
+			);
+		}
+		if (!isHttps) {
+			invalidRedirectUri(
+				`web clients require https redirect URIs${hint}: ${redirectUri}`,
 			);
 		}
 		return;
