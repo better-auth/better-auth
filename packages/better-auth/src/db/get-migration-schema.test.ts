@@ -1020,6 +1020,7 @@ describe("matchType", () => {
 		["mysql", "bigint", "number", true],
 		["mysql", "tinyint", "boolean", true],
 		["mysql", "timestamp", "date", true],
+		["mysql", "datetime", "date", true],
 		["mysql", "json", "json", true],
 		["mysql", "json", "string[]", true],
 		["mysql", "text", ["active", "archived"], true],
