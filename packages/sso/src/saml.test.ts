@@ -380,6 +380,9 @@ interface MockSAMLTemplateOverrides {
 	destination?: string;
 	inResponseTo?: string;
 	subjectRecipient?: string;
+	issuer?: string;
+	notBefore?: string;
+	notOnOrAfter?: string;
 }
 
 const createTemplateCallback =
@@ -411,13 +414,15 @@ const createTemplateCallback =
 			EntityID: sp.entityMeta.getEntityID(),
 			SubjectRecipient:
 				overrides.subjectRecipient ?? assertionConsumerServiceUrl,
-			Issuer: idp.entityMeta.getEntityID(),
+			Issuer: overrides.issuer ?? idp.entityMeta.getEntityID(),
 			IssueInstant: now.toISOString(),
 			AssertionConsumerServiceURL: assertionConsumerServiceUrl,
 			StatusCode: "urn:oasis:names:tc:SAML:2.0:status:Success",
-			ConditionsNotBefore: now.toISOString(),
-			ConditionsNotOnOrAfter: fiveMinutesLater.toISOString(),
-			SubjectConfirmationDataNotOnOrAfter: fiveMinutesLater.toISOString(),
+			ConditionsNotBefore: overrides.notBefore ?? now.toISOString(),
+			ConditionsNotOnOrAfter:
+				overrides.notOnOrAfter ?? fiveMinutesLater.toISOString(),
+			SubjectConfirmationDataNotOnOrAfter:
+				overrides.notOnOrAfter ?? fiveMinutesLater.toISOString(),
 			NameIDFormat: selectedNameIDFormat,
 			NameID: email,
 			InResponseTo: overrides.inResponseTo ?? "null",
@@ -600,6 +605,9 @@ const createMockSAMLIdP = (port: number, options: MockIdPOptions = {}) => {
 						? requestId
 						: "null",
 				subjectRecipient: queryValue(req.query.recipient),
+				issuer: queryValue(req.query.issuer),
+				notBefore: queryValue(req.query.notBefore),
+				notOnOrAfter: queryValue(req.query.notOnOrAfter),
 			};
 			const { context, entityEndpoint } = (await idp.createLoginResponse(
 				sp,
@@ -4803,6 +4811,153 @@ describe("SAML Response Security", () => {
 		expect(callbackRes.status).toBe(302);
 		const location = callbackRes.headers.get("location") || "";
 		expect(location).toContain("error=");
+	});
+});
+
+/**
+ * @see https://better-auth.com/docs/plugins/sso/saml-security
+ */
+describe("SAML ACS rejection causes", () => {
+	const providerId = "rejection-cause-provider";
+	const acsUrl = `http://localhost:3000/api/auth/sso/saml2/sp/acs/${providerId}`;
+	const nameID = "test@email.com";
+	const minutesFromNow = (minutes: number) =>
+		new Date(Date.now() + minutes * 60_000).toISOString();
+
+	async function setup() {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ saml: { allowIdpInitiated: true } })],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId,
+				issuer: "http://localhost:8081",
+				domain: "http://localhost:8081",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: certificate,
+					wantAssertionsSigned: false,
+					signatureAlgorithm: "sha256",
+					digestAlgorithm: "sha256",
+					idpMetadata: { metadata: idpMetadata },
+					spMetadata: { metadata: spMetadata },
+					identifierFormat:
+						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				},
+			},
+			headers,
+		});
+		const { adapter } = await auth.$context;
+		const countRecords = async () => ({
+			accounts: await adapter.count({ model: "account" }),
+			sessions: await adapter.count({ model: "session" }),
+			users: await adapter.count({ model: "user" }),
+		});
+
+		return async function postResponse(
+			query: Record<string, string> = {},
+			alter: (xml: string) => string = (xml) => xml,
+		) {
+			const idpResponseUrl = new URL(
+				"http://localhost:8081/api/sso/saml2/idp/post",
+			);
+			idpResponseUrl.searchParams.set("idpInitiated", "true");
+			for (const [key, value] of Object.entries(query)) {
+				idpResponseUrl.searchParams.set(key, value);
+			}
+			const { data } = await betterFetch<MockSAMLResponse>(
+				idpResponseUrl.toString(),
+			);
+			const xml = Buffer.from(data!.samlResponse, "base64").toString();
+			const before = await countRecords();
+			const response = await auth.handler(
+				new Request(acsUrl, {
+					method: "POST",
+					headers: { "Content-Type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({
+						SAMLResponse: Buffer.from(alter(xml)).toString("base64"),
+					}),
+				}),
+			);
+			const location = response.headers.get("location") ?? "";
+			return {
+				status: response.status,
+				location,
+				error: new URL(location, acsUrl).searchParams.get("error"),
+				signedIn: (response.headers.get("set-cookie") ?? "").includes(
+					"better-auth.session_token=",
+				),
+				before,
+				after: await countRecords(),
+			};
+		};
+	}
+
+	function expectRejected(
+		result: Awaited<ReturnType<Awaited<ReturnType<typeof setup>>>>,
+		error: string,
+	) {
+		expect(result.status).toBe(302);
+		expect(result.error).toBe(error);
+		expect(result.location).not.toContain(nameID);
+		expect(result.location).not.toContain(encodeURIComponent(nameID));
+		expect(result.signedIn).toBe(false);
+		expect(result.after).toEqual(result.before);
+	}
+
+	it("signs in with an unaltered response", async () => {
+		const postResponse = await setup();
+
+		const result = await postResponse();
+
+		expect(result.status).toBe(302);
+		expect(result.error).toBeNull();
+		expect(result.signedIn).toBe(true);
+		expect(result.after.sessions).toBe(result.before.sessions + 1);
+	});
+
+	it("names a response altered after signing", async () => {
+		const postResponse = await setup();
+
+		const result = await postResponse({}, (xml) =>
+			xml.replace(`>${nameID}<`, ">admin@email.com<"),
+		);
+
+		expectRejected(result, "saml_signature_invalid");
+		expect(result.location).not.toContain("admin");
+	});
+
+	it("names a response from another issuer", async () => {
+		const postResponse = await setup();
+
+		const result = await postResponse({
+			issuer: "http://other-idp.example.com",
+		});
+
+		expectRejected(result, "saml_issuer_mismatch");
+	});
+
+	it("names an expired assertion", async () => {
+		const postResponse = await setup();
+
+		const result = await postResponse({
+			notBefore: minutesFromNow(-30),
+			notOnOrAfter: minutesFromNow(-10),
+		});
+
+		expectRejected(result, "saml_assertion_expired");
+	});
+
+	it("names an assertion that is not yet valid", async () => {
+		const postResponse = await setup();
+
+		const result = await postResponse({
+			notBefore: minutesFromNow(10),
+			notOnOrAfter: minutesFromNow(30),
+		});
+
+		expectRejected(result, "saml_assertion_not_yet_valid");
 	});
 });
 

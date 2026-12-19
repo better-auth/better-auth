@@ -1,5 +1,6 @@
 import { APIError } from "better-auth/api";
 import * as constants from "../constants";
+import { SAML_ERROR_CODES } from "./error-codes";
 
 export interface TimestampValidationOptions {
 	clockSkew?: number;
@@ -54,7 +55,7 @@ export function validateSAMLTimestamp(
 		}
 		if (now < notBeforeTime - clockSkew) {
 			throw new APIError("BAD_REQUEST", {
-				message: "SAML assertion is not yet valid",
+				...SAML_ERROR_CODES.SAML_ASSERTION_NOT_YET_VALID,
 				details: `Current time is before NotBefore (with ${clockSkew}ms clock skew tolerance)`,
 			});
 		}
@@ -70,7 +71,7 @@ export function validateSAMLTimestamp(
 		}
 		if (now > notOnOrAfterTime + clockSkew) {
 			throw new APIError("BAD_REQUEST", {
-				message: "SAML assertion has expired",
+				...SAML_ERROR_CODES.SAML_ASSERTION_EXPIRED,
 				details: `Current time is after NotOnOrAfter (with ${clockSkew}ms clock skew tolerance)`,
 			});
 		}
