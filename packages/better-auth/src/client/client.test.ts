@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 
 import { isProxy } from "node:util/types";
-import type { BetterFetchError } from "@better-fetch/fetch";
+import { BetterFetchError } from "@better-fetch/fetch";
 import type { ReadableAtom } from "nanostores";
+import { STORE_UNMOUNT_DELAY } from "nanostores";
 import type { Accessor } from "solid-js";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { Ref } from "vue";
@@ -1081,5 +1082,270 @@ describe("plugin actions deep merge", () => {
 		expect(typeof clientAB.signIn.methodB).toBe("function");
 		expect(typeof clientBA.signIn.methodA).toBe("function");
 		expect(typeof clientBA.signIn.methodB).toBe("function");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11284
+ */
+describe("client network failure handling", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	it("returns { data: null, error } and invokes onError on network failure", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+		);
+		const globalOnError = vi.fn();
+		const callOnError = vi.fn();
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				onError: globalOnError,
+			},
+		});
+
+		const result = await client.signIn.email(
+			{
+				email: "test@example.com",
+				password: "password1234",
+			},
+			{
+				onError: callOnError,
+			},
+		);
+
+		expect(result).toEqual({
+			data: null,
+			error: expect.objectContaining({
+				status: 0,
+			}),
+		});
+		expect(globalOnError).toHaveBeenCalledWith(
+			expect.objectContaining({
+				error: expect.objectContaining({ status: 0 }),
+			}),
+		);
+		expect(callOnError).toHaveBeenCalledWith(
+			expect.objectContaining({
+				error: expect.objectContaining({ status: 0 }),
+			}),
+		);
+	});
+
+	it("retries network failures when retry is configured", async () => {
+		const fetchMock = vi
+			.fn()
+			.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ user: { id: "1" } }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+			);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				retry: {
+					type: "linear",
+					attempts: 1,
+					delay: 1,
+				},
+			},
+		});
+
+		const result = await client.signIn.email({
+			email: "test@example.com",
+			password: "password1234",
+		});
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(result).toEqual({
+			data: { user: { id: "1" } },
+			error: null,
+		});
+	});
+
+	it("throws BetterFetchError with status 0 when throw is true", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+		);
+		const onError = vi.fn();
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				throw: true,
+				onError,
+			},
+		});
+
+		const error = await client.signIn
+			.email({
+				email: "test@example.com",
+				password: "password1234",
+			})
+			.catch((err) => err);
+
+		expect(error).toBeInstanceOf(BetterFetchError);
+		expect(error).toMatchObject({ status: 0 });
+		expect(onError).toHaveBeenCalledWith(
+			expect.objectContaining({
+				error: expect.objectContaining({ status: 0 }),
+			}),
+		);
+	});
+
+	it("preserves caller abort rejection (default and custom reason) without invoking onError", async () => {
+		const onError = vi.fn();
+		const defaultController = new AbortController();
+		const customController = new AbortController();
+		const customReason = "cancelled-by-caller";
+
+		const fetchMock = vi
+			.fn()
+			.mockImplementationOnce(async () => {
+				defaultController.abort();
+				throw defaultController.signal.reason;
+			})
+			.mockImplementationOnce(async () => {
+				customController.abort(customReason);
+				throw customController.signal.reason;
+			});
+		vi.stubGlobal("fetch", fetchMock);
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				onError,
+			},
+		});
+
+		await expect(
+			client.signIn.email(
+				{
+					email: "test@example.com",
+					password: "password1234",
+				},
+				{
+					signal: defaultController.signal,
+				},
+			),
+		).rejects.toThrow();
+
+		await expect(
+			client.signIn.email(
+				{
+					email: "test@example.com",
+					password: "password1234",
+				},
+				{
+					signal: customController.signal,
+				},
+			),
+		).rejects.toBe(customReason);
+
+		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it("preserves AbortError rejection even without a caller AbortSignal", async () => {
+		const abortError = new DOMException(
+			"The operation was aborted",
+			"AbortError",
+		);
+		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(abortError));
+		const onError = vi.fn();
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				onError,
+			},
+		});
+
+		await expect(
+			client.signIn.email({
+				email: "test@example.com",
+				password: "password1234",
+			}),
+		).rejects.toBe(abortError);
+		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it("preserves a valid GET session and marks it stale when deferred POST refresh fails over the network", async () => {
+		vi.useFakeTimers();
+		const methods: string[] = [];
+		let resolveInitialGet: ((response: Response) => void) | undefined;
+		const makeNeedsRefreshResponse = () =>
+			new Response(
+				JSON.stringify({
+					needsRefresh: true,
+					session: {
+						id: "session-1",
+						expiresAt: new Date(Date.now() + 60_000),
+					},
+					user: { id: "user-1" },
+				}),
+				{
+					status: 200,
+					headers: { "content-type": "application/json" },
+				},
+			);
+		const fetchMock = vi.fn(
+			async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const method = init?.method ?? "GET";
+				methods.push(method);
+				if (method === "GET" && !resolveInitialGet) {
+					return new Promise<Response>((resolve) => {
+						resolveInitialGet = resolve;
+					});
+				}
+				if (method === "POST") {
+					throw new TypeError("Failed to fetch");
+				}
+				return makeNeedsRefreshResponse();
+			},
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const client = createVanillaClient({
+			baseURL: "http://localhost:3000",
+		});
+		const sessionAtom = client.useSession;
+
+		try {
+			// Unmount while the initial GET is still in flight so STORE_UNMOUNT_DELAY
+			// elapses before settleFlight runs; a wrongly "fresh" outcome would then
+			// still be within freshUntil on immediate remount and skip the second GET.
+			const unsubscribeFirst = sessionAtom.listen(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+			unsubscribeFirst();
+			await vi.advanceTimersByTimeAsync(STORE_UNMOUNT_DELAY);
+
+			if (!resolveInitialGet) {
+				throw new Error("Initial GET request did not start");
+			}
+			resolveInitialGet(makeNeedsRefreshResponse());
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(sessionAtom.get().data?.session.id).toBe("session-1");
+			expect(sessionAtom.get().error).toBeNull();
+			expect(methods).toEqual(["GET", "POST"]);
+
+			const unsubscribeSecond = sessionAtom.listen(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(methods).toEqual(["GET", "POST", "GET", "POST"]);
+			unsubscribeSecond();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
