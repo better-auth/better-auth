@@ -14,8 +14,8 @@ import {
 	createWithSpan,
 } from "@better-auth/core/instrumentation";
 import { normalizePathname } from "@better-auth/core/utils/url";
-import type { Endpoint, Middleware } from "better-call";
-import { createRouter } from "better-call";
+import type { Endpoint, Middleware, RouterConfig } from "better-call";
+import { createRouter, toResponse } from "better-call";
 import type { OverrideMerge, UnionToIntersection } from "../types";
 import { isAPIError } from "../utils/is-api-error";
 import { originCheckMiddleware } from "./middlewares";
@@ -352,7 +352,10 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 			return res;
 		},
-		async onError(e) {
+		// `better-call` types `RouterConfig["onError"]` as
+		// `Promise<void> | Promise<Response>` instead of `Promise<void | Response>`,
+		// even though its runtime checks `errorResponse instanceof Response`.
+		onError: (async (e: unknown): Promise<Response | undefined> => {
 			if (isAPIError(e) && e.status === "FOUND") {
 				return;
 			}
@@ -361,7 +364,13 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 			if (options.onAPIError?.onError) {
 				try {
-					await options.onAPIError.onError(e, ctx);
+					const response = await options.onAPIError.onError(e, ctx);
+					if (response instanceof Response) {
+						return response;
+					}
+					if (isAPIError(response)) {
+						return toResponse(response);
+					}
 				} catch (hookError) {
 					ctx.logger.error("onAPIError.onError threw", hookError);
 				}
@@ -406,7 +415,7 @@ export const router = <Option extends BetterAuthOptions>(
 					);
 				}
 			}
-		},
+		}) as RouterConfig["onError"],
 	});
 };
 

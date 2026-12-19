@@ -25,6 +25,7 @@ import type { BaseSession } from "../db/schema/session";
 import type { BaseUser } from "../db/schema/user";
 import type { BaseVerification } from "../db/schema/verification";
 import type { Logger } from "../env";
+import type { APIError } from "../error";
 import type { SocialProviderList, SocialProviders } from "../social-providers";
 import type { AuthContext, GenericEndpointContext } from "./context";
 import type { D1Database } from "./database";
@@ -1737,10 +1738,17 @@ export type BetterAuthOptions = {
 				/**
 				 * Custom error handler
 				 *
+				 * Return a `Response` or `APIError` to override the default error
+				 * response. Returning `undefined` (or throwing) keeps the original
+				 * error response.
+				 *
 				 * @param error
 				 * @param ctx - Auth context
 				 */
-				onError?: (error: unknown, ctx: AuthContext) => void | Promise<void>;
+				onError?: (
+					error: unknown,
+					ctx: AuthContext,
+				) => Awaitable<void | Response | APIError>;
 				/**
 				 * The URL to redirect to on error
 				 *
