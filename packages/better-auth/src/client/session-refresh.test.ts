@@ -222,6 +222,37 @@ describe("session-refresh", () => {
 		manager.cleanup();
 	});
 
+	it("coalesces $sessionSignal refetches while a fetch is in flight", async () => {
+		const sessionSignal = atom(false);
+		let resolveFetch: (() => void) | undefined;
+		const mockFetchSession = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					resolveFetch = resolve;
+				}),
+		);
+
+		const manager = createSessionRefreshManager({
+			fetchSession: mockFetchSession,
+			sessionSignal,
+		});
+
+		manager.init();
+
+		sessionSignal.set(true);
+		sessionSignal.set(false);
+		sessionSignal.set(true);
+
+		expect(mockFetchSession).toHaveBeenCalledTimes(1);
+
+		resolveFetch?.();
+		await vi.runAllTimersAsync();
+
+		expect(mockFetchSession).toHaveBeenCalledTimes(2);
+
+		manager.cleanup();
+	});
+
 	it("should refetch on $sessionSignal even when offline", async () => {
 		const onlineManager = getGlobalOnlineManager();
 		const sessionSignal = atom(false);

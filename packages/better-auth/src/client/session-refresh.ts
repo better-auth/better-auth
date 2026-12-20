@@ -129,9 +129,31 @@ export function createSessionRefreshManager(opts: SessionRefreshOptions) {
 		});
 	};
 
+	let isSignalFetchInFlight = false;
+	let hasQueuedSignalFetch = false;
+
+	const runSignalFetch = async () => {
+		isSignalFetchInFlight = true;
+		try {
+			await fetchSession();
+		} finally {
+			isSignalFetchInFlight = false;
+			if (hasQueuedSignalFetch) {
+				hasQueuedSignalFetch = false;
+				if (state.isInitialized) {
+					void runSignalFetch();
+				}
+			}
+		}
+	};
+
 	const setupSignalSubscription = () => {
 		state.unsubscribeSignal = sessionSignal.listen(() => {
-			void fetchSession();
+			if (isSignalFetchInFlight) {
+				hasQueuedSignalFetch = true;
+				return;
+			}
+			void runSignalFetch();
 		});
 	};
 
@@ -190,6 +212,7 @@ export function createSessionRefreshManager(opts: SessionRefreshOptions) {
 		}
 		state.isInitialized = false;
 		state.lastSessionRequest = 0;
+		hasQueuedSignalFetch = false;
 	};
 
 	return {
