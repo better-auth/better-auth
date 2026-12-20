@@ -660,4 +660,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/Benoitded.png",
 		},
 	},
+	{
+		name: "macaron-signups",
+		url: "https://macaron.sh/docs/signup-attribution",
+		description:
+			"Report new accounts to Macaron after Better Auth creates a user and attribute signups to the first referring site when visitors consent.",
+		author: {
+			name: "ConnorsObi",
+			github: "ConnorsObi",
+			avatar: "https://github.com/ConnorsObi.png",
+		},
+	},
 ];
