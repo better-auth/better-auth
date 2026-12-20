@@ -21,10 +21,12 @@ import {
 import type { SCIMConnection } from "./configuration";
 import type { SCIMConnectionMiddleware } from "./connection-authentication";
 import { fenceActiveSCIMConnection } from "./connection-state";
+import type { SCIMMaxGroupMembers } from "./group-members";
 import {
-	SCIM_MAX_GROUP_MEMBERS,
-	SCIMGroupResourceSchema,
-} from "./group-schemas";
+	assertSCIMGroupMemberCount,
+	scimGroupMembershipQueryLimit,
+} from "./group-members";
+import { SCIMGroupResourceSchema } from "./group-schemas";
 import {
 	acquireSCIMGroupMutationLock,
 	findSCIMGroup,
@@ -238,14 +240,6 @@ function normalizeGroupMemberIds(
 	return [...memberIds];
 }
 
-function assertGroupMemberCount(memberCount: number): void {
-	if (memberCount <= SCIM_MAX_GROUP_MEMBERS) return;
-	throw createSCIMError("BAD_REQUEST", {
-		detail: `Groups cannot contain more than ${SCIM_MAX_GROUP_MEMBERS} direct members`,
-		scimType: "invalidValue",
-	});
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -257,7 +251,6 @@ function readPatchMemberIds(value: unknown): string[] {
 			scimType: "invalidValue",
 		});
 	}
-	assertGroupMemberCount(value.length);
 	const members = value.map((member) => {
 		if (!isRecord(member)) {
 			throw createSCIMError("BAD_REQUEST", {
@@ -370,6 +363,7 @@ function applyGroupPatch(
 	group: SCIMGroup,
 	currentMemberIds: string[],
 	operations: z.infer<typeof patchSCIMGroupBodySchema>["Operations"],
+	maxMembers: SCIMMaxGroupMembers,
 ): {
 	displayName: string;
 	externalId: string | undefined;
@@ -494,7 +488,7 @@ function applyGroupPatch(
 
 		applyAttribute(operation.op, path, operation.value);
 	}
-	assertGroupMemberCount(memberIds.size);
+	assertSCIMGroupMemberCount(memberIds.size, maxMembers);
 	return { displayName, externalId, memberIds: [...memberIds] };
 }
 
@@ -552,6 +546,7 @@ async function applyIncrementalGroupMembershipPatch(
 		groupId: string;
 		patch: IncrementalMembershipPatch;
 		createdAt: Date;
+		maxMembers: SCIMMaxGroupMembers;
 	},
 ) {
 	await assertConnectionOwnsUsers(adapter, input.connectionId, [
@@ -601,8 +596,9 @@ async function applyIncrementalGroupMembershipPatch(
 			{ field: "groupId", value: input.groupId },
 		],
 	});
-	assertGroupMemberCount(
+	assertSCIMGroupMemberCount(
 		existingMemberCount + addedSCIMUserIds.length - removedMemberships.length,
+		input.maxMembers,
 	);
 	await deleteGroupMemberships(
 		adapter,
@@ -724,12 +720,9 @@ function createGroupResourceFromMemberships(
 	group: SCIMGroup,
 	memberships: readonly SCIMGroupMember[],
 	scimUserById: ReadonlyMap<string, SCIMUser>,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
-	if (memberships.length > SCIM_MAX_GROUP_MEMBERS) {
-		throw createSCIMError("INTERNAL_SERVER_ERROR", {
-			detail: "Persisted SCIM Group membership exceeds the server limit",
-		});
-	}
+	assertSCIMGroupMemberCount(memberships.length, maxMembers);
 	const members = memberships.flatMap((membership) => {
 		const scimUser = scimUserById.get(membership.scimUserId);
 		return scimUser
@@ -788,6 +781,7 @@ async function createGroupResource(
 	adapter: Pick<DBAdapter, "findMany">,
 	baseURL: string,
 	group: SCIMGroup,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
 	const memberships = await adapter.findMany<SCIMGroupMember>({
 		model: "scimGroupMember",
@@ -795,14 +789,9 @@ async function createGroupResource(
 			{ field: "connectionId", value: group.connectionId },
 			{ field: "groupId", value: group.id },
 		],
-		limit: SCIM_MAX_GROUP_MEMBERS + 1,
+		limit: scimGroupMembershipQueryLimit(maxMembers, 1),
 		sortBy: { field: "createdAt", direction: "asc" },
 	});
-	if (memberships.length > SCIM_MAX_GROUP_MEMBERS) {
-		throw createSCIMError("INTERNAL_SERVER_ERROR", {
-			detail: "Persisted SCIM Group membership exceeds the server limit",
-		});
-	}
 	const scimUserById = await findSCIMUsersForMemberships(
 		adapter,
 		group.connectionId,
@@ -813,6 +802,7 @@ async function createGroupResource(
 		group,
 		memberships,
 		scimUserById,
+		maxMembers,
 	);
 }
 
@@ -833,9 +823,10 @@ async function createProjectedGroupResource(
 	baseURL: string,
 	group: SCIMGroup,
 	projection: SCIMAttributeProjection,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
 	const resource = projectionRequestsGroupMembers(projection)
-		? await createGroupResource(adapter, baseURL, group)
+		? await createGroupResource(adapter, baseURL, group, maxMembers)
 		: { ...createGroupResourceBase(baseURL, group), members: [] };
 	return projectSCIMResourceAttributes(resource, projection);
 }
@@ -845,6 +836,7 @@ async function createProjectedGroupResources(
 	baseURL: string,
 	groups: readonly SCIMGroup[],
 	projection: SCIMAttributeProjection,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
 	if (!projectionRequestsGroupMembers(projection)) {
 		return groups.map((group) =>
@@ -857,7 +849,6 @@ async function createProjectedGroupResources(
 	const [firstGroup] = groups;
 	if (!firstGroup) return [];
 
-	const maximumMembershipRows = groups.length * SCIM_MAX_GROUP_MEMBERS;
 	const memberships = await adapter.findMany<SCIMGroupMember>({
 		model: "scimGroupMember",
 		where: [
@@ -868,26 +859,14 @@ async function createProjectedGroupResources(
 				operator: "in",
 			},
 		],
-		limit: maximumMembershipRows + 1,
+		limit: scimGroupMembershipQueryLimit(maxMembers, groups.length),
 		sortBy: { field: "createdAt", direction: "asc" },
 	});
-	if (memberships.length > maximumMembershipRows) {
-		throw createSCIMError("INTERNAL_SERVER_ERROR", {
-			detail: "Persisted SCIM Group membership exceeds the server limit",
-		});
-	}
 	const membershipsByGroupId = new Map<string, SCIMGroupMember[]>();
 	for (const membership of memberships) {
 		const groupMemberships = membershipsByGroupId.get(membership.groupId) ?? [];
 		groupMemberships.push(membership);
 		membershipsByGroupId.set(membership.groupId, groupMemberships);
-	}
-	for (const groupMemberships of membershipsByGroupId.values()) {
-		if (groupMemberships.length > SCIM_MAX_GROUP_MEMBERS) {
-			throw createSCIMError("INTERNAL_SERVER_ERROR", {
-				detail: "Persisted SCIM Group membership exceeds the server limit",
-			});
-		}
 	}
 	const scimUserById = await findSCIMUsersForMemberships(
 		adapter,
@@ -902,6 +881,7 @@ async function createProjectedGroupResources(
 				group,
 				membershipsByGroupId.get(group.id) ?? [],
 				scimUserById,
+				maxMembers,
 			),
 			projection,
 		),
@@ -911,6 +891,7 @@ async function createProjectedGroupResources(
 export function createSCIMGroup(
 	authMiddleware: SCIMConnectionMiddleware,
 	projection: SCIMProjectionCoordinator,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
 	return createAuthEndpoint(
 		"/scim/v2/Groups",
@@ -949,7 +930,7 @@ export function createSCIMGroup(
 				});
 			}
 			const scimUserIds = normalizeGroupMemberIds(ctx.body.members ?? []);
-			assertGroupMemberCount(scimUserIds.length);
+			assertSCIMGroupMemberCount(scimUserIds.length, maxMembers);
 			const externalIdKey = createGroupExternalIdKey(
 				connection.id,
 				ctx.body.externalId,
@@ -1032,6 +1013,7 @@ export function createSCIMGroup(
 				ctx.context.baseURL,
 				group,
 				attributeProjection,
+				maxMembers,
 			);
 			ctx.setStatus(201);
 			ctx.setHeader("location", completeResource.meta.location);
@@ -1041,7 +1023,10 @@ export function createSCIMGroup(
 	);
 }
 
-export function getSCIMGroup(authMiddleware: SCIMConnectionMiddleware) {
+export function getSCIMGroup(
+	authMiddleware: SCIMConnectionMiddleware,
+	maxMembers: SCIMMaxGroupMembers,
+) {
 	return createAuthEndpoint(
 		"/scim/v2/Groups/:groupId",
 		{
@@ -1091,6 +1076,7 @@ export function getSCIMGroup(authMiddleware: SCIMConnectionMiddleware) {
 				ctx.context.baseURL,
 				group,
 				attributeProjection.value,
+				maxMembers,
 			);
 
 			return ctx.json(resource);
@@ -1098,7 +1084,10 @@ export function getSCIMGroup(authMiddleware: SCIMConnectionMiddleware) {
 	);
 }
 
-export function listSCIMGroups(authMiddleware: SCIMConnectionMiddleware) {
+export function listSCIMGroups(
+	authMiddleware: SCIMConnectionMiddleware,
+	maxMembers: SCIMMaxGroupMembers,
+) {
 	return createAuthEndpoint(
 		"/scim/v2/Groups",
 		{
@@ -1172,6 +1161,7 @@ export function listSCIMGroups(authMiddleware: SCIMConnectionMiddleware) {
 				ctx.context.baseURL,
 				groups,
 				attributeProjection,
+				maxMembers,
 			);
 
 			return ctx.json({
@@ -1188,6 +1178,7 @@ export function listSCIMGroups(authMiddleware: SCIMConnectionMiddleware) {
 export function replaceSCIMGroup(
 	authMiddleware: SCIMConnectionMiddleware,
 	projection: SCIMProjectionCoordinator,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
 	return createAuthEndpoint(
 		"/scim/v2/Groups/:groupId",
@@ -1236,7 +1227,7 @@ export function replaceSCIMGroup(
 				});
 			}
 			const scimUserIds = normalizeGroupMemberIds(ctx.body.members ?? []);
-			assertGroupMemberCount(scimUserIds.length);
+			assertSCIMGroupMemberCount(scimUserIds.length, maxMembers);
 			const externalIdKey = createGroupExternalIdKey(
 				connection.id,
 				ctx.body.externalId,
@@ -1366,6 +1357,7 @@ export function replaceSCIMGroup(
 				ctx.context.baseURL,
 				updatedGroup,
 				attributeProjection,
+				maxMembers,
 			);
 			ctx.setHeader("location", completeResource.meta.location);
 			return ctx.json(resource);
@@ -1376,6 +1368,7 @@ export function replaceSCIMGroup(
 export function patchSCIMGroup(
 	authMiddleware: SCIMConnectionMiddleware,
 	projection: SCIMProjectionCoordinator,
+	maxMembers: SCIMMaxGroupMembers,
 ) {
 	return createAuthEndpoint(
 		"/scim/v2/Groups/:groupId",
@@ -1460,6 +1453,7 @@ export function patchSCIMGroup(
 									groupId: currentGroup.id,
 									patch: incrementalPatch,
 									createdAt: updatedAt,
+									maxMembers,
 								});
 							affectedSCIMUserIds = new Set([
 								...membershipDelta.addedMemberships.map(
@@ -1483,6 +1477,7 @@ export function patchSCIMGroup(
 								currentGroup,
 								currentMemberships.map((membership) => membership.scimUserId),
 								operations,
+								maxMembers,
 							);
 							await projection.acquireUserLocks({
 								database: trx,
@@ -1600,6 +1595,7 @@ export function patchSCIMGroup(
 					ctx.context.baseURL,
 					updatedGroup,
 					attributeProjection,
+					maxMembers,
 				),
 			);
 		},

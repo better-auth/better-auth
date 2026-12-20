@@ -400,6 +400,15 @@ export interface SCIMCompatibilityOptions {
 	microsoftEntra?: SCIMMicrosoftEntraCompatibilityOptions;
 }
 
+/** Group resource limits. */
+export interface SCIMGroupsOptions {
+	/**
+	 * Maximum unique User members in one Group. Defaults to `1000`.
+	 * `null` disables the limit. Exceeding it returns `413`.
+	 */
+	maxMembers?: number | null;
+}
+
 /** Configuration for the SCIM plugin. */
 export interface SCIMOptions {
 	/**
@@ -418,4 +427,6 @@ export interface SCIMOptions {
 	projection?: SCIMProjection;
 	/** Narrow ingress compatibility for documented provider request shapes. */
 	compatibility?: SCIMCompatibilityOptions;
+	/** Optional Group resource limits. */
+	groups?: SCIMGroupsOptions;
 }
