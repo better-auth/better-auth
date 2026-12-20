@@ -1257,31 +1257,34 @@ describe("field-level indexes", () => {
 });
 
 describe("findMany pipeline order", () => {
-	it("sorts before projecting so a sort field outside select still orders the rows", async () => {
-		const pipeline: any[] = [];
-		const db = {
-			collection: vi.fn(() => ({
-				aggregate: vi.fn((stages: any[]) => {
-					pipeline.push(...stages);
-					return { toArray: vi.fn(async () => []) };
-				}),
-				createIndex: vi.fn(async () => ""),
-			})),
-		} as any;
-		const adapter = mongodbAdapter(db, { transaction: false })({
-			database: {} as any,
-		} as any);
+	it.each([
+		["createdAt", "desc", { createdAt: -1 }],
+		["id", "asc", { _id: 1 }],
+	] as const)(
+		"sorts by %s before projecting and paginating",
+		async (field, direction, sort) => {
+			const aggregate = vi.fn((_pipeline: Record<string, unknown>[]) => ({
+				toArray: async () => [],
+			}));
+			const db = {
+				collection: () => ({ aggregate, createIndex: async () => "" }),
+			} as unknown as Db;
+			const adapter = mongodbAdapter(db, { transaction: false })({});
 
-		await adapter.findMany({
-			model: "user",
-			select: ["name"],
-			sortBy: { field: "createdAt", direction: "desc" },
-		});
+			await adapter.findMany({
+				model: "user",
+				select: ["name"],
+				sortBy: { field, direction },
+				offset: 2,
+				limit: 5,
+			});
 
-		const sortIndex = pipeline.findIndex((stage) => "$sort" in stage);
-		const projectIndex = pipeline.findIndex((stage) => "$project" in stage);
-		expect(sortIndex).toBeGreaterThanOrEqual(0);
-		expect(projectIndex).toBeGreaterThanOrEqual(0);
-		expect(sortIndex).toBeLessThan(projectIndex);
-	});
+			expect(aggregate.mock.calls[0]?.[0].slice(-4)).toEqual([
+				{ $sort: sort },
+				{ $project: { name: 1 } },
+				{ $skip: 2 },
+				{ $limit: 5 },
+			]);
+		},
+	);
 });
