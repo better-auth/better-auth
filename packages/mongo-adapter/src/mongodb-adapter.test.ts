@@ -1255,3 +1255,33 @@ describe("field-level indexes", () => {
 		expect(errorLog).not.toHaveBeenCalled();
 	});
 });
+
+describe("findMany pipeline order", () => {
+	it("sorts before projecting so a sort field outside select still orders the rows", async () => {
+		const pipeline: any[] = [];
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: vi.fn((stages: any[]) => {
+					pipeline.push(...stages);
+					return { toArray: vi.fn(async () => []) };
+				}),
+				createIndex: vi.fn(async () => ""),
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			database: {} as any,
+		} as any);
+
+		await adapter.findMany({
+			model: "user",
+			select: ["name"],
+			sortBy: { field: "createdAt", direction: "desc" },
+		});
+
+		const sortIndex = pipeline.findIndex((stage) => "$sort" in stage);
+		const projectIndex = pipeline.findIndex((stage) => "$project" in stage);
+		expect(sortIndex).toBeGreaterThanOrEqual(0);
+		expect(projectIndex).toBeGreaterThanOrEqual(0);
+		expect(sortIndex).toBeLessThan(projectIndex);
+	});
+});
