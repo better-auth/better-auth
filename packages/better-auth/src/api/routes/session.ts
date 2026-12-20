@@ -21,10 +21,28 @@ import {
 } from "../../cookies";
 import { getSessionQuerySchema } from "../../cookies/session-store";
 import { parseSessionOutput, parseUserOutput } from "../../db";
+import { isEndedSession } from "../../db/ended-session";
 import type { Prettify, Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import { isAPIError } from "../../utils/is-api-error";
 import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
+
+/**
+ * Expires the session cookies of a request whose session is gone, unless that
+ * session is one its own browser ended, as `/sign-out` and
+ * `/admin/stop-impersonating` do. Such a request is late: the browser holds a
+ * different session by now, and a `Set-Cookie` expiry cannot tell the two apart
+ * because it names the cookie, not the token it held.
+ */
+async function deleteSessionCookieUnlessEnded(
+	ctx: GenericEndpointContext,
+	token: string,
+) {
+	if (await isEndedSession(ctx, token)) {
+		return;
+	}
+	deleteSessionCookie(ctx);
+}
 
 export const getSession = <Option extends BetterAuthOptions>() =>
 	createAuthEndpoint(
@@ -291,7 +309,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 				const session =
 					await ctx.context.internalAdapter.findSession(sessionCookieToken);
 				if (!session || session.session.expiresAt < new Date()) {
-					deleteSessionCookie(ctx);
+					await deleteSessionCookieUnlessEnded(ctx, sessionCookieToken);
 					if (session) {
 						/**
 						 * if session expired clean up the session
@@ -381,7 +399,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						/**
 						 * Handle case where session update fails (e.g., concurrent deletion)
 						 */
-						deleteSessionCookie(ctx);
+						await deleteSessionCookieUnlessEnded(ctx, sessionCookieToken);
 						throw APIError.from(
 							"UNAUTHORIZED",
 							BASE_ERROR_CODES.FAILED_TO_GET_SESSION,
