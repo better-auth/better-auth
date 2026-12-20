@@ -11,10 +11,13 @@ export function filterOutputFields<T extends Record<string, unknown> | null>(
 	if (!data || !additionalFields) {
 		return data;
 	}
-	const returnFiltered = Object.entries(additionalFields)
-		.filter(([, { returned }]) => returned === false)
-		.map(([key]) => key);
-	return Object.entries(structuredClone(data))
-		.filter(([key]) => !returnFiltered.includes(key))
-		.reduce((acc, [key, value]) => ({ ...acc, [key]: value }), {} as T);
+	// Deleting from the clone keeps every other key, in order, without
+	// copying the object once per key.
+	const filtered: Record<string, unknown> = structuredClone(data);
+	for (const key in additionalFields) {
+		if (additionalFields[key]?.returned === false) {
+			delete filtered[key];
+		}
+	}
+	return filtered as T;
 }
