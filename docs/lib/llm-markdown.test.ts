@@ -7,11 +7,17 @@ import { GET as docsFull } from "@/app/docs/llms-full.txt/route";
 import { GET as rootFull } from "@/app/llms-full.txt/route";
 import { installGroupId, processedMarkdownOptions } from "./llm-markdown";
 
-it("renders package commands inside steps as fenced shell blocks", async () => {
+async function renderMarkdown(input: string) {
 	const processor = remark()
 		.use(remarkMdx)
 		.use(remarkNpm, { persist: { id: installGroupId } })
 		.use(remarkLLMs, { ...processedMarkdownOptions, _data: true });
+	const file = { data: { markdown: "" } };
+	await processor.run(processor.parse(input), file);
+	return file.data.markdown;
+}
+
+it("renders package commands inside steps as fenced shell blocks", async () => {
 	const input = [
 		"<Steps>",
 		"  <Step>",
@@ -23,14 +29,37 @@ it("renders package commands inside steps as fenced shell blocks", async () => {
 		"  </Step>",
 		"</Steps>",
 	].join("\n");
-	const file = { data: { markdown: "" } };
-	await processor.run(processor.parse(input), file);
-
-	const { markdown } = file.data;
+	const markdown = await renderMarkdown(input);
 	expect(markdown).toContain("### Install");
 	expect(markdown).not.toContain("<CodeBlockTab");
 	expect(markdown).toMatch(/^```bash\nnpm install better-auth\n```$/m);
 	expect(markdown.match(/^```bash$/gm)).toHaveLength(4);
+});
+
+it("keeps step and tab labels around nested install commands", async () => {
+	const markdown = await renderMarkdown(
+		[
+			'<Step title="Set up the schema">',
+			"  <Tabs>",
+			'    <Tab value="migrate">',
+			"      ```package-install",
+			"      npx auth migrate",
+			"      ```",
+			"    </Tab>",
+			"  </Tabs>",
+			"</Step>",
+		].join("\n"),
+	);
+	expect(markdown).toContain("### Set up the schema");
+	expect(markdown).toContain("### migrate");
+	expect(markdown).toMatch(/^```bash\nnpx auth migrate\n```$/m);
+});
+
+it("leaves unrelated tabs intact", async () => {
+	const markdown = await renderMarkdown(
+		'<Tabs>\n  <Tab value="React">\n    Example\n  </Tab>\n</Tabs>',
+	);
+	expect(markdown).toContain('<Tab value="React">');
 });
 
 it.each([
@@ -43,5 +72,6 @@ it.each([
 	const body = await response.text();
 	expect(body).toContain(path);
 	expect(body).toContain("https://better-auth.com/docs/llms.txt");
+	expect(body).toContain("https://better-auth.com/llms.txt");
 	expect(body).toContain("https://mcp.better-auth.com/mcp");
 });
