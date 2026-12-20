@@ -7,6 +7,7 @@ import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import { defaultKeyHasher } from "../";
 import {
+	credentialGuard,
 	deleteApiKey,
 	getApiKey,
 	migrateDoubleStringifiedMetadata,
@@ -47,7 +48,7 @@ export async function validateApiKey({
 		: await defaultKeyHasher(key);
 	const apiKey = await getApiKey(ctx, hashedKey, lookupOpts);
 
-	if (!apiKey) {
+	if (!apiKey || apiKey.key !== hashedKey) {
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
 	}
 
@@ -82,31 +83,14 @@ export async function validateApiKey({
 		const now = Date.now();
 		const expiresAt = new Date(apiKey.expiresAt).getTime();
 		if (now > expiresAt) {
-			const deleteExpiredKey = async () => {
-				if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
-					await deleteApiKey(ctx, apiKey, opts);
-					await ctx.context.adapter.delete({
-						model: API_KEY_TABLE_NAME,
-						where: [{ field: "id", value: apiKey.id }],
-					});
-				} else if (opts.storage === "secondary-storage") {
-					await deleteApiKey(ctx, apiKey, opts);
-				} else {
-					await ctx.context.adapter.delete({
-						model: API_KEY_TABLE_NAME,
-						where: [{ field: "id", value: apiKey.id }],
-					});
-				}
-			};
-
 			if (opts.deferUpdates) {
 				ctx.context.runInBackground(
-					deleteExpiredKey().catch((error) => {
+					deleteApiKey(ctx, apiKey, opts).catch((error) => {
 						ctx.context.logger.error("Deferred update failed:", error);
 					}),
 				);
 			} else {
-				await deleteExpiredKey();
+				await deleteApiKey(ctx, apiKey, opts);
 			}
 
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
@@ -132,31 +116,14 @@ export async function validateApiKey({
 
 	// A non-refillable key that is already exhausted is removed and rejected.
 	if (apiKey.remaining === 0 && apiKey.refillAmount === null) {
-		const deleteExhaustedKey = async () => {
-			if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
-				await deleteApiKey(ctx, apiKey, opts);
-				await ctx.context.adapter.delete({
-					model: API_KEY_TABLE_NAME,
-					where: [{ field: "id", value: apiKey.id }],
-				});
-			} else if (opts.storage === "secondary-storage") {
-				await deleteApiKey(ctx, apiKey, opts);
-			} else {
-				await ctx.context.adapter.delete({
-					model: API_KEY_TABLE_NAME,
-					where: [{ field: "id", value: apiKey.id }],
-				});
-			}
-		};
-
 		if (opts.deferUpdates) {
 			ctx.context.runInBackground(
-				deleteExhaustedKey().catch((error) => {
+				deleteApiKey(ctx, apiKey, opts).catch((error) => {
 					ctx.context.logger.error("Deferred update failed:", error);
 				}),
 			);
 		} else {
-			await deleteExhaustedKey();
+			await deleteApiKey(ctx, apiKey, opts);
 		}
 
 		throw APIError.from("TOO_MANY_REQUESTS", ERROR_CODES.USAGE_EXCEEDED);
@@ -192,26 +159,23 @@ async function claimUsageInDatabase({
 	opts: PredefinedApiKeyOptions;
 	hashedKey: string;
 }): Promise<ApiKey> {
-	let row: ApiKey = apiKey;
-
-	if (apiKey.remaining !== null) {
-		row = await consumeRemaining(ctx, apiKey);
-	}
-
-	row = await consumeRateLimit(ctx, row, opts);
+	const row =
+		apiKey.remaining === null ? apiKey : await consumeRemaining(ctx, apiKey);
+	await consumeRateLimit(ctx, row, opts);
 
 	// A final `updatedAt` stamp returns the fully consolidated row, reflecting
 	// every guarded counter write applied above.
-	const finalRow = await ctx.context.adapter.update<ApiKey>({
+	const finalRow = await ctx.context.adapter.incrementOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
-		where: [{ field: "id", value: row.id }],
-		update: { updatedAt: new Date() },
+		where: credentialGuard(apiKey),
+		increment: {},
+		set: { updatedAt: new Date() },
 	});
 
 	// A null result means the row was deleted concurrently (for example the key
 	// was revoked). Do not fall back to the in-memory row and re-cache a key
 	// whose authoritative record is gone.
-	if (!finalRow) {
+	if (!finalRow || finalRow.key !== hashedKey) {
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
 	}
 
@@ -244,7 +208,7 @@ async function consumeRemaining(
 			const refilled = await ctx.context.adapter.incrementOne<ApiKey>({
 				model: API_KEY_TABLE_NAME,
 				where: [
-					{ field: "id", value: apiKey.id },
+					...credentialGuard(apiKey),
 					{ field: "lastRefillAt", value: apiKey.lastRefillAt },
 				],
 				increment: {},
@@ -261,7 +225,7 @@ async function consumeRemaining(
 	const decremented = await ctx.context.adapter.incrementOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
 		where: [
-			{ field: "id", value: apiKey.id },
+			...credentialGuard(apiKey),
 			{ field: "remaining", operator: "gt", value: 0 },
 		],
 		increment: { remaining: -1 },
@@ -301,10 +265,11 @@ async function consumeRateLimit(
 		if (decision.lastRequest === null) {
 			return apiKey;
 		}
-		const updated = await ctx.context.adapter.update<ApiKey>({
+		const updated = await ctx.context.adapter.incrementOne<ApiKey>({
 			model: API_KEY_TABLE_NAME,
-			where: [{ field: "id", value: apiKey.id }],
-			update: { lastRequest: decision.lastRequest },
+			where: credentialGuard(apiKey),
+			increment: {},
+			set: { lastRequest: decision.lastRequest },
 		});
 		return updated ?? apiKey;
 	}
@@ -313,7 +278,7 @@ async function consumeRateLimit(
 		const incremented = await ctx.context.adapter.incrementOne<ApiKey>({
 			model: API_KEY_TABLE_NAME,
 			where: [
-				{ field: "id", value: apiKey.id },
+				...credentialGuard(apiKey),
 				{
 					field: "lastRequest",
 					operator: "gt",
@@ -335,7 +300,7 @@ async function consumeRateLimit(
 		// write. Re-evaluate against the freshest row to apply the right guard.
 		const fresh = await ctx.context.adapter.findOne<ApiKey>({
 			model: API_KEY_TABLE_NAME,
-			where: [{ field: "id", value: apiKey.id }],
+			where: credentialGuard(apiKey),
 		});
 		if (!fresh) {
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
@@ -356,7 +321,7 @@ async function consumeRateLimit(
 
 	const started = await ctx.context.adapter.incrementOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
-		where: [{ field: "id", value: apiKey.id }, windowGuard],
+		where: [...credentialGuard(apiKey), windowGuard],
 		increment: {},
 		set: { requestCount: 1, lastRequest: decision.now },
 	});
@@ -367,7 +332,7 @@ async function consumeRateLimit(
 	// request consumes an increment slot instead of resetting the count.
 	const fresh = await ctx.context.adapter.findOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
-		where: [{ field: "id", value: apiKey.id }],
+		where: credentialGuard(apiKey),
 	});
 	if (!fresh) {
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);

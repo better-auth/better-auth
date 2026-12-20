@@ -3503,6 +3503,53 @@ describe("api-key", async () => {
 			expect(dbKey?.name).toBe("Updated Name");
 		});
 
+		/** @see https://www.sqlite.org/autoinc.html */
+		it("preserves a replacement key when a delayed delete reads a reused ID", async () => {
+			const { auth, signInWithTestUser } = await getTestInstance({
+				advanced: { database: { generateId: "serial" } },
+				plugins: [
+					apiKey({
+						storage: "secondary-storage",
+						customStorage: fallbackStorage,
+						fallbackToDatabase: true,
+					}),
+				],
+			});
+			const { headers } = await signInWithTestUser();
+			const original = await auth.api.createApiKey({ headers, body: {} });
+			const byId = `api-key:by-id:${original.id}`;
+			const snapshot = store.get(byId);
+			expect(snapshot).toBeDefined();
+			const request = { headers, body: { keyId: original.id } };
+			await auth.api.deleteApiKey(request);
+			const replacement = await auth.api.createApiKey({
+				body: { userId: "2" },
+			});
+			expect(replacement.id).toBe(original.id);
+			expect(replacement.referenceId).not.toBe(original.referenceId);
+
+			// The first lookup finishes after a second request has replaced the key.
+			const read = vi.spyOn(fallbackStorage, "get");
+			read.mockReturnValueOnce(snapshot);
+			await auth.api.deleteApiKey(request);
+			const cached = JSON.parse(store.get(byId) ?? "null");
+			expect.soft(cached?.referenceId).toBe(replacement.referenceId);
+
+			read.mockReturnValueOnce(snapshot);
+			const verified = await auth.api.verifyApiKey({
+				body: { key: original.key },
+			});
+			expect.soft(verified.error?.code).toBe(ERROR_CODES.INVALID_API_KEY.code);
+
+			const { adapter } = await auth.$context;
+			const row = await adapter.findOne<ApiKey>({
+				model: "apikey",
+				where: [{ field: "id", value: original.id }],
+			});
+			expect(row?.referenceId).toBe(replacement.referenceId);
+			expect(row?.requestCount).toBe(0);
+		});
+
 		it("should delete from both database and secondary storage when fallbackToDatabase is true", async () => {
 			const { headers } = await signInWithTestUser();
 			const { data: createdKey } = await client.apiKey.create(
