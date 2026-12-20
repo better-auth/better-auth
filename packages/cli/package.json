@@ -57,7 +57,7 @@
   },
   "dependencies": {
     "@babel/core": "^7.29.7",
-    "@babel/preset-react": "^7.28.5",
+    "@babel/preset-react": "^8.1.5",
     "@babel/preset-typescript": "^7.28.5",
     "@better-auth/core": "workspace:*",
     "@better-auth/telemetry": "workspace:*",
