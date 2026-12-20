@@ -6,6 +6,8 @@ import {
 	DummyDriver,
 	MssqlAdapter,
 	MssqlQueryCompiler,
+	MysqlAdapter,
+	MysqlQueryCompiler,
 	PostgresAdapter,
 	PostgresQueryCompiler,
 } from "kysely";
@@ -969,6 +971,25 @@ describe("get-migration: configured PostgreSQL schema", () => {
 
 		expect(toBeCreated.map(({ table }) => table)).toContain("user");
 	});
+});
+
+it("creates MySQL date columns with millisecond precision beyond 2038", async () => {
+	const dialect: Dialect = {
+		createAdapter: () => new MysqlAdapter(),
+		createDriver: () => new DummyDriver(),
+		createIntrospector: () => ({
+			getSchemas: async () => [],
+			getTables: async () => [],
+			getMetadata: async () => ({ tables: [] }),
+		}),
+		createQueryCompiler: () => new MysqlQueryCompiler(),
+	};
+	const { compileMigrations } = await getMigrations({
+		database: { dialect, type: "mysql" },
+	});
+	const sql = await compileMigrations();
+	expect(sql).toContain("`expiresAt` datetime(3)");
+	expect(sql).toContain("`createdAt` datetime(3) default CURRENT_TIMESTAMP(3)");
 });
 
 /**
