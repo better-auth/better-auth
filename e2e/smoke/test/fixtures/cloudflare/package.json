@@ -13,7 +13,7 @@
   "devDependencies": {
     "kysely-029": "npm:kysely@0.29.6",
     "vitest": "catalog:vitest",
-    "wrangler": "4.123.0"
+    "wrangler": "4.173.1"
   },
   "scripts": {
     "check": "wrangler types --check --env-interface CloudflareBindings && tsc && wrangler build",
