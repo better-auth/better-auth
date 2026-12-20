@@ -1,6 +1,6 @@
 import type { JWTVerifyOptions } from "jose";
-import { jwtVerify } from "jose";
 import type { GenericEndpointContext } from "../types";
+import { verifyJwtWithRefresh } from "./jwks";
 import type {
 	OAuthIdTokenConfig,
 	OAuthProvider,
@@ -90,7 +90,7 @@ export async function verifyIdToken(
 	}
 	// `kid` is optional in JWS: a JWKS resolver can still select a key by algorithm, so
 	// key selection is left to config.jwks.
-	const verified = await jwtVerify(
+	const verified = await verifyJwtWithRefresh(
 		token,
 		config.jwks,
 		getIdTokenVerifyOptions(config),
