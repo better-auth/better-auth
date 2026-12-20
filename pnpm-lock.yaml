@@ -1001,8 +1001,8 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/better-auth
       hono:
-        specifier: 4.13.19
-        version: 4.13.19
+        specifier: 5.0.3
+        version: 5.0.3
       react:
         specifier: catalog:react19
         version: 19.3.1
@@ -1099,8 +1099,8 @@ importers:
         specifier: workspace:*
         version: link:../../../../../packages/better-auth
       hono:
-        specifier: ^4.13.19
-        version: 4.13.19
+        specifier: ^5.0.3
+        version: 5.0.3
     devDependencies:
       kysely-029:
         specifier: npm:kysely@0.29.6
@@ -1153,13 +1153,13 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: ^2.1.11
-        version: 2.1.11(hono@4.13.19)
+        version: 2.1.11(hono@5.0.3)
       better-auth:
         specifier: workspace:*
         version: link:../../../../../packages/better-auth
       hono:
-        specifier: ^4.13.19
-        version: 4.13.19
+        specifier: ^5.0.3
+        version: 5.0.3
 
   e2e/smoke/test/fixtures/tsconfig-composite-client:
     dependencies:
@@ -10860,6 +10860,10 @@ packages:
     resolution: {integrity: sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA==}
     engines: {node: '>=16.9.0'}
 
+  hono@5.0.3:
+    resolution: {integrity: sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw==}
+    engines: {node: '>=22.12.0'}
+
   hookable@5.5.3:
     resolution: {integrity: sha512-Yc+BQe8SvoXH1643Qez1zqLRmbA5rCL+sSmk6TVos0LWVfNIB7PGncdlId77WzLGSIB5KaWgTaNTs2lNVEI6VQ==}
 
@@ -17965,6 +17969,10 @@ snapshots:
   '@hono/node-server@2.1.11(hono@4.13.19)':
     dependencies:
       hono: 4.13.19
+
+  '@hono/node-server@2.1.11(hono@5.0.3)':
+    dependencies:
+      hono: 5.0.3
 
   '@hookform/resolvers@5.4.0(react-hook-form@7.79.0(react@19.3.1))(zod@4.6.7)':
     dependencies:
@@ -25735,6 +25743,8 @@ snapshots:
   highlight.js@11.11.1: {}
 
   hono@4.13.19: {}
+
+  hono@5.0.3: {}
 
   hookable@5.5.3: {}
 
