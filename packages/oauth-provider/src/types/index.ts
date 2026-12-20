@@ -1913,6 +1913,8 @@ export interface VerificationValue {
 	resource?: string[];
 	referenceId?: string;
 	authTime?: number;
+	consentId?: string;
+	consentUpdatedAt?: string;
 }
 
 /**

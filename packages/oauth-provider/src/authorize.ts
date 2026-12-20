@@ -26,6 +26,7 @@ import {
 import { getSupportedClaims } from "./standard-claims";
 import type {
 	OAuthAuthorizationQuery,
+	OAuthConsent,
 	OAuthOptions,
 	Scope,
 	VerificationValue,
@@ -40,6 +41,7 @@ import {
 	getJwtPlugin,
 	isPKCERequired,
 	isRedirectUriTransportAllowed,
+	normalizeTimestampValue,
 	parsePrompt,
 	storeToken,
 	toResourceList,
@@ -1037,6 +1039,7 @@ export async function authorizeEndpoint(
 		authTime: new Date(session.session.createdAt).getTime(),
 		referenceId,
 		resource: requestedResources,
+		consent,
 	});
 }
 
@@ -1068,6 +1071,7 @@ async function redirectWithAuthorizationCode(
 		authTime: number;
 		referenceId?: string;
 		resource?: string[];
+		consent?: Pick<OAuthConsent<Scope[]>, "id" | "updatedAt">;
 	},
 ) {
 	const code = generateRandomString(32, "a-z", "A-Z", "0-9");
@@ -1086,6 +1090,10 @@ async function redirectWithAuthorizationCode(
 			referenceId: verificationValue.referenceId,
 			authTime: verificationValue.authTime,
 			resource: verificationValue.resource,
+			consentId: verificationValue.consent?.id,
+			consentUpdatedAt: normalizeTimestampValue(
+				verificationValue.consent?.updatedAt,
+			)?.toISOString(),
 		} satisfies VerificationValue),
 	};
 	const stored = await ctx.context.internalAdapter.createVerificationValue({

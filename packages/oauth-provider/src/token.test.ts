@@ -33,6 +33,7 @@ import { oauthProvider } from "./oauth";
 import { confirmationTokenType, getOAuthProviderApi } from "./token";
 import type {
 	Confirmation,
+	OAuthConsent,
 	OAuthOptions,
 	Scope,
 	VerificationValue,
@@ -686,6 +687,76 @@ describe("oauth token - authorization_code", async () => {
 
 		const replay = await validateAuthCode({ code: code!, codeVerifier });
 		expect((replay.error as { error?: string } | null)?.error).toBe(
+			"invalid_grant",
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11318
+	 */
+	it("rejects a code whose authorizing consent was deleted", async () => {
+		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
+			throw Error("beforeAll not run properly");
+		}
+
+		const context = await auth.$context;
+		const session = await auth.api.getSession({ headers });
+		if (!session) throw new Error("test session unavailable");
+
+		const consent = (await context.adapter.create({
+			model: "oauthConsent",
+			data: {
+				clientId: oauthClient.client_id,
+				userId: session.user.id,
+				scopes: ["openid"],
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		})) as OAuthConsent<Scope[]>;
+
+		const mintCode = async () => {
+			const code = generateRandomString(32, "a-z", "A-Z", "0-9");
+			const codeVerifier = generateRandomString(43, "a-z", "A-Z", "0-9");
+			const digest = await crypto.subtle.digest(
+				"SHA-256",
+				new TextEncoder().encode(codeVerifier),
+			);
+			const now = Date.now();
+			await context.internalAdapter.createVerificationValue({
+				identifier: await storeToken("hashed", code, "authorization_code"),
+				value: JSON.stringify({
+					type: "authorization_code",
+					query: {
+						client_id: oauthClient!.client_id,
+						redirect_uri: redirectUri,
+						scope: "openid",
+						code_challenge: base64url.encode(new Uint8Array(digest)),
+						code_challenge_method: "S256",
+					},
+					userId: session.user.id,
+					sessionId: session.session.id,
+					authTime: now,
+					consentId: consent.id,
+					consentUpdatedAt: consent.updatedAt.toISOString(),
+				}),
+				expiresAt: new Date(now + 600_000),
+			});
+			return { code, codeVerifier };
+		};
+
+		const accepted = await mintCode();
+		const acceptedTokens = await validateAuthCode(accepted);
+		expect(acceptedTokens.data?.access_token).toBeDefined();
+
+		const pending = await mintCode();
+		await context.adapter.delete({
+			model: "oauthConsent",
+			where: [{ field: "id", value: consent.id }],
+		});
+
+		const rejected = await validateAuthCode(pending);
+		expect(rejected.data?.access_token).toBeUndefined();
+		expect((rejected.error as { error?: string } | null)?.error).toBe(
 			"invalid_grant",
 		);
 	});

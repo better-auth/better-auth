@@ -40,6 +40,7 @@ import type {
 	Confirmation,
 	OAuthAuthenticatedClient,
 	OAuthClientAuthenticationRequest,
+	OAuthConsent,
 	OAuthOptions,
 	OAuthProviderApi,
 	OAuthRefreshToken,
@@ -1579,6 +1580,23 @@ async function checkVerificationValue(
 	}
 	// Zod's passthrough adds index signature; the schema already validates the structure
 	const verificationValue = parsed.data as VerificationValue;
+
+	if (verificationValue.consentId) {
+		const consent = await ctx.context.adapter.findOne<OAuthConsent<Scope[]>>({
+			model: "oauthConsent",
+			where: [{ field: "id", value: verificationValue.consentId }],
+		});
+		const consentedAt = normalizeTimestampValue(consent?.updatedAt)?.getTime();
+		const boundAt = normalizeTimestampValue(
+			verificationValue.consentUpdatedAt,
+		)?.getTime();
+		if (!consent || consentedAt !== boundAt) {
+			throw new APIError("BAD_REQUEST", {
+				error_description: "consent no longer valid",
+				error: "invalid_grant",
+			});
+		}
+	}
 
 	if (verificationValue.query.client_id !== client_id) {
 		throw new APIError("BAD_REQUEST", {
