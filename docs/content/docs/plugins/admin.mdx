@@ -126,7 +126,7 @@ Allows an admin to list all users in the database.
      */
     searchField?: "email" | "name" = "name"
     /**
-     * The operator to use for the search. Can be `contains`, `starts_with` or `ends_with`. 
+     * The operator to use for the search. Can be `contains`, `starts_with` or `ends_with`. Matches the value as written. 
      */
     searchOperator?: "contains" | "starts_with" | "ends_with" = "contains"
     /**
@@ -163,7 +163,7 @@ Allows an admin to list all users in the database.
 
 #### Query Filtering
 
-The `listUsers` function supports various filter operators including `eq`, `contains`, `starts_with`, and `ends_with`.
+The `listUsers` function supports filter operators including `eq`, `contains`, `starts_with`, and `ends_with`. `contains`, `starts_with`, and `ends_with` match the search or filter value as written.
 
 #### Pagination
 

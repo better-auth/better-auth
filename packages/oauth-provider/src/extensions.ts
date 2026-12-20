@@ -259,10 +259,12 @@ export function getClientDiscoveries(
  *
  * @example
  * ```ts
+ * const extension = {
+ *   grants: { "urn:example:grant": async ({ provider }) => provider.issueTokens(...) },
+ * } satisfies OAuthProviderExtension;
+ *
  * init(ctx) {
- *   extendOAuthProvider(ctx, {
- *     grants: { "urn:example:grant": async ({ provider }) => provider.issueTokens(...) },
- *   });
+ *   extendOAuthProvider(ctx, extension);
  * }
  * ```
  */
@@ -322,8 +324,8 @@ function getExtensionTokenEndpointAuthMethods(
 /**
  * Confidential and extension client-authentication methods the provider
  * supports. Pass `includeNone` to prepend `"none"` for the token endpoint and
- * DCR, where public clients are allowed; the introspection and revocation
- * endpoints, which never accept public clients, omit it (the default).
+ * DCR, where public clients are allowed. The introspection endpoint, which
+ * never accepts public clients, omits it (the default).
  */
 export function getSupportedAuthMethods(
 	opts: OAuthOptions<Scope[]>,

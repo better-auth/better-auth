@@ -1,5 +1,23 @@
 # @better-auth/drizzle-adapter
 
+## 1.7.31
+
+### Patch Changes
+
+- [#12935](https://github.com/better-auth/better-auth/pull/12935) [`78879e3`](https://github.com/better-auth/better-auth/commit/78879e39c23a93f0923ff1ebd6096425dbb6ab73) Thanks [@bhupendpatil](https://github.com/bhupendpatil)! - `contains`, `starts_with` and `ends_with` filters now match `%`, `_` and `\` literally in the Kysely adapter, the Drizzle adapter, and the Prisma adapter on PostgreSQL and MySQL, instead of treating them as SQL `LIKE` wildcards. For example, an admin user search for `a_b` no longer also matches `axb`. On MSSQL, the Kysely adapter also matches `[` literally.
+
+  The shared adapter test suite now asserts that these operators match LIKE wildcards literally. Prisma on SQLite cannot match them literally, because SQLite has no default LIKE escape character and Prisma cannot add an `ESCAPE` clause.
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12940](https://github.com/better-auth/better-auth/pull/12940) [`35df753`](https://github.com/better-auth/better-auth/commit/35df7535de4064fa7b5a116eacd08aa97a41fb28) Thanks [@elango5292](https://github.com/elango5292)! - The `relations-v2` Drizzle adapter no longer throws `Unexpected 'undefined' in filter value` on drizzle-orm 1.0.0-rc.5 and later when a joined `findMany` has no `where`, such as listing an organization's members or invitations. The query now returns the rows unfiltered.
+
 ## 1.7.27
 
 ## 1.7.26

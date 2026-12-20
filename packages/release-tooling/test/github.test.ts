@@ -43,6 +43,18 @@ function createFetch(): typeof fetch {
 						deletions: 0,
 						patch: "+export const refresh = true;",
 					},
+					{
+						filename: ".changeset/old-fix.md",
+						status: "removed",
+						additions: 0,
+						deletions: 5,
+					},
+					{
+						filename: ".changeset/new-fix.md",
+						status: "added",
+						additions: 5,
+						deletions: 0,
+					},
 				]);
 			}
 			return jsonResponse(
@@ -149,7 +161,10 @@ describe("GitHubReader", () => {
 			changedFiles: [
 				"packages/better-auth/src/session.ts",
 				"packages/core/src/session.ts",
+				".changeset/old-fix.md",
+				".changeset/new-fix.md",
 			],
+			addedFiles: [".changeset/new-fix.md"],
 			diff: [
 				"packages/better-auth/src/session.ts (modified, +1/-1)",
 				"-oldSession();",
@@ -157,6 +172,10 @@ describe("GitHubReader", () => {
 				"",
 				"packages/core/src/session.ts (modified, +1/-0)",
 				"+export const refresh = true;",
+				"",
+				".changeset/old-fix.md (removed, +0/-5)",
+				"",
+				".changeset/new-fix.md (added, +5/-0)",
 			].join("\n"),
 		});
 	});

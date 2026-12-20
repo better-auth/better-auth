@@ -654,7 +654,13 @@ export async function authorizeEndpoint(
 	if (!isValidRedirectUri) {
 		return handleRedirect(
 			ctx,
-			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
+			getErrorURL(
+				ctx,
+				"invalid_redirect",
+				query.redirect_uri
+					? "invalid redirect uri"
+					: "redirect_uri is required",
+			),
 		);
 	}
 	// Check for invalid scopes if requested from query
@@ -1082,10 +1088,23 @@ async function redirectWithAuthorizationCode(
 			resource: verificationValue.resource,
 		} satisfies VerificationValue),
 	};
-	await ctx.context.internalAdapter.createVerificationValue({
+	const stored = await ctx.context.internalAdapter.createVerificationValue({
 		...data,
 		createdAt: new Date(iat * 1000),
 	});
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				verificationValue.query.redirect_uri,
+				"server_error",
+				"unable to issue an authorization code",
+				verificationValue.query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
 
 	const redirectUriWithCode = new URL(verificationValue.query.redirect_uri);
 	redirectUriWithCode.searchParams.set("code", code);

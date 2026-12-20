@@ -25,8 +25,9 @@ import type {
 } from "kysely";
 import { sql } from "kysely";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveIn,
 	insensitiveNe,
 	insensitiveNotIn,
@@ -146,12 +147,12 @@ export const kyselyAdapter = (
 			// filters also pass arrays and must keep their list shape.
 			const encodeJSONArrays = (
 				modelKey: string,
-				values: Record<string, any>,
-			): Record<string, any> => {
+				values: Record<string, unknown>,
+			): Record<string, unknown> => {
 				if (config?.type !== "postgres") return values;
 				const fields = schema[getDefaultModelName(modelKey)]?.fields;
 				if (!fields) return values;
-				let encoded: Record<string, any> | undefined;
+				let encoded: Record<string, unknown> | undefined;
 				for (const [field, attributes] of Object.entries(fields)) {
 					if (attributes.type !== "json") continue;
 					const column = getFieldName({ model: modelKey, field });
@@ -384,25 +385,26 @@ export const kyselyAdapter = (
 							return eb(f, "not in", Array.isArray(value) ? value : [value]);
 						}
 
-						if (operator === "contains") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}%`, config?.type);
-							}
-							return eb(f, "like", `%${value}%`);
-						}
-
-						if (operator === "starts_with") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `${value}%`, config?.type);
-							}
-							return eb(f, "like", `${value}%`);
-						}
-
-						if (operator === "ends_with") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}`, config?.type);
-							}
-							return eb(f, "like", `%${value}`);
+						if (
+							operator === "contains" ||
+							operator === "starts_with" ||
+							operator === "ends_with"
+						) {
+							const literal = escapeLikePattern(value, config?.type);
+							const pattern =
+								operator === "contains"
+									? `%${literal}%`
+									: operator === "starts_with"
+										? `${literal}%`
+										: `%${literal}`;
+							return escapedLike(
+								f,
+								pattern,
+								config?.type,
+								isInsensitive && typeof value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 
 						if (operator === "eq") {
@@ -805,7 +807,7 @@ export const kyselyAdapter = (
 
 					let query = db
 						.updateTable(model)
-						.set(encodeJSONArrays(modelKey, values as Record<string, any>));
+						.set(encodeJSONArrays(modelKey, values as Record<string, unknown>));
 					if (and) {
 						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
 					}
@@ -813,7 +815,7 @@ export const kyselyAdapter = (
 						query = query.where((eb) => eb.or(or.map((expr) => expr(eb))));
 					}
 					return await withReturning(
-						values as any,
+						values as Record<string, unknown>,
 						query,
 						model,
 						modelKey,
@@ -824,7 +826,7 @@ export const kyselyAdapter = (
 					const { and, or } = convertWhereClause(model, modelKey, where);
 					let query = db
 						.updateTable(model)
-						.set(encodeJSONArrays(modelKey, values) as any);
+						.set(encodeJSONArrays(modelKey, values));
 					if (and) {
 						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
 					}
