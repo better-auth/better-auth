@@ -2139,6 +2139,32 @@ describe("JSON field support in CLI generators", () => {
 	});
 });
 
+describe("Prisma string defaultValue serialization", () => {
+	it("escapes quotes and backslashes so the generated schema stays valid", async () => {
+		const schema = await generatePrismaSchema({
+			file: "test.prisma",
+			adapter: {
+				id: "prisma",
+				options: {},
+			} as any,
+			options: {
+				database: {} as any,
+				user: {
+					additionalFields: {
+						greeting: {
+							type: "string",
+							defaultValue: 'say "hi"\\done',
+						},
+					},
+				},
+			} as BetterAuthOptions,
+		});
+
+		expect(schema.code).toContain(String.raw`@default("say \"hi\"\\done")`);
+		expect(schema.code).not.toContain(String.raw`@default("say "hi"\done")`);
+	});
+});
+
 describe("Enum field support in Drizzle schemas", () => {
 	it("should generate Drizzle schema with enum fields for PostgreSQL", async () => {
 		const schema = await generateDrizzleSchema({
