@@ -8,7 +8,7 @@ import {
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { sessionMiddleware } from "../../api";
+import { findSessionForRequest, sessionMiddleware } from "../../api";
 import { setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import type { Session, User } from "../../types";
@@ -197,22 +197,28 @@ export const oneTimeToken = (options?: OneTimeTokenOptions | undefined) => {
 							message: "Invalid token",
 						});
 					}
-					const session = await c.context.internalAdapter.findSession(
+					const result = await findSessionForRequest(
+						c,
 						verificationValue.value,
 					);
-					if (!session) {
+					if (result.status === "missing") {
 						throw c.error("BAD_REQUEST", {
 							message: "Session not found",
 						});
 					}
-					if (!opts?.disableSetSessionCookie) {
-						await setSessionCookie(c, session);
-					}
-
-					if (session.session.expiresAt < new Date()) {
+					if (result.status === "expired") {
 						throw c.error("BAD_REQUEST", {
 							message: "Session expired",
 						});
+					}
+					if (result.status === "rejected") {
+						throw c.error("BAD_REQUEST", {
+							message: "Invalid token",
+						});
+					}
+					const session = { session: result.session, user: result.user };
+					if (!opts?.disableSetSessionCookie) {
+						await setSessionCookie(c, session);
 					}
 
 					return c.json(session);

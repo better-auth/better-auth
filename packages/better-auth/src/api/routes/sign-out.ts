@@ -1,6 +1,9 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { deleteSessionCookie } from "../../cookies";
+import { isAPIError } from "../../utils/is-api-error";
+import { checkSessionForRequest } from "../session-for-request";
 
 const signOutBodySchema = z
 	.object({
@@ -79,18 +82,45 @@ export const signOut = createAuthEndpoint(
 			ctx.context.authCookies.sessionToken.name,
 			ctx.context.secret,
 		);
-		let currentSession: Awaited<
+		// With a plugin that checks sessions per request, a session that could
+		// not be read or checked might belong to another device. Sign-out then
+		// fails without changing anything, so the user can retry. Without such
+		// a plugin, a failed read still deletes the session and clears cookies.
+		const checksSessions = (ctx.context.options.plugins ?? []).some(
+			(plugin) => plugin.validateSession,
+		);
+		const failedToCheck = (e: unknown) => {
+			if (isAPIError(e)) return e;
+			return APIError.from(
+				"INTERNAL_SERVER_ERROR",
+				BASE_ERROR_CODES.FAILED_TO_GET_SESSION,
+				{ cause: e },
+			);
+		};
+		let storedSession: Awaited<
 			ReturnType<typeof ctx.context.internalAdapter.findSession>
-		> | null = null;
+		> = null;
 		if (sessionCookieToken) {
 			try {
-				currentSession =
+				storedSession =
 					await ctx.context.internalAdapter.findSession(sessionCookieToken);
 			} catch (e) {
 				ctx.context.logger.error("Failed to read session from database", e);
+				if (checksSessions) throw failedToCheck(e);
 			}
 		}
-		if (sessionCookieToken) {
+		// A session that a plugin rejects, such as one presented without its
+		// device-bound cookie, only signs this browser out: its cookies are
+		// cleared but the session itself is kept.
+		const { status } = await checkSessionForRequest(ctx, storedSession).catch(
+			(e) => {
+				ctx.context.logger.error("Failed to validate session", e);
+				throw failedToCheck(e);
+			},
+		);
+		const keepSession = status === "rejected";
+		const currentSession = keepSession ? null : storedSession;
+		if (!keepSession && sessionCookieToken) {
 			try {
 				await ctx.context.internalAdapter.deleteSession(sessionCookieToken);
 			} catch (e) {

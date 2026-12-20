@@ -422,6 +422,66 @@ const myPlugin = () => {
 }
 ```
 
+### Validate sessions
+
+`validateSession` lets your plugin decide whether a session that Better Auth has found may authenticate the current request. For example, the plugin can require proof that the session is still on the device that signed in, or end every session created before a cutoff. Better Auth calls it every time it turns a session token sent with the request into the request's session:
+
+* `/get-session` and `auth.api.getSession`, including when the session comes from the cookie cache.
+* Every endpoint that requires a session, such as `/list-sessions` or `/update-user`.
+* Switching to, listing, or revoking stored sessions with the multi-session plugin, ending an impersonation with the admin plugin, redeeming a one-time token, and continuing an authorization request of the OAuth provider plugin after sign-in.
+* Signing out. A rejected session only clears that browser's cookies and is not deleted.
+
+It is not the expiry check. Better Auth checks expiry separately, and `ctx.context.session` is not yet set when the function runs.
+
+Return `true` to accept the session. Any other result treats the request as signed out:
+
+* Better Auth does not refresh the session or re-issue its cookies.
+* The session itself is not deleted.
+
+If the function throws, the lookup fails: `/get-session` responds with an error, and endpoints that require a session reject the request. Signing out also responds with an error and changes nothing, so the user can retry. While any plugin sets `validateSession`, sign-out does the same when the session cannot be read, since it cannot tell whether a plugin would reject that session.
+
+```ts title="plugin.ts"
+import type { BetterAuthPlugin } from "better-auth";
+
+// Sessions created before this moment are treated as signed out.
+const cutoff = new Date("2026-11-01T00:00:00Z");
+
+const myPlugin = () => {
+    return {
+        id: "my-plugin",
+        validateSession: async ({ session }) => {
+            return session.createdAt >= cutoff;
+        },
+    } satisfies BetterAuthPlugin
+}
+```
+
+The function runs on every session lookup. Keep it fast, and read from storage only when the session itself cannot answer. Keep these limits in mind:
+
+* Fields marked `returned: false` may be missing from the session and user it receives. A field that the check depends on must be returned.
+* It does not run for a session that a plugin places on `ctx.context.session` itself.
+* `getSessionCookie` and `getCookieCache` only read cookies and do not run it. Use `auth.api.getSession` when the result must pass every plugin's check.
+
+When your plugin turns a session token from the request into the request's session outside `getSession`, look it up with `findSessionForRequest(ctx, token)` from `better-auth/api`. Its `status` tells you what the token resolves to:
+
+* `"accepted"`: the session exists, has not expired, and every plugin accepts it for this request. The result carries `session` and `user`.
+* `"rejected"`: a plugin rejects the session for this request, for example because the request lacks a cookie the session is bound to. The session stays valid, so do not delete it or clear state that belongs to it.
+* `"expired"`: the session exists but has expired, so it must not authenticate the request. Plugins do not check an expired session. You can clean up whatever refers to it. The result also carries `session` and `user`, so you can end what belongs to the session, such as tokens issued during it.
+* `"missing"`: no session exists for the token. You can clean up whatever refers to it, such as a cookie that holds its token.
+
+```ts title="plugin.ts"
+import { findSessionForRequest } from "better-auth/api"
+import { setSessionCookie } from "better-auth/cookies"
+
+const result = await findSessionForRequest(ctx, token)
+if (result.status !== "accepted") {
+    throw ctx.error("UNAUTHORIZED")
+}
+await setSessionCookie(ctx, { session: result.session, user: result.user })
+```
+
+If the lookup fails or a plugin's `validateSession` throws, `findSessionForRequest` throws the error.
+
 ### Rate Limit
 
 You can define custom rate limit rules for your plugin by passing a `rateLimit` array. The rate limit array should contain an array of rate limit objects.
