@@ -75,6 +75,11 @@ export function appendQueryParams(
 	if (relative && parsedURL.origin !== URL_REFERENCE_ORIGIN) {
 		throw new TypeError("Expected an absolute or root-relative URL");
 	}
+	if (relative && parsedURL.pathname.startsWith("//")) {
+		// Dot-segment normalization can collapse a root-relative path into one
+		// beginning with `//`, which browsers treat as protocol-relative.
+		throw new TypeError("Expected an absolute or root-relative URL");
+	}
 
 	const query = params.toString();
 	if (!query) {

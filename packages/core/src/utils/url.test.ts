@@ -77,6 +77,22 @@ describe("appendQueryParams", () => {
 			);
 		}
 	});
+
+	it.each([
+		new URLSearchParams({ error: "access_denied" }),
+		new URLSearchParams(),
+	])("should reject dot-segment paths that normalize to an authority", (params: URLSearchParams) => {
+		for (const input of [
+			"/..//evil.example.com/",
+			"/.//evil.example.com/",
+			"/x/..//evil.example.com/",
+			"/%2e%2e//evil.example.com/",
+		]) {
+			expect(() => appendQueryParams(input, params)).toThrow(
+				"Expected an absolute or root-relative URL",
+			);
+		}
+	});
 });
 
 describe("isSafeUrlScheme", () => {
