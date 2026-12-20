@@ -253,6 +253,47 @@ describe("session-refresh", () => {
 		manager.cleanup();
 	});
 
+	it("bounds the wait for a stalled signal fetch", async () => {
+		const sessionSignal = atom(false);
+		const fetchSession = vi.fn(() => new Promise<void>(() => {}));
+		const manager = createSessionRefreshManager({
+			fetchSession,
+			sessionSignal,
+		});
+		manager.init();
+
+		sessionSignal.set(true);
+		sessionSignal.set(false);
+		await vi.advanceTimersByTimeAsync(900);
+		sessionSignal.set(true);
+		expect(fetchSession).toHaveBeenCalledTimes(1);
+
+		await vi.advanceTimersByTimeAsync(100);
+		expect(fetchSession).toHaveBeenCalledTimes(2);
+		manager.cleanup();
+	});
+
+	it("drops queued refetches on cleanup and starts fresh on remount", async () => {
+		const sessionSignal = atom(false);
+		const fetchSession = vi.fn(() => new Promise<void>(() => {}));
+		const manager = createSessionRefreshManager({
+			fetchSession,
+			sessionSignal,
+		});
+		manager.init();
+
+		sessionSignal.set(true);
+		sessionSignal.set(false);
+		manager.cleanup();
+		await vi.runAllTimersAsync();
+		expect(fetchSession).toHaveBeenCalledTimes(1);
+
+		manager.init();
+		sessionSignal.set(true);
+		expect(fetchSession).toHaveBeenCalledTimes(2);
+		manager.cleanup();
+	});
+
 	it("should refetch on $sessionSignal even when offline", async () => {
 		const onlineManager = getGlobalOnlineManager();
 		const sessionSignal = atom(false);

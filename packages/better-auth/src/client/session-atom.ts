@@ -127,8 +127,10 @@ export function getSessionAtom(
 
 	const executeSessionFetch = async (
 		signal: AbortSignal,
+		revision: number,
 		queryParams?: { query?: SessionQueryParams } | undefined,
 	): Promise<SessionFetchOutcome> => {
+		const isStale = () => signal.aborted || revision !== sessionRevision;
 		const current = session.value;
 		session.set({
 			...current,
@@ -137,7 +139,7 @@ export function getSessionAtom(
 			error: null,
 			refetch,
 		});
-		if (signal.aborted) return "aborted";
+		if (isStale()) return "aborted";
 
 		try {
 			const res = await $fetch<SessionResponse>("/get-session", {
@@ -145,7 +147,7 @@ export function getSessionAtom(
 				query: queryParams?.query,
 				signal,
 			});
-			if (signal.aborted) {
+			if (isStale()) {
 				return "aborted";
 			}
 
@@ -159,12 +161,12 @@ export function getSessionAtom(
 						body: {},
 						signal,
 					});
-					if (signal.aborted) {
+					if (isStale()) {
 						return "aborted";
 					}
 					({ data, error } = normalizeSessionResponse(refreshRes));
 				} catch {
-					if (signal.aborted) {
+					if (isStale()) {
 						return "aborted";
 					}
 					outcome = "stale";
@@ -201,7 +203,7 @@ export function getSessionAtom(
 			});
 			return outcome;
 		} catch (fetchError) {
-			if (signal.aborted) {
+			if (isStale()) {
 				return "aborted";
 			}
 			const latest = session.value;
@@ -235,14 +237,16 @@ export function getSessionAtom(
 		freshUntil = 0;
 		flight?.cancel();
 		const controller = new AbortController();
+		const revision = sessionRevision;
 		const promise = Promise.resolve().then(() => {
-			if (controller.signal.aborted) return "aborted" as const;
-			return executeSessionFetch(controller.signal, queryParams);
+			if (controller.signal.aborted || revision !== sessionRevision)
+				return "aborted" as const;
+			return executeSessionFetch(controller.signal, revision, queryParams);
 		});
 		const request: SessionFlight = {
 			cancel: () => controller.abort(),
 			promise,
-			revision: sessionRevision,
+			revision,
 		};
 		flight = request;
 		const settleFlight = (outcome: SessionFetchOutcome) => {

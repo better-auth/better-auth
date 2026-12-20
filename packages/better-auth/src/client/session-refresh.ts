@@ -10,6 +10,7 @@ const now = () => Math.floor(Date.now() / 1000);
  * Rate limit: don't refetch on focus if a session request was made within this many seconds
  */
 const FOCUS_REFETCH_RATE_LIMIT_SECONDS = 5;
+const SIGNAL_REFETCH_MAX_WAIT_MS = 1_000;
 
 export interface SessionRefreshOptions {
 	fetchSession: () => Promise<void>;
@@ -129,31 +130,30 @@ export function createSessionRefreshManager(opts: SessionRefreshOptions) {
 		});
 	};
 
-	let isSignalFetchInFlight = false;
-	let hasQueuedSignalFetch = false;
+	let signalFetch: Promise<void> | undefined;
+	let queuedSignal: ReturnType<typeof setTimeout> | undefined;
 
-	const runSignalFetch = async () => {
-		isSignalFetchInFlight = true;
-		try {
-			await fetchSession();
-		} finally {
-			isSignalFetchInFlight = false;
-			if (hasQueuedSignalFetch) {
-				hasQueuedSignalFetch = false;
-				if (state.isInitialized) {
-					void runSignalFetch();
-				}
-			}
-		}
+	const runSignalFetch = () => {
+		clearTimeout(queuedSignal);
+		queuedSignal = undefined;
+		const request = fetchSession();
+		signalFetch = request;
+
+		const settle = () => {
+			if (signalFetch !== request) return;
+			signalFetch = undefined;
+			if (queuedSignal !== undefined) runSignalFetch();
+		};
+		void request.then(settle, settle);
 	};
 
 	const setupSignalSubscription = () => {
 		state.unsubscribeSignal = sessionSignal.listen(() => {
-			if (isSignalFetchInFlight) {
-				hasQueuedSignalFetch = true;
+			if (signalFetch) {
+				queuedSignal ??= setTimeout(runSignalFetch, SIGNAL_REFETCH_MAX_WAIT_MS);
 				return;
 			}
-			void runSignalFetch();
+			runSignalFetch();
 		});
 	};
 
@@ -212,7 +212,9 @@ export function createSessionRefreshManager(opts: SessionRefreshOptions) {
 		}
 		state.isInitialized = false;
 		state.lastSessionRequest = 0;
-		hasQueuedSignalFetch = false;
+		clearTimeout(queuedSignal);
+		queuedSignal = undefined;
+		signalFetch = undefined;
 	};
 
 	return {
