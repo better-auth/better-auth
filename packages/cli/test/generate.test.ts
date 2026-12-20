@@ -2140,28 +2140,31 @@ describe("JSON field support in CLI generators", () => {
 });
 
 describe("Prisma string defaultValue serialization", () => {
-	it("escapes quotes and backslashes so the generated schema stays valid", async () => {
+	it("escapes quotes, backslashes and control characters in defaults", async () => {
 		const schema = await generatePrismaSchema({
 			file: "test.prisma",
 			adapter: {
 				id: "prisma",
 				options: {},
-			} as any,
+			} as DBAdapter,
 			options: {
-				database: {} as any,
 				user: {
 					additionalFields: {
 						greeting: {
 							type: "string",
 							defaultValue: 'say "hi"\\done',
 						},
+						note: {
+							type: "string",
+							defaultValue: "first\nsecond\tline",
+						},
 					},
 				},
-			} as BetterAuthOptions,
+			},
 		});
 
 		expect(schema.code).toContain(String.raw`@default("say \"hi\"\\done")`);
-		expect(schema.code).not.toContain(String.raw`@default("say "hi"\done")`);
+		expect(schema.code).toContain(String.raw`@default("first\nsecond\tline")`);
 	});
 });
 
