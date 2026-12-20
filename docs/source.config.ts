@@ -1,4 +1,3 @@
-import type { LLMsOptions } from "fumadocs-core/mdx-plugins/remark-llms";
 import { pageSchema } from "fumadocs-core/source/schema";
 import {
 	defineCollections,
@@ -18,15 +17,12 @@ import packageMetadata from "../packages/better-auth/package.json" with {
 import { docsVersionSources } from "./lib/docs-version-sources";
 import type { DocsVersion } from "./lib/docs-versions";
 import { docsVersions } from "./lib/docs-versions";
+import { installGroupId, processedMarkdownOptions } from "./lib/llm-markdown";
 
 const docsPageSchema = pageSchema.extend({
 	sidebarBadge: z.string().min(1).optional(),
 	sidebarTitle: z.string().min(1).optional(),
 });
-
-const processedMarkdownOptions = {
-	mdxAsPlaceholder: ["APIMethod"],
-} satisfies LLMsOptions;
 
 function getContentDirectory(version: DocsVersion) {
 	return packageMetadata.version.startsWith(`${version.releaseLine}.`)
@@ -108,7 +104,7 @@ export default defineConfig({
 	mdxOptions: {
 		remarkNpmOptions: {
 			persist: {
-				id: "persist-install",
+				id: installGroupId,
 			},
 		},
 		remarkPlugins: [[remarkAutoTypeTable, { generator }]],
