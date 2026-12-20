@@ -69,8 +69,17 @@ describe("parseSiweMessage", () => {
 		expect(parsed.nonce).toBe("A1b2C3d4E5f6G7h8J");
 	});
 
+	it("ignores a statement followed by an empty field block", () => {
+		const message = siweMessage("Chain ID: 1").split("URI:")[0]!;
+		expect(parseSiweMessage(message)).toEqual({
+			domain: "example.com",
+			address,
+		});
+	});
+
 	it("parses CRLF messages with a trailing newline", () => {
-		const parsed = parseSiweMessage(`${siweMessage("Sign in.")}\r\n`);
+		const message = siweMessage("Sign in.").replaceAll("\n", "\r\n");
+		const parsed = parseSiweMessage(message + "\r\n");
 		expect(parsed.nonce).toBe("A1b2C3d4E5f6G7h8J");
 	});
 });
