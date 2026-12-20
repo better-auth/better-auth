@@ -2,4 +2,4 @@
 "@better-auth/oauth-provider": patch
 ---
 
-An authorization code can no longer be exchanged after the consent that authorized it is deleted or changed; redemption fails with `invalid_grant` instead of issuing tokens.
+New authorization codes issued against stored consent now require the same grant at exchange. Removing that consent or withdrawing a requested scope, resource or UserInfo claim invalidates the code. Earlier codes and flows without stored consent, including skip-consent and headless flows, keep their previous behavior.

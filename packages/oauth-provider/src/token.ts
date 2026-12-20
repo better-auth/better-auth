@@ -40,7 +40,6 @@ import type {
 	Confirmation,
 	OAuthAuthenticatedClient,
 	OAuthClientAuthenticationRequest,
-	OAuthConsent,
 	OAuthOptions,
 	OAuthProviderApi,
 	OAuthRefreshToken,
@@ -60,6 +59,7 @@ import {
 	decryptStoredClientSecret,
 	destructureCredentials,
 	extractClientCredentials,
+	findConsent,
 	getAuthEndpointUrl,
 	getClient,
 	getJwtPlugin,
@@ -1581,23 +1581,6 @@ async function checkVerificationValue(
 	// Zod's passthrough adds index signature; the schema already validates the structure
 	const verificationValue = parsed.data as VerificationValue;
 
-	if (verificationValue.consentId) {
-		const consent = await ctx.context.adapter.findOne<OAuthConsent<Scope[]>>({
-			model: "oauthConsent",
-			where: [{ field: "id", value: verificationValue.consentId }],
-		});
-		const consentedAt = normalizeTimestampValue(consent?.updatedAt)?.getTime();
-		const boundAt = normalizeTimestampValue(
-			verificationValue.consentUpdatedAt,
-		)?.getTime();
-		if (!consent || consentedAt !== boundAt) {
-			throw new APIError("BAD_REQUEST", {
-				error_description: "consent no longer valid",
-				error: "invalid_grant",
-			});
-		}
-	}
-
 	if (verificationValue.query.client_id !== client_id) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: "invalid client_id",
@@ -1866,6 +1849,34 @@ async function handleAuthorizationCodeGrant(
 		verificationValue.query.claims,
 		getSupportedClaims(opts),
 	);
+
+	if (verificationValue.consentId) {
+		const consent = await findConsent(
+			ctx,
+			client.clientId,
+			verificationValue.userId,
+			verificationValue.referenceId,
+		);
+		if (
+			!consent ||
+			consent.id !== verificationValue.consentId ||
+			!verificationValue.consentUpdatedAt ||
+			normalizeTimestampValue(consent.updatedAt)?.toISOString() !==
+				verificationValue.consentUpdatedAt ||
+			!scopes.every((scope) => consent.scopes.includes(scope)) ||
+			authorizedResources?.some(
+				(resource) => !consent.resources?.includes(resource),
+			) ||
+			requestedUserInfoClaims.some(
+				(claim) => !consent.requestedUserInfoClaims?.includes(claim),
+			)
+		) {
+			throw new APIError("BAD_REQUEST", {
+				error_description: "consent no longer valid",
+				error: "invalid_grant",
+			});
+		}
+	}
 
 	const dpop = await checkDpopProofBeforeConsume(ctx, opts, {
 		client,

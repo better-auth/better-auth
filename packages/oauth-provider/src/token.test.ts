@@ -128,16 +128,17 @@ describe("oauth token - authorization_code", async () => {
 
 	async function createAuthUrl(
 		overrides?: Partial<Parameters<typeof createAuthorizationURL>[0]>,
+		application = oauthClient,
 	) {
-		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
+		if (!application?.client_id || !application?.client_secret) {
 			throw Error("beforeAll not run properly");
 		}
 		const codeVerifier = generateRandomString(32);
 		const url = await createAuthorizationURL({
 			id: providerId,
 			options: {
-				clientId: oauthClient?.client_id,
-				clientSecret: oauthClient?.client_secret,
+				clientId: application?.client_id,
+				clientSecret: application?.client_secret,
 				redirectURI: redirectUri,
 			},
 			redirectURI: "",
@@ -158,8 +159,9 @@ describe("oauth token - authorization_code", async () => {
 			Partial<Parameters<typeof authorizationCodeRequest>[0]>,
 			"code"
 		>,
+		application = oauthClient,
 	) {
-		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
+		if (!application?.client_id || !application?.client_secret) {
 			throw Error("beforeAll not run properly");
 		}
 
@@ -167,8 +169,8 @@ describe("oauth token - authorization_code", async () => {
 			...overrides,
 			redirectURI: redirectUri,
 			options: {
-				clientId: oauthClient.client_id,
-				clientSecret: oauthClient.client_secret,
+				clientId: application.client_id,
+				clientSecret: application.client_secret,
 				redirectURI: redirectUri,
 			},
 		});
@@ -691,75 +693,69 @@ describe("oauth token - authorization_code", async () => {
 		);
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/11318
-	 */
-	it("rejects a code whose authorizing consent was deleted", async () => {
-		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
-			throw Error("beforeAll not run properly");
-		}
-
-		const context = await auth.$context;
-		const session = await auth.api.getSession({ headers });
-		if (!session) throw new Error("test session unavailable");
-
-		const consent = (await context.adapter.create({
-			model: "oauthConsent",
-			data: {
-				clientId: oauthClient.client_id,
-				userId: session.user.id,
-				scopes: ["openid"],
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			},
-		})) as OAuthConsent<Scope[]>;
-
-		const mintCode = async () => {
-			const code = generateRandomString(32, "a-z", "A-Z", "0-9");
-			const codeVerifier = generateRandomString(43, "a-z", "A-Z", "0-9");
-			const digest = await crypto.subtle.digest(
-				"SHA-256",
-				new TextEncoder().encode(codeVerifier),
-			);
-			const now = Date.now();
-			await context.internalAdapter.createVerificationValue({
-				identifier: await storeToken("hashed", code, "authorization_code"),
-				value: JSON.stringify({
-					type: "authorization_code",
-					query: {
-						client_id: oauthClient!.client_id,
-						redirect_uri: redirectUri,
-						scope: "openid",
-						code_challenge: base64url.encode(new Uint8Array(digest)),
-						code_challenge_method: "S256",
-					},
-					userId: session.user.id,
-					sessionId: session.session.id,
-					authTime: now,
-					consentId: consent.id,
-					consentUpdatedAt: consent.updatedAt.toISOString(),
-				}),
-				expiresAt: new Date(now + 600_000),
+	it.each(["removed", "narrowed"] as const)(
+		"rejects a pending code when its consent is %s",
+		async (change) => {
+			const application = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					token_endpoint_auth_method: "client_secret_post",
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					skip_consent: false,
+				},
 			});
-			return { code, codeVerifier };
-		};
+			const { adapter } = await auth.$context;
+			const session = await auth.api.getSession({ headers });
+			if (!session) throw new Error("test session unavailable");
+			const updatedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
+			const scopes = ["openid", "profile"];
+			const consent = await adapter.create<OAuthConsent<Scope[]>>({
+				model: "oauthConsent",
+				data: {
+					clientId: application.client_id,
+					userId: session.user.id,
+					scopes,
+					createdAt: updatedAt,
+					updatedAt,
+				},
+			});
+			const issue = async () => {
+				const { url, codeVerifier } = await createAuthUrl(
+					{ scopes },
+					application,
+				);
+				let location = "";
+				await client.$fetch(url.toString(), {
+					onError({ response }) {
+						location = response.headers.get("Location") ?? "";
+					},
+				});
+				expect(location).toContain(redirectUri);
+				const code = new URL(location).searchParams.get("code");
+				if (!code) throw new Error("expected an authorization code");
+				return { code, codeVerifier };
+			};
+			const accepted = await validateAuthCode(await issue(), application);
+			expect(accepted.data?.access_token).toBeDefined();
 
-		const accepted = await mintCode();
-		const acceptedTokens = await validateAuthCode(accepted);
-		expect(acceptedTokens.data?.access_token).toBeDefined();
+			const pending = await issue();
+			const where = [{ field: "id", value: consent.id }];
+			if (change === "removed") {
+				await adapter.delete({ model: "oauthConsent", where });
+			} else {
+				await adapter.update({
+					model: "oauthConsent",
+					where,
+					update: { scopes: ["openid"], updatedAt },
+				});
+			}
 
-		const pending = await mintCode();
-		await context.adapter.delete({
-			model: "oauthConsent",
-			where: [{ field: "id", value: consent.id }],
-		});
-
-		const rejected = await validateAuthCode(pending);
-		expect(rejected.data?.access_token).toBeUndefined();
-		expect((rejected.error as { error?: string } | null)?.error).toBe(
-			"invalid_grant",
-		);
-	});
+			const rejected = await validateAuthCode(pending, application);
+			expect(rejected.error).toMatchObject({ error: "invalid_grant" });
+			expect(rejected.data?.access_token).toBeUndefined();
+		},
+	);
 
 	/**
 	 * @see https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-15#section-4.1.3
