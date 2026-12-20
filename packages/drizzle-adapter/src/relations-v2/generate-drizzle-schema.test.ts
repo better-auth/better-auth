@@ -96,6 +96,18 @@ describe("relations-v2 schema generator", () => {
 		expect(typeErrors(code)).toEqual([]);
 	});
 
+	it("uses millisecond datetime columns and SQL defaults on MySQL", async () => {
+		const { code = "" } = await generateFor("mysql", {});
+		expect(code).toMatch(
+			/import\s*\{[^}]*\bsql\b[^}]*\}\s*from\s*["']drizzle-orm["']/,
+		);
+		expect(code).toMatch(
+			/datetime\(["']expires_at["'],\s*\{\s*fsp:\s*3\s*\}\)/,
+		);
+		expect(code).toContain(".default(sql`CURRENT_TIMESTAMP(3)`)");
+		expect(code).not.toContain(".defaultNow()");
+	});
+
 	test("generates compound indexes with physical field names", async () => {
 		const { code = "" } = await generateFor("mysql", {
 			plugins: [
