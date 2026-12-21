@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { decodeJwt } from "jose";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
@@ -12,6 +11,7 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { appendQueryParams } from "../utils/url";
 
 export interface PayPalProfile {
@@ -173,7 +173,7 @@ export const paypal = (options: PayPalOptions) => {
 			}
 
 			try {
-				const response = await betterFetch<PayPalProfile>(
+				const response = await fetchRefusingRedirects<PayPalProfile>(
 					appendQueryParams(
 						options.userInfoEndpoint ?? userInfoEndpoint,
 						new URLSearchParams({ schema: "paypalv1.1" }),

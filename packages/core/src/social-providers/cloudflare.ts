@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { logger } from "../env";
 import type {
 	OAuthProvider,
@@ -10,6 +9,7 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 const authorizationEndpoint = "https://dash.cloudflare.com/oauth2/auth";
 const tokenEndpoint = "https://dash.cloudflare.com/oauth2/token";
@@ -199,10 +199,11 @@ export const cloudflare = (options: CloudflareOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data, error } = await betterFetch<CloudflareUserResponse>(
-				options.userInfoEndpoint ?? userEndpoint,
-				{ headers: { authorization: `Bearer ${token.accessToken}` } },
-			);
+			const { data, error } =
+				await fetchRefusingRedirects<CloudflareUserResponse>(
+					options.userInfoEndpoint ?? userEndpoint,
+					{ headers: { authorization: `Bearer ${token.accessToken}` } },
+				);
 
 			if (error || !data?.success || !data.result) {
 				logger.error(

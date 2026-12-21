@@ -1,10 +1,10 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { createPlaceholderEmail } from "../utils/email";
 
 export interface RobloxProfile extends Record<string, unknown> {
@@ -84,14 +84,16 @@ export const roblox = (options: RobloxOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<RobloxProfile>(
-				options.userInfoEndpoint ?? "https://apis.roblox.com/oauth/v1/userinfo",
-				{
-					headers: {
-						authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<RobloxProfile>(
+					options.userInfoEndpoint ??
+						"https://apis.roblox.com/oauth/v1/userinfo",
+					{
+						headers: {
+							authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 
 			if (error) {
 				return null;

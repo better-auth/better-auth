@@ -1,10 +1,10 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 /**
  * Viewer fields selected from Linear's GraphQL API.
@@ -83,16 +83,17 @@ export const linear = (options: LinearOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data: profile, error } = await betterFetch<LinearProfile>(
-				options.userInfoEndpoint ?? "https://api.linear.app/graphql",
-				{
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						Authorization: `Bearer ${token.accessToken}`,
-					},
-					body: JSON.stringify({
-						query: `
+			const { data: profile, error } =
+				await fetchRefusingRedirects<LinearProfile>(
+					options.userInfoEndpoint ?? "https://api.linear.app/graphql",
+					{
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: `Bearer ${token.accessToken}`,
+						},
+						body: JSON.stringify({
+							query: `
 							query {
 								viewer {
 									id
@@ -105,9 +106,9 @@ export const linear = (options: LinearOptions) => {
 								}
 							}
 						`,
-					}),
-				},
-			);
+						}),
+					},
+				);
 			if (error || !profile?.data?.viewer) {
 				return null;
 			}

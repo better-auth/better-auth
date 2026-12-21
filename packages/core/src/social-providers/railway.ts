@@ -1,10 +1,10 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 const authorizationEndpoint = "https://backboard.railway.com/oauth/auth";
 const tokenEndpoint = "https://backboard.railway.com/oauth/token";
@@ -87,10 +87,11 @@ export const railway = (options: RailwayOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<RailwayProfile>(
-				options.userInfoEndpoint ?? userinfoEndpoint,
-				{ headers: { authorization: `Bearer ${token.accessToken}` } },
-			);
+			const { data: profile, error } =
+				await fetchRefusingRedirects<RailwayProfile>(
+					options.userInfoEndpoint ?? userinfoEndpoint,
+					{ headers: { authorization: `Bearer ${token.accessToken}` } },
+				);
 			if (error || !profile) {
 				return null;
 			}

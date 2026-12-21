@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type {
 	OAuthProvider,
 	ProviderOptions,
@@ -10,6 +9,7 @@ import {
 	validateAuthorizationCode,
 } from "../oauth2";
 import { withQueryParams } from "../oauth2/create-authorization-url";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { createPlaceholderEmail } from "../utils/email";
 import { appendQueryParams } from "../utils/url";
 
@@ -209,18 +209,19 @@ export const tiktok = (options: TiktokOptions) => {
 				"display_name",
 				"username",
 			];
-			const { data: profile, error } = await betterFetch<TiktokProfile>(
-				appendQueryParams(
-					options.userInfoEndpoint ??
-						"https://open.tiktokapis.com/v2/user/info/",
-					new URLSearchParams({ fields: fields.join(",") }),
-				),
-				{
-					headers: {
-						authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<TiktokProfile>(
+					appendQueryParams(
+						options.userInfoEndpoint ??
+							"https://open.tiktokapis.com/v2/user/info/",
+						new URLSearchParams({ fields: fields.join(",") }),
+					),
+					{
+						headers: {
+							authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 
 			if (error) {
 				return null;

@@ -1,5 +1,4 @@
 import { base64 } from "@better-auth/utils/base64";
-import { betterFetch } from "@better-fetch/fetch";
 import { decodeJwt, importJWK } from "jose";
 import { logger } from "../env";
 import { APIError, BetterAuthError } from "../error";
@@ -295,7 +294,7 @@ export const microsoft = (options: MicrosoftOptions) => {
 			}
 			const profilePhotoSize = options.profilePhotoSize || 48;
 			if (!options.disableProfilePhoto && token.accessToken) {
-				await betterFetch<ArrayBuffer>(
+				await fetchRefusingRedirects<ArrayBuffer>(
 					`https://graph.microsoft.com/v1.0/me/photos/${profilePhotoSize}x${profilePhotoSize}/$value`,
 					{
 						headers: {

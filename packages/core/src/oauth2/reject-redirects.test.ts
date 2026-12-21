@@ -63,4 +63,22 @@ describe("fetchRefusingRedirects", () => {
 			}),
 		).rejects.toThrow(/refuse redirects/);
 	});
+
+	it("redacts query credentials and fragments from redirect error messages", async () => {
+		mockedFetch.mockResolvedValueOnce(new Response("", { status: 302 }));
+
+		await expect(
+			fetchRefusingRedirects(
+				"https://api.weixin.qq.com/sns/userinfo?access_token=super-secret&openid=123#frag",
+			),
+		).rejects.toSatisfy((error: unknown) => {
+			const message = String(error);
+			return (
+				message.includes("https://api.weixin.qq.com/sns/userinfo") &&
+				!message.includes("super-secret") &&
+				!message.includes("openid=") &&
+				!message.includes("#frag")
+			);
+		});
+	});
 });

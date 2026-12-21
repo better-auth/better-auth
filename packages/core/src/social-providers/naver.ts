@@ -1,10 +1,10 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export interface NaverProfile {
 	/** API response result code */
@@ -84,14 +84,15 @@ export const naver = (options: NaverOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<NaverProfile>(
-				options.userInfoEndpoint ?? "https://openapi.naver.com/v1/nid/me",
-				{
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<NaverProfile>(
+					options.userInfoEndpoint ?? "https://openapi.naver.com/v1/nid/me",
+					{
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 			if (error || !profile || profile.resultcode !== "00") {
 				return null;
 			}

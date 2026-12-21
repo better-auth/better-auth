@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { BetterAuthError } from "../error";
 import type {
 	OAuthProvider,
@@ -6,6 +5,7 @@ import type {
 	TokenEndpointAuth,
 } from "../oauth2";
 import { createAuthorizationURL, validateAuthorizationCode } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export interface VercelProfile {
 	sub: string;
@@ -96,15 +96,16 @@ export const vercel = (options: VercelOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data: profile, error } = await betterFetch<VercelProfile>(
-				options.userInfoEndpoint ??
-					"https://api.vercel.com/login/oauth/userinfo",
-				{
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<VercelProfile>(
+					options.userInfoEndpoint ??
+						"https://api.vercel.com/login/oauth/userinfo",
+					{
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 
 			if (error || !profile) {
 				return null;

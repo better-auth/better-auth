@@ -55,15 +55,18 @@ function createProvider(
 }
 
 const requested: string[] = [];
+const fetchRedirects: (RequestRedirect | undefined)[] = [];
 let signingKeys: JWK[] = [];
 
 beforeEach(() => {
 	requested.length = 0;
+	fetchRedirects.length = 0;
 	vi.stubGlobal(
 		"fetch",
 		vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const { url } = new Request(input, init);
 			requested.push(url);
+			fetchRedirects.push(init?.redirect);
 			if (url === overrides.jwksEndpoint) {
 				return Response.json({ keys: signingKeys });
 			}
@@ -151,7 +154,39 @@ describe("social provider endpoint overrides", () => {
 					.getUserInfo(tokens)
 					.catch(() => undefined);
 				expect(requested.some((url) => url.includes("/userinfo"))).toBe(true);
+				expect(fetchRedirects.every((r) => r === "manual")).toBe(true);
 				expect(strayRequests(name)).toEqual([]);
+			},
+		);
+
+		it.skipIf(profileFromIdToken.has(name))(
+			"refuses HTTP redirects on the user info endpoint",
+			async () => {
+				const redirectFetch = vi.fn(
+					async (_input: RequestInfo | URL, _init?: RequestInit) =>
+						new Response("", {
+							status: 302,
+							headers: { location: "http://internal.example/metadata" },
+						}),
+				);
+				vi.stubGlobal("fetch", redirectFetch);
+				const outcome = await build()
+					.getUserInfo(tokens)
+					.then(
+						(value) => ({ ok: true as const, value }),
+						(error: unknown) => ({ ok: false as const, error }),
+					);
+				expect(redirectFetch).toHaveBeenCalled();
+				expect(
+					redirectFetch.mock.calls.every(
+						([, init]) => init?.redirect === "manual",
+					),
+				).toBe(true);
+				if (outcome.ok) {
+					expect(outcome.value).toBeNull();
+				} else {
+					expect(String(outcome.error)).toMatch(/refuse redirects/);
+				}
 			},
 		);
 
@@ -163,6 +198,97 @@ describe("social provider endpoint overrides", () => {
 			);
 			expect(strayRequests(name)).toEqual([]);
 		});
+	});
+});
+
+describe("secondary social-provider fetches refuse HTTP redirects", () => {
+	it("refuses a 302 redirect on GitHub's /user/emails request", async () => {
+		let calls = 0;
+		const redirectFetch = vi.fn(
+			async (_input: RequestInfo | URL, _init?: RequestInit) => {
+				calls += 1;
+				if (calls === 1) {
+					return Response.json({ id: 1, login: "octocat", name: "Octocat" });
+				}
+				return new Response("", {
+					status: 302,
+					headers: { location: "http://internal.example/metadata" },
+				});
+			},
+		);
+		vi.stubGlobal("fetch", redirectFetch);
+		const provider = createProvider("github", {
+			...credentials,
+			...overrides,
+			userInfoEndpoint: `${EMULATOR_ORIGIN}/user`,
+		});
+		await expect(provider.getUserInfo(tokens)).rejects.toThrow(
+			/refuse redirects/,
+		);
+		expect(redirectFetch).toHaveBeenCalledTimes(2);
+		expect(
+			redirectFetch.mock.calls.every(([, init]) => init?.redirect === "manual"),
+		).toBe(true);
+	});
+
+	it("refuses a 302 redirect on Twitter's email lookup request", async () => {
+		let calls = 0;
+		const redirectFetch = vi.fn(
+			async (_input: RequestInfo | URL, _init?: RequestInit) => {
+				calls += 1;
+				if (calls === 1) {
+					return Response.json({
+						data: { id: "1", name: "Bird", username: "bird" },
+					});
+				}
+				return new Response("", {
+					status: 302,
+					headers: { location: "http://internal.example/metadata" },
+				});
+			},
+		);
+		vi.stubGlobal("fetch", redirectFetch);
+		const provider = createProvider("twitter", {
+			...credentials,
+			...overrides,
+		});
+		await expect(provider.getUserInfo(tokens)).rejects.toThrow(
+			/refuse redirects/,
+		);
+		expect(redirectFetch).toHaveBeenCalledTimes(2);
+		expect(
+			redirectFetch.mock.calls.every(([, init]) => init?.redirect === "manual"),
+		).toBe(true);
+	});
+
+	it("refuses a 302 redirect on Microsoft Entra ID's profile photo request", async () => {
+		const redirectFetch = vi.fn(
+			async (_input: RequestInfo | URL, _init?: RequestInit) =>
+				new Response("", {
+					status: 302,
+					headers: { location: "http://internal.example/metadata" },
+				}),
+		);
+		vi.stubGlobal("fetch", redirectFetch);
+		const unsignedMsIdToken = `${btoa(
+			JSON.stringify({ alg: "RS256", kid: "k" }),
+		)}.${btoa(
+			JSON.stringify({
+				sub: "user",
+				oid: "oid-123",
+				name: "Ms User",
+				email: "user@example.com",
+			}),
+		)}.c2ln`;
+		const provider = createProvider("microsoft", {
+			...credentials,
+			disableProfilePhoto: false,
+		});
+		await expect(
+			provider.getUserInfo({ ...tokens, idToken: unsignedMsIdToken }),
+		).rejects.toThrow(/refuse redirects/);
+		expect(redirectFetch).toHaveBeenCalledTimes(1);
+		expect(redirectFetch.mock.calls[0]?.[1]?.redirect).toBe("manual");
 	});
 });
 
