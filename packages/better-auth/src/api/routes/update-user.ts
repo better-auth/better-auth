@@ -1,15 +1,25 @@
-import type { BetterAuthOptions } from "@better-auth/core";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { runWithTransaction } from "@better-auth/core/context";
+import type { User } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { deleteSessionCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput } from "../../types";
+import {
+	assertPasswordNotTooLong,
+	assertPasswordNotTooShort,
+} from "../../utils/password";
 import { originCheck } from "../middlewares";
 import { createEmailVerificationToken } from "./email-verification";
 import {
 	getSessionFromCtx,
+	isStateful,
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "./session";
@@ -250,24 +260,12 @@ export const changePassword = createAuthEndpoint(
 	async (ctx) => {
 		const { newPassword, currentPassword, revokeOtherSessions } = ctx.body;
 		const session = ctx.context.session;
-		const minPasswordLength = ctx.context.password.config.minPasswordLength;
-		if (newPassword.length < minPasswordLength) {
-			ctx.context.logger.error("Password is too short");
-			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_TOO_SHORT);
-		}
+		assertPasswordNotTooShort(ctx, newPassword);
+		assertPasswordNotTooLong(ctx, newPassword);
+		assertPasswordNotTooLong(ctx, currentPassword);
 
-		const maxPasswordLength = ctx.context.password.config.maxPasswordLength;
-
-		if (newPassword.length > maxPasswordLength) {
-			ctx.context.logger.error("Password is too long");
-			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_TOO_LONG);
-		}
-
-		const accounts = await ctx.context.internalAdapter.findAccounts(
+		const account = await ctx.context.internalAdapter.findCredentialAccount(
 			session.user.id,
-		);
-		const account = accounts.find(
-			(account) => account.providerId === "credential" && account.password,
 		);
 		if (!account || !account.password) {
 			throw APIError.from(
@@ -283,21 +281,36 @@ export const changePassword = createAuthEndpoint(
 		if (!verify) {
 			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_PASSWORD);
 		}
-		await ctx.context.internalAdapter.updateAccount(account.id, {
-			password: passwordHash,
-		});
-		let token = null;
-		if (revokeOtherSessions) {
-			await ctx.context.internalAdapter.deleteSessions(session.user.id);
-			const newSession = await ctx.context.internalAdapter.createSession(
-				session.user.id,
-			);
-			if (!newSession) {
-				throw APIError.from(
-					"INTERNAL_SERVER_ERROR",
-					BASE_ERROR_CODES.FAILED_TO_GET_SESSION,
+		// Revoke before writing, in one transaction, so a failure never commits
+		// the new password while the other sessions stay valid.
+		const newSession = await runWithTransaction(
+			ctx.context.adapter,
+			async () => {
+				if (revokeOtherSessions) {
+					await ctx.context.internalAdapter.deleteUserSessions(session.user.id);
+				}
+				await ctx.context.internalAdapter.updateAccount(account.id, {
+					password: passwordHash,
+				});
+				if (!revokeOtherSessions) return null;
+				const created = await ctx.context.internalAdapter.createSession(
+					session.user.id,
+					undefined,
+					undefined,
+					undefined,
+					{ deferSecondaryStorageWrites: true },
 				);
-			}
+				if (!created) {
+					throw APIError.from(
+						"INTERNAL_SERVER_ERROR",
+						BASE_ERROR_CODES.FAILED_TO_GET_SESSION,
+					);
+				}
+				return created;
+			},
+		);
+		let token = null;
+		if (newSession) {
 			// set the new session cookie
 			await setSessionCookie(ctx, {
 				session: newSession,
@@ -313,7 +326,7 @@ export const changePassword = createAuthEndpoint(
 	},
 );
 
-export const setPassword = createAuthEndpoint(
+export const setPassword = createAuthEndpoint.serverOnly(
 	{
 		method: "POST",
 		body: z.object({
@@ -329,24 +342,11 @@ export const setPassword = createAuthEndpoint(
 	async (ctx) => {
 		const { newPassword } = ctx.body;
 		const session = ctx.context.session;
-		const minPasswordLength = ctx.context.password.config.minPasswordLength;
-		if (newPassword.length < minPasswordLength) {
-			ctx.context.logger.error("Password is too short");
-			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_TOO_SHORT);
-		}
+		assertPasswordNotTooShort(ctx, newPassword);
+		assertPasswordNotTooLong(ctx, newPassword);
 
-		const maxPasswordLength = ctx.context.password.config.maxPasswordLength;
-
-		if (newPassword.length > maxPasswordLength) {
-			ctx.context.logger.error("Password is too long");
-			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_TOO_LONG);
-		}
-
-		const accounts = await ctx.context.internalAdapter.findAccounts(
+		const account = await ctx.context.internalAdapter.findCredentialAccount(
 			session.user.id,
-		);
-		const account = accounts.find(
-			(account) => account.providerId === "credential" && account.password,
 		);
 		const passwordHash = await ctx.context.password.hash(newPassword);
 		if (!account) {
@@ -360,9 +360,63 @@ export const setPassword = createAuthEndpoint(
 				status: true,
 			});
 		}
+		if (!account.password) {
+			await ctx.context.internalAdapter.updateAccount(account.id, {
+				password: passwordHash,
+			});
+			return ctx.json({
+				status: true,
+			});
+		}
 		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_ALREADY_SET);
 	},
 );
+
+/**
+ * Deletes the signed-in user and expires the session cookies on the
+ * caller's response.
+ */
+async function deleteCurrentUser(ctx: GenericEndpointContext, user: User) {
+	const beforeDelete = ctx.context.options.user?.deleteUser?.beforeDelete;
+	if (beforeDelete) {
+		await beforeDelete(user, ctx.request);
+	}
+	// Also deletes the user's accounts and stored sessions.
+	await ctx.context.internalAdapter.deleteUser(user.id);
+	const remaining = await ctx.context.internalAdapter.findUserById(user.id);
+	if (remaining) {
+		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.FAILED_TO_DELETE_USER);
+	}
+	await ctx.context.internalAdapter.deleteUserSessions(user.id);
+	deleteSessionCookie(ctx);
+	const afterDelete = ctx.context.options.user?.deleteUser?.afterDelete;
+	if (afterDelete) {
+		await afterDelete(user, ctx.request);
+	}
+}
+
+/**
+ * Consumes a delete-account token issued to `user` and deletes the user.
+ * Runs on the caller's context so the expired cookies reach its response.
+ */
+async function deleteUserWithToken(
+	ctx: GenericEndpointContext,
+	user: User,
+	token: string,
+) {
+	// Consume the single-use delete token atomically before any
+	// destructive work so concurrent callbacks with the same token can
+	// only delete the account once: the first caller wins, later racers
+	// get null. A wrong-owner token is still burned by this consume.
+	const verification =
+		await ctx.context.internalAdapter.consumeVerificationValue(
+			`delete-account-${token}`,
+		);
+	if (!verification || verification.value !== user.id) {
+		throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.INVALID_TOKEN);
+	}
+	await deleteCurrentUser(ctx, user);
+}
 
 export const deleteUser = createAuthEndpoint(
 	"/delete-user",
@@ -468,11 +522,9 @@ export const deleteUser = createAuthEndpoint(
 		const session = ctx.context.session;
 
 		if (ctx.body.password) {
-			const accounts = await ctx.context.internalAdapter.findAccounts(
+			assertPasswordNotTooLong(ctx, ctx.body.password);
+			const account = await ctx.context.internalAdapter.findCredentialAccount(
 				session.user.id,
-			);
-			const account = accounts.find(
-				(account) => account.providerId === "credential" && account.password,
 			);
 			if (!account || !account.password) {
 				throw APIError.from(
@@ -490,13 +542,7 @@ export const deleteUser = createAuthEndpoint(
 		}
 
 		if (ctx.body.token) {
-			//@ts-expect-error
-			await deleteUserCallback({
-				...ctx,
-				query: {
-					token: ctx.body.token,
-				},
-			});
+			await deleteUserWithToken(ctx, session.user, ctx.body.token);
 			return ctx.json({
 				success: true,
 				message: "User deleted",
@@ -505,16 +551,23 @@ export const deleteUser = createAuthEndpoint(
 
 		if (ctx.context.options.user.deleteUser?.sendDeleteAccountVerification) {
 			const token = generateRandomString(32, "0-9", "a-z");
-			await ctx.context.internalAdapter.createVerificationValue({
-				value: session.user.id,
-				identifier: `delete-account-${token}`,
-				expiresAt: new Date(
-					Date.now() +
-						(ctx.context.options.user.deleteUser?.deleteTokenExpiresIn ||
-							60 * 60 * 24) *
-							1000,
-				),
-			});
+			const verification =
+				await ctx.context.internalAdapter.createVerificationValue({
+					value: session.user.id,
+					identifier: `delete-account-${token}`,
+					expiresAt: new Date(
+						Date.now() +
+							(ctx.context.options.user.deleteUser?.deleteTokenExpiresIn ||
+								60 * 60 * 24) *
+								1000,
+					),
+				});
+			if (!verification) {
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+				);
+			}
 			const url = `${
 				ctx.context.baseURL
 			}/delete-user/callback?token=${token}&callbackURL=${encodeURIComponent(
@@ -544,17 +597,7 @@ export const deleteUser = createAuthEndpoint(
 			}
 		}
 
-		const beforeDelete = ctx.context.options.user.deleteUser?.beforeDelete;
-		if (beforeDelete) {
-			await beforeDelete(session.user, ctx.request);
-		}
-		await ctx.context.internalAdapter.deleteUser(session.user.id);
-		await ctx.context.internalAdapter.deleteSessions(session.user.id);
-		deleteSessionCookie(ctx);
-		const afterDelete = ctx.context.options.user.deleteUser?.afterDelete;
-		if (afterDelete) {
-			await afterDelete(session.user, ctx.request);
-		}
+		await deleteCurrentUser(ctx, session.user);
 		return ctx.json({
 			success: true,
 			message: "User deleted",
@@ -619,39 +662,19 @@ export const deleteUserCallback = createAuthEndpoint(
 				code: "NOT_FOUND",
 			});
 		}
-		const session = await getSessionFromCtx(ctx);
+		// Account deletion is sensitive: bypass the cookie cache on stateful
+		// deployments so a revoked-but-cached session cannot complete the deletion
+		// even when paired with a valid delete-account token.
+		const session = await getSessionFromCtx(ctx, {
+			disableCookieCache: isStateful(ctx),
+		});
 		if (!session) {
 			throw APIError.from(
 				"NOT_FOUND",
 				BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO,
 			);
 		}
-		const token = await ctx.context.internalAdapter.findVerificationValue(
-			`delete-account-${ctx.query.token}`,
-		);
-		if (!token || token.expiresAt < new Date()) {
-			throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.INVALID_TOKEN);
-		}
-		if (token.value !== session.user.id) {
-			throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.INVALID_TOKEN);
-		}
-		const beforeDelete = ctx.context.options.user.deleteUser?.beforeDelete;
-		if (beforeDelete) {
-			await beforeDelete(session.user, ctx.request);
-		}
-		await ctx.context.internalAdapter.deleteUser(session.user.id);
-		await ctx.context.internalAdapter.deleteSessions(session.user.id);
-		await ctx.context.internalAdapter.deleteAccounts(session.user.id);
-		await ctx.context.internalAdapter.deleteVerificationByIdentifier(
-			`delete-account-${ctx.query.token}`,
-		);
-
-		deleteSessionCookie(ctx);
-
-		const afterDelete = ctx.context.options.user.deleteUser?.afterDelete;
-		if (afterDelete) {
-			await afterDelete(session.user, ctx.request);
-		}
+		await deleteUserWithToken(ctx, session.user, ctx.query.token);
 		if (ctx.query.callbackURL) {
 			throw ctx.redirect(ctx.query.callbackURL || "/");
 		}
@@ -726,7 +749,7 @@ export const changeEmail = createAuthEndpoint(
 		const newEmail = ctx.body.newEmail.toLowerCase();
 
 		if (newEmail === ctx.context.session.user.email) {
-			ctx.context.logger.error("Email is the same");
+			ctx.context.logger.warn("Email is the same");
 			throw APIError.fromStatus("BAD_REQUEST", {
 				message: "Email is the same",
 			});
@@ -741,11 +764,12 @@ export const changeEmail = createAuthEndpoint(
 		const canUpdateWithoutVerification =
 			ctx.context.session.user.emailVerified !== true &&
 			ctx.context.options.user.changeEmail.updateEmailWithoutVerification;
-		const canSendConfirmation =
-			ctx.context.session.user.emailVerified &&
-			ctx.context.options.user.changeEmail.sendChangeEmailConfirmation;
 		const canSendVerification =
 			ctx.context.options.emailVerification?.sendVerificationEmail;
+		const canSendConfirmation =
+			canSendVerification &&
+			ctx.context.session.user.emailVerified &&
+			ctx.context.options.user.changeEmail.sendChangeEmailConfirmation;
 
 		if (
 			!canUpdateWithoutVerification &&
@@ -767,6 +791,7 @@ export const changeEmail = createAuthEndpoint(
 				ctx.context.session.user.email,
 				newEmail,
 				ctx.context.options.emailVerification?.expiresIn,
+				{ userId: ctx.context.session.user.id },
 			);
 
 			ctx.context.logger.info("Change email attempt for existing email");
@@ -778,11 +803,9 @@ export const changeEmail = createAuthEndpoint(
 		 * If the email is not verified, we can update the email if the option is enabled
 		 */
 		if (canUpdateWithoutVerification) {
-			await ctx.context.internalAdapter.updateUserByEmail(
-				ctx.context.session.user.email,
-				{
-					email: newEmail,
-				},
+			await ctx.context.internalAdapter.updateUser(
+				ctx.context.session.user.id,
+				{ email: newEmail },
 			);
 			await setSessionCookie(ctx, {
 				session: ctx.context.session.session,
@@ -797,12 +820,13 @@ export const changeEmail = createAuthEndpoint(
 					newEmail,
 					undefined,
 					ctx.context.options.emailVerification?.expiresIn,
+					{ userId: ctx.context.session.user.id },
 				);
 				const url = `${
 					ctx.context.baseURL
-				}/verify-email?token=${token}&callbackURL=${
-					ctx.body.callbackURL || "/"
-				}`;
+				}/verify-email?token=${token}&callbackURL=${encodeURIComponent(
+					ctx.body.callbackURL || "/",
+				)}`;
 				await ctx.context.runInBackgroundOrAwait(
 					canSendVerification(
 						{
@@ -834,11 +858,14 @@ export const changeEmail = createAuthEndpoint(
 				ctx.context.options.emailVerification?.expiresIn,
 				{
 					requestType: "change-email-confirmation",
+					userId: ctx.context.session.user.id,
 				},
 			);
 			const url = `${
 				ctx.context.baseURL
-			}/verify-email?token=${token}&callbackURL=${ctx.body.callbackURL || "/"}`;
+			}/verify-email?token=${token}&callbackURL=${encodeURIComponent(
+				ctx.body.callbackURL || "/",
+			)}`;
 			await ctx.context.runInBackgroundOrAwait(
 				canSendConfirmation(
 					{
@@ -869,11 +896,14 @@ export const changeEmail = createAuthEndpoint(
 			ctx.context.options.emailVerification?.expiresIn,
 			{
 				requestType: "change-email-verification",
+				userId: ctx.context.session.user.id,
 			},
 		);
 		const url = `${
 			ctx.context.baseURL
-		}/verify-email?token=${token}&callbackURL=${ctx.body.callbackURL || "/"}`;
+		}/verify-email?token=${token}&callbackURL=${encodeURIComponent(
+			ctx.body.callbackURL || "/",
+		)}`;
 		await ctx.context.runInBackgroundOrAwait(
 			canSendVerification(
 				{

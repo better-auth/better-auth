@@ -2,16 +2,19 @@ import { randomBytes } from "node:crypto";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import { BetterAuthError } from "@better-auth/core/error";
 import { base64Url } from "@better-auth/utils/base64";
-import { createHash } from "@better-auth/utils/hash";
 import { createAuthClient } from "better-auth/client";
 import { parseSetCookieHeader } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getMigrations } from "better-auth/db/migration";
+import { generateCodeChallenge } from "better-auth/oauth2";
+import { getTestInstance } from "better-auth/test";
 import { beforeEach, describe, expect, vi } from "vitest";
 import { authenticate, kElectron } from "../src/authenticate";
 import { electronClient } from "../src/client";
+import { getCookie } from "../src/cookies";
 import { ELECTRON_ERROR_CODES } from "../src/error-codes";
 import { electron } from "../src/index";
+import { hashSessionToken } from "../src/routes";
 import { fetchUserImage, normalizeUserOutput } from "../src/user";
 import { encodeRedirectToken, it, testUtils } from "./utils";
 
@@ -80,6 +83,10 @@ vi.mock("electron", () => mockElectron);
 describe("Electron", () => {
 	const { auth, client, proxyClient, options, customFetchImpl } = testUtils();
 
+	async function s256Challenge(verifier: string) {
+		return generateCodeChallenge(verifier);
+	}
+
 	it("should throw error when making requests outside the main process", async ({
 		setProcessType,
 	}) => {
@@ -111,6 +118,7 @@ describe("Electron", () => {
 		(globalThis as any)[kElectron] = new Map<string, string>([
 			["abc", "test-challenge"],
 		]);
+		const challenge = await s256Challenge("test-challenge");
 
 		const { error } = await proxyClient.signUp.email(
 			{
@@ -121,8 +129,7 @@ describe("Electron", () => {
 			{
 				query: {
 					client_id: "electron",
-					code_challenge: "test-challenge",
-					code_challenge_method: "plain",
+					code_challenge: challenge,
 					state: "abc",
 				},
 				onResponse: async (ctx) => {
@@ -148,6 +155,7 @@ describe("Electron", () => {
 		(globalThis as any)[kElectron] = new Map<string, string>([
 			["abc", "test-challenge"],
 		]);
+		const challenge = await s256Challenge("test-challenge");
 
 		const { data } = await proxyClient.signUp.email(
 			{
@@ -158,8 +166,7 @@ describe("Electron", () => {
 			{
 				query: {
 					client_id: "electron",
-					code_challenge: "test-challenge",
-					code_challenge_method: "plain",
+					code_challenge: challenge,
 					state: "abc",
 				},
 			},
@@ -171,10 +178,88 @@ describe("Electron", () => {
 		expect(data!.electron_authorization_code).toBeTypeOf("string");
 	});
 
+	it("should return the sign-in result when the transfer cookie holds another signed value", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [electron()],
+		});
+		const { secret } = await auth.$context;
+		const signUp = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({
+					email: "transfer-cookie-replay@test.com",
+					password: "password",
+					name: "Transfer Cookie Replay",
+					rememberMe: false,
+				}),
+			}),
+		);
+		const dontRemember = parseSetCookieHeader(
+			signUp.headers.get("set-cookie") ?? "",
+		).get("better-auth.dont_remember")?.value;
+		expect(dontRemember).toBeDefined();
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-in/email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: `better-auth.transfer_token=${dontRemember}`,
+				},
+				body: JSON.stringify({
+					email: "transfer-cookie-replay@test.com",
+					password: "password",
+				}),
+			}),
+		);
+		const text = await res.text();
+
+		expect(res.status).toBe(200);
+		expect(Object.keys(JSON.parse(text)).sort()).toEqual([
+			"redirect",
+			"token",
+			"user",
+		]);
+		expect(text).not.toContain(secret);
+	});
+
+	it("/electron/init-oauth-proxy should forward each Set-Cookie from the inner sign-in response as a separate header", async () => {
+		const innerHeaders = new Headers();
+		innerHeaders.append("set-cookie", "first.cookie=one; Path=/; HttpOnly");
+		innerHeaders.append("set-cookie", "second.cookie=two; Path=/; HttpOnly");
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					url: "https://provider.example/oauth/authorize",
+					redirect: true,
+				}),
+				{ status: 200, headers: innerHeaders },
+			),
+		);
+
+		const res = (await (auth.api as any).electronInitOAuthProxy({
+			query: {
+				provider: "google",
+				state: "x",
+				code_challenge: "y",
+				code_challenge_method: "S256",
+			},
+			asResponse: true,
+		})) as Response;
+
+		const setCookies = res.headers.getSetCookie();
+		expect(setCookies).toHaveLength(2);
+		expect(setCookies[0]).toMatch(/^first\.cookie=one/);
+		expect(setCookies[1]).toMatch(/^second\.cookie=two/);
+	});
+
 	it("should exchange token", async ({ setProcessType }) => {
 		setProcessType("browser");
 
-		const { user } = await auth.api.signInEmail({
+		const { user, token } = await auth.api.signInEmail({
 			body: {
 				email: "test@test.com",
 				password: "password",
@@ -182,9 +267,7 @@ describe("Electron", () => {
 		});
 
 		const codeVerifier = base64Url.encode(randomBytes(32));
-		const codeChallenge = base64Url.encode(
-			await createHash("SHA-256").digest(codeVerifier),
-		);
+		const codeChallenge = await s256Challenge(codeVerifier);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 		await (await auth.$context).adapter.create({
@@ -193,8 +276,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
+					sourceSessionTokenHash: await hashSessionToken(token),
 					codeChallenge,
-					codeChallengeMethod: "s256",
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300 * 1000),
@@ -223,20 +306,78 @@ describe("Electron", () => {
 		expect(mockElectron.safeStorage.encryptString).toHaveBeenCalled();
 	});
 
+	// The Electron authorization code is single-use. Two concurrent exchanges of
+	// the same valid token/state/code_verifier must yield exactly one session;
+	// the losing racer must be rejected because the code is consumed atomically.
+	it("should mint only one session for concurrent exchanges of the same code", async ({
+		setProcessType,
+	}) => {
+		setProcessType("browser");
+
+		const { user, token } = await auth.api.signUpEmail({
+			body: {
+				email: "concurrent-exchange@test.com",
+				password: "password",
+				name: "Concurrent Exchange",
+			},
+		});
+
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await generateCodeChallenge(codeVerifier);
+
+		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
+		await (await auth.$context).adapter.create({
+			model: "verification",
+			data: {
+				identifier: `electron:${identifier}`,
+				value: JSON.stringify({
+					userId: user.id,
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
+					codeChallengeMethod: "s256",
+					state: "abc",
+				}),
+				expiresAt: new Date(Date.now() + 300 * 1000),
+			},
+		});
+
+		const exchange = () =>
+			client.$fetch<any>("/electron/token", {
+				method: "POST",
+				body: {
+					token: identifier,
+					code_verifier: codeVerifier,
+					state: "abc",
+				},
+			});
+
+		const results = await Promise.all([exchange(), exchange()]);
+
+		const succeeded = results.filter((r) => r.data?.token);
+		const failed = results.filter((r) => r.error);
+
+		expect(succeeded).toHaveLength(1);
+		expect(failed).toHaveLength(1);
+		expect(failed[0]?.error?.status).toBe(404);
+	});
+
 	it("should emit authenticated event on success", async ({
 		setProcessType,
 	}) => {
 		setProcessType("browser");
 
-		const { user } = await auth.api.signInEmail({
+		const { user, token } = await auth.api.signInEmail({
 			body: {
 				email: "test@test.com",
 				password: "password",
 			},
 		});
 
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
+
 		(globalThis as any)[kElectron] = new Map<string, string>([
-			["abc", "test-challenge"],
+			["abc", codeVerifier],
 		]);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -246,8 +387,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
-					codeChallenge: "test-challenge",
-					codeChallengeMethod: "plain",
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300 * 1000),
@@ -300,15 +441,18 @@ describe("Electron", () => {
 
 	it("should reject expired tokens", async ({ setProcessType }) => {
 		setProcessType("browser");
-		const { user } = await auth.api.signInEmail({
+		const { user, token } = await auth.api.signInEmail({
 			body: {
 				email: "test@test.com",
 				password: "password",
 			},
 		});
 
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
+
 		(globalThis as any)[kElectron] = new Map<string, string>([
-			["abc", "test-challenge"],
+			["abc", codeVerifier],
 		]);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -318,8 +462,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
-					codeChallenge: "test-challenge",
-					codeChallengeMethod: "plain",
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 999),
@@ -383,12 +527,182 @@ describe("Electron", () => {
 		);
 	});
 
-	it("should error when user referenced by token does not exist", async ({
+	/**
+	 * Verification rows are readable by hooks and exports.
+	 */
+	it("stores a digest of the issuing session token, not the token", async () => {
+		const { auth, testUser } = await getTestInstance({
+			plugins: [electron()],
+		});
+		const codeVerifier = base64Url.encode(randomBytes(32));
+
+		const signIn = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+			},
+			query: {
+				client_id: "electron",
+				code_challenge: await s256Challenge(codeVerifier),
+				state: "abc",
+			},
+		});
+
+		const { token, electron_authorization_code: identifier } =
+			signIn as typeof signIn & { electron_authorization_code: string };
+		const ctx = await auth.$context;
+		const row = await ctx.internalAdapter.findVerificationValue(
+			`electron:${identifier}`,
+		);
+		expect(row?.value).not.toContain(token);
+		expect(JSON.parse(row!.value)).toMatchObject({
+			sourceSessionTokenHash: await hashSessionToken(token),
+		});
+
+		const exchange = await auth.handler(
+			new Request("http://localhost:3000/api/auth/electron/token", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({
+					token: identifier,
+					code_verifier: codeVerifier,
+					state: "abc",
+				}),
+			}),
+		);
+		expect(exchange.status).toBe(200);
+	});
+
+	it("should reject a code once the session that issued it is revoked", async () => {
+		const { auth, testUser } = await getTestInstance({
+			plugins: [electron()],
+		});
+
+		const { user, token } = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+			},
+		});
+
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
+
+		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
+		const ctx = await auth.$context;
+		await ctx.adapter.create({
+			model: "verification",
+			data: {
+				identifier: `electron:${identifier}`,
+				value: JSON.stringify({
+					userId: user.id,
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
+					state: "abc",
+				}),
+				expiresAt: new Date(Date.now() + 300_000),
+			},
+		});
+		await ctx.internalAdapter.deleteSession(token);
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/electron/token", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({
+					token: identifier,
+					code_verifier: codeVerifier,
+					state: "abc",
+				}),
+			}),
+		);
+
+		expect(res.status).toBe(404);
+		expect(res.headers.get("set-cookie")).toBeNull();
+	});
+
+	/**
+	 * Session caches can outlive a user removed from the database.
+	 */
+	it("rejects a source session whose user no longer exists", async () => {
+		const storage = new Map<string, string>();
+		const { auth, testUser } = await getTestInstance({
+			plugins: [electron()],
+			secondaryStorage: {
+				async get(key) {
+					return storage.get(key) ?? null;
+				},
+				async set(key, value) {
+					storage.set(key, value);
+				},
+				async delete(key) {
+					storage.delete(key);
+				},
+				async getAndDelete(key) {
+					const value = storage.get(key) ?? null;
+					storage.delete(key);
+					return value;
+				},
+			},
+		});
+		const { user, token } = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const codeChallenge = await generateCodeChallenge(codeVerifier);
+		const identifier = generateRandomString(32);
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.createVerificationValue({
+			identifier: `electron:${identifier}`,
+			value: JSON.stringify({
+				userId: user.id,
+				sourceSessionTokenHash: await hashSessionToken(token),
+				codeChallenge,
+				state: "abc",
+			}),
+			expiresAt: new Date(Date.now() + 300_000),
+		});
+		await ctx.adapter.delete({
+			model: "user",
+			where: [
+				{
+					field: "id",
+					value: user.id,
+				},
+			],
+		});
+
+		await expect(
+			auth.api.electronToken({
+				body: {
+					token: identifier,
+					code_verifier: codeVerifier,
+					state: "abc",
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "USER_NOT_FOUND",
+			},
+		});
+	});
+
+	it("should reject a code without a bound source session", async ({
 		setProcessType,
 	}) => {
 		setProcessType("browser");
 
-		// Create verification referencing a non-existent user id
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
+
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 		await (await auth.$context).adapter.create({
 			model: "verification",
@@ -396,8 +710,7 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: "non-existent-user",
-					codeChallenge: "x",
-					codeChallengeMethod: "plain",
+					codeChallenge,
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300_000),
@@ -408,7 +721,11 @@ describe("Electron", () => {
 			client
 				.$fetch("/electron/token", {
 					method: "POST",
-					body: { token: identifier, code_verifier: "x", state: "abc" },
+					body: {
+						token: identifier,
+						code_verifier: codeVerifier,
+						state: "abc",
+					},
 					throw: true,
 					customFetchImpl: (url, init) => {
 						const req = new Request(url.toString(), init);
@@ -420,7 +737,7 @@ describe("Electron", () => {
 				}),
 		).rejects.toThrow(
 			expect.objectContaining({
-				code: auth.$ERROR_CODES.USER_NOT_FOUND.code,
+				code: auth.$ERROR_CODES.INVALID_TOKEN.code,
 			}),
 		);
 	});
@@ -430,13 +747,16 @@ describe("Electron", () => {
 	}) => {
 		setProcessType("browser");
 
-		const { user } = await auth.api.signUpEmail({
+		const { user, token } = await auth.api.signUpEmail({
 			body: {
 				name: "Test User",
 				email: "test-create-session-null@test.com",
 				password: "password",
 			},
 		});
+
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 		await (await auth.$context).adapter.create({
@@ -445,8 +765,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
-					codeChallenge: "x",
-					codeChallengeMethod: "plain",
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300_000),
@@ -460,7 +780,11 @@ describe("Electron", () => {
 			await expect(
 				client.$fetch("/electron/token", {
 					method: "POST",
-					body: { token: identifier, code_verifier: "x", state: "abc" },
+					body: {
+						token: identifier,
+						code_verifier: codeVerifier,
+						state: "abc",
+					},
 					throw: true,
 					customFetchImpl: (url, init) => {
 						const req = new Request(url.toString(), init);
@@ -515,15 +839,18 @@ describe("Electron", () => {
 			getWindow: () => mockElectron.BrowserWindow,
 		});
 
-		const { user } = await auth.api.signInEmail({
+		const { user, token } = await auth.api.signInEmail({
 			body: {
 				email: "test@test.com",
 				password: "password",
 			},
 		});
 
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
+
 		(globalThis as any)[kElectron] = new Map<string, string>([
-			["abc", "test-challenge"],
+			["abc", codeVerifier],
 		]);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -533,8 +860,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
-					codeChallenge: "test-challenge",
-					codeChallengeMethod: "plain",
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300 * 1000),
@@ -569,15 +896,18 @@ describe("Electron", () => {
 
 		expect(authenticateHandler).toBeDefined();
 
-		const { user } = await auth.api.signInEmail({
+		const { user, token } = await auth.api.signInEmail({
 			body: {
 				email: "test@test.com",
 				password: "password",
 			},
 		});
 
+		const codeVerifier = base64Url.encode(randomBytes(32));
+		const codeChallenge = await s256Challenge(codeVerifier);
+
 		(globalThis as any)[kElectron] = new Map<string, string>([
-			["abc", "test-challenge"],
+			["abc", codeVerifier],
 		]);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -587,8 +917,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
-					codeChallenge: "test-challenge",
-					codeChallengeMethod: "plain",
+					sourceSessionTokenHash: await hashSessionToken(token),
+					codeChallenge,
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300 * 1000),
@@ -610,7 +940,7 @@ describe("Electron", () => {
 	}) => {
 		setProcessType("browser");
 
-		const { user } = await auth.api.signUpEmail({
+		const { user, token } = await auth.api.signUpEmail({
 			body: {
 				name: "Test User",
 				email: "test-delete-verification@test.com",
@@ -619,9 +949,7 @@ describe("Electron", () => {
 		});
 
 		const codeVerifier = base64Url.encode(randomBytes(32));
-		const codeChallenge = base64Url.encode(
-			await createHash("SHA-256").digest(codeVerifier),
-		);
+		const codeChallenge = await s256Challenge(codeVerifier);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 		await (await auth.$context).adapter.create({
@@ -630,8 +958,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
+					sourceSessionTokenHash: await hashSessionToken(token),
 					codeChallenge,
-					codeChallengeMethod: "s256",
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300 * 1000),
@@ -639,7 +967,6 @@ describe("Electron", () => {
 		});
 
 		const ctx = await auth.$context;
-		const spy = vi.spyOn(ctx.internalAdapter, "deleteVerificationByIdentifier");
 
 		const { data } = await client.$fetch<any>("/electron/token", {
 			method: "POST",
@@ -652,7 +979,11 @@ describe("Electron", () => {
 
 		expect(data?.token).toBeDefined();
 		expect(data?.user.id).toBe(user.id);
-		expect(spy).toHaveBeenCalled();
+
+		const remaining = await ctx.internalAdapter.findVerificationValue(
+			`electron:${identifier}`,
+		);
+		expect(remaining).toBeNull();
 	});
 
 	describe("transferUser", () => {
@@ -783,6 +1114,125 @@ describe("Electron", () => {
 		);
 	});
 
+	it("should not reject the open-url listener when a deep link fails to authenticate", async ({
+		setProcessType,
+	}) => {
+		setProcessType("browser");
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		const consoleError = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+
+		try {
+			client.setupMain({
+				scheme: true,
+			});
+			const openURL = mockElectron.app.on.mock.calls
+				.filter(([event]) => event === "open-url")
+				.at(-1)?.[1];
+
+			// No code verifier is stored for this state, so authentication throws.
+			const url = `${options.protocol.scheme}://auth/callback#token=${encodeRedirectToken("identifier", "unknown-state")}`;
+			await expect(openURL({}, url)).resolves.toBeUndefined();
+			expect(consoleError).toHaveBeenCalled();
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			consoleError.mockRestore();
+		}
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12487
+	 * @see https://www.electronjs.org/docs/latest/api/app#event-second-instance
+	 */
+	describe("deep link arguments", () => {
+		const url = `${options.protocol.scheme}://auth/callback#token=${encodeRedirectToken("identifier", "unknown-state")}`;
+
+		const withWindows = async (run: () => Promise<void>) => {
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			const argv = process.argv;
+			Object.defineProperty(process, "platform", { value: "win32" });
+			const consoleError = vi
+				.spyOn(console, "error")
+				.mockImplementation(() => {});
+			try {
+				await run();
+				// No code verifier is stored for this state, so a handled link fails to authenticate.
+				expect(consoleError).toHaveBeenCalledWith(
+					"Error while handling deep link",
+					expect.anything(),
+				);
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+				process.argv = argv;
+				consoleError.mockRestore();
+			}
+		};
+
+		it("handles the callback when Chromium appends switches to a second instance", async ({
+			setProcessType,
+		}) => {
+			setProcessType("browser");
+			await withWindows(async () => {
+				client.setupMain({
+					scheme: true,
+					getWindow: () => null,
+				});
+				const secondInstance = mockElectron.app.on.mock.calls
+					.filter(([event]) => event === "second-instance")
+					.at(-1)?.[1];
+
+				await secondInstance(
+					{},
+					["C:\\app\\app.exe", url, "--original-process-start-time=13371337"],
+					"C:\\app",
+					null,
+				);
+			});
+		});
+
+		it("handles the callback on a cold start that is not the first argument", async ({
+			setProcessType,
+		}) => {
+			setProcessType("browser");
+			await withWindows(async () => {
+				// `electron .` puts the app path before the callback.
+				process.argv = ["electron.exe", "C:\\app", url];
+				client.setupMain({
+					scheme: true,
+				});
+				await vi.waitFor(() => {
+					expect(console.error).toHaveBeenCalled();
+				});
+			});
+		});
+
+		/**
+		 * @see https://www.rfc-editor.org/rfc/rfc3986#section-3.1
+		 */
+		it("matches the callback scheme case-insensitively", async ({
+			setProcessType,
+		}) => {
+			setProcessType("browser");
+			await withWindows(async () => {
+				process.argv = [
+					"C:\\app\\app.exe",
+					url.replace(
+						options.protocol.scheme,
+						options.protocol.scheme.toUpperCase(),
+					),
+				];
+				client.setupMain({
+					scheme: true,
+				});
+				await vi.waitFor(() => {
+					expect(console.error).toHaveBeenCalled();
+				});
+			});
+		});
+	});
+
 	it("should add client origin to CSP if missing", async ({
 		setProcessType,
 	}) => {
@@ -824,7 +1274,7 @@ describe("Electron", () => {
 		it("should require pkce", async ({ setProcessType }) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signInEmail({
+			const { user, token } = await auth.api.signInEmail({
 				body: {
 					email: "test@test.com",
 					password: "password",
@@ -838,6 +1288,7 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
+						sourceSessionTokenHash: await hashSessionToken(token),
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
 				},
@@ -857,15 +1308,18 @@ describe("Electron", () => {
 		it("should require a state parameter", async ({ setProcessType }) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signInEmail({
+			const { user, token } = await auth.api.signInEmail({
 				body: {
 					email: "test@test.com",
 					password: "password",
 				},
 			});
 
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
+
 			(globalThis as any)[kElectron] = new Map<string, string>([
-				["abc", "test-challenge"],
+				["abc", codeVerifier],
 			]);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -875,8 +1329,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
-						codeChallenge: "test-challenge",
-						codeChallengeMethod: "plain",
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge,
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
 				},
@@ -899,15 +1353,18 @@ describe("Electron", () => {
 		}) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signInEmail({
+			const { user, token } = await auth.api.signInEmail({
 				body: {
 					email: "test@test.com",
 					password: "password",
 				},
 			});
 
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
+
 			(globalThis as any)[kElectron] = new Map<string, string>([
-				["abc", "test-challenge"],
+				["abc", codeVerifier],
 			]);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -917,8 +1374,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
-						codeChallenge: "test-challenge",
-						codeChallengeMethod: "plain",
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge,
 						state: "def",
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
@@ -945,7 +1402,7 @@ describe("Electron", () => {
 		}) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signInEmail({
+			const { user, token } = await auth.api.signInEmail({
 				body: { email: "test@test.com", password: "password" },
 			});
 
@@ -956,6 +1413,7 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
+						sourceSessionTokenHash: await hashSessionToken(token),
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300_000),
@@ -980,14 +1438,12 @@ describe("Electron", () => {
 		}) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signInEmail({
+			const { user, token } = await auth.api.signInEmail({
 				body: { email: "test@test.com", password: "password" },
 			});
 
 			const actualVerifier = base64Url.encode(randomBytes(32));
-			const actualChallenge = base64Url.encode(
-				await createHash("SHA-256").digest(actualVerifier),
-			);
+			const actualChallenge = await s256Challenge(actualVerifier);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 			await (await auth.$context).adapter.create({
@@ -996,8 +1452,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
+						sourceSessionTokenHash: await hashSessionToken(token),
 						codeChallenge: actualChallenge,
-						codeChallengeMethod: "s256",
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300_000),
@@ -1021,14 +1477,191 @@ describe("Electron", () => {
 				}),
 			).rejects.toThrowError("BAD_REQUEST");
 		});
+
+		it("should reject a non-S256 (plaintext) challenge at the token endpoint", async ({
+			setProcessType,
+		}) => {
+			setProcessType("browser");
+
+			const { user, token } = await auth.api.signInEmail({
+				body: { email: "test@test.com", password: "password" },
+			});
+
+			// A plaintext-PKCE row (challenge equals the raw verifier) is what the
+			// pre-hardening flow could persist. It must never be exchangeable: the
+			// token endpoint always verifies the verifier's SHA-256 digest.
+			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
+			await (await auth.$context).adapter.create({
+				model: "verification",
+				data: {
+					identifier: `electron:${identifier}`,
+					value: JSON.stringify({
+						userId: user.id,
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge: "attacker-challenge",
+						state: "abc",
+					}),
+					expiresAt: new Date(Date.now() + 300_000),
+				},
+			});
+
+			const res = await client.$fetch("/electron/token", {
+				method: "POST",
+				body: {
+					token: identifier,
+					code_verifier: "attacker-challenge",
+					state: "abc",
+				},
+				customFetchImpl: (url, init) => {
+					const req = new Request(url.toString(), init);
+					return auth.handler(req);
+				},
+			});
+			expect((res.error as any)?.code).toBe(
+				ELECTRON_ERROR_CODES.INVALID_CODE_VERIFIER.code,
+			);
+		});
+
+		it("should issue an authorization code for an S256 PKCE challenge", async () => {
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
+
+			(globalThis as any)[kElectron] = new Map<string, string>([
+				["abc", codeVerifier],
+			]);
+
+			const { data } = await proxyClient.signUp.email(
+				{
+					email: "pkce-default-s256@test.com",
+					password: "password",
+					name: "Default S256",
+				},
+				{
+					query: {
+						client_id: "electron",
+						code_challenge: codeChallenge,
+						state: "abc",
+					},
+				},
+			);
+
+			expect(data).not.toBeNull();
+			expect(data).toHaveProperty("electron_authorization_code");
+		});
+
+		it("should forward the challenge to sign-in/social without a method param", async () => {
+			const { auth: proxyAuth } = testUtils({
+				plugins: [electron()],
+			});
+			const { runMigrations } = await getMigrations(proxyAuth.options);
+			await runMigrations();
+
+			let capturedUrl: string | null = null;
+			const originalFetch = globalThis.fetch;
+
+			//@ts-expect-error - intentionally mocking fetch
+			globalThis.fetch = async (input: any, init?: any) => {
+				const url =
+					typeof input === "string"
+						? input
+						: input instanceof URL
+							? input.toString()
+							: input.url;
+				if (url.includes("/sign-in/social")) {
+					capturedUrl = url;
+				}
+				return proxyAuth.handler(new Request(url, init));
+			};
+			try {
+				const codeChallenge = await s256Challenge("test-verifier");
+				await proxyAuth.handler(
+					new Request(
+						`http://localhost:3000/api/auth/electron/init-oauth-proxy?provider=google&state=abc&code_challenge=${encodeURIComponent(codeChallenge)}`,
+						{ method: "GET" },
+					),
+				);
+				expect(capturedUrl).not.toBeNull();
+				const params = new URLSearchParams(new URL(capturedUrl!).search);
+				expect(params.get("code_challenge")).toBe(codeChallenge);
+				expect(params.get("code_challenge_method")).toBeNull();
+			} finally {
+				globalThis.fetch = originalFetch;
+			}
+		});
+	});
+
+	describe("origin header hardening", () => {
+		it("should not substitute electron-origin into Origin", async () => {
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+					headers: {
+						"electron-origin": "myapp:/",
+					},
+				}),
+			);
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			expect(body).toBeNull();
+		});
+
+		it("should accept requests with direct origin header from electron client", async () => {
+			await auth.api.signUpEmail({
+				body: {
+					email: "origin-direct@test.com",
+					password: "password",
+					name: "Origin Direct",
+				},
+			});
+
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/sign-in/email", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						origin: "myapp:/",
+					},
+					body: JSON.stringify({
+						email: "origin-direct@test.com",
+						password: "password",
+					}),
+				}),
+			);
+			expect(res.status).toBe(200);
+		});
+
+		it("should not use electron-origin to spoof origin in hooks", async () => {
+			let observedOrigin: string | null = null;
+			const { auth: authInstance } = testUtils({
+				plugins: [electron()],
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						observedOrigin = ctx.request?.headers.get("origin") ?? null;
+					}),
+				},
+			});
+			const { runMigrations } = await getMigrations(authInstance.options);
+			await runMigrations();
+			await authInstance.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+					headers: {
+						"electron-origin": "http://attacker.com",
+					},
+				}),
+			);
+			expect(observedOrigin).not.toBe("http://attacker.com");
+		});
 	});
 
 	describe("cookies", () => {
 		async function setupSessionWithTokenExchange() {
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
 			(globalThis as any)[kElectron] = new Map<string, string>([
-				["abc", "test-challenge"],
+				["abc", codeVerifier],
 			]);
-			const { user } = await auth.api.signInEmail({
+			const { user, token } = await auth.api.signInEmail({
 				body: { email: "test@test.com", password: "password" },
 			});
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -1038,8 +1671,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
-						codeChallenge: "test-challenge",
-						codeChallengeMethod: "plain",
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge,
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
@@ -1049,7 +1682,7 @@ describe("Electron", () => {
 				method: "POST",
 				body: {
 					token: identifier,
-					code_verifier: "test-challenge",
+					code_verifier: codeVerifier,
 					state: "abc",
 				},
 			});
@@ -1225,24 +1858,24 @@ describe("Electron", () => {
 			password: "password",
 		});
 
-		const before = client.$store.atoms.session!.get();
+		const { refetch } = client.$store.atoms.session!.get();
 		await client.signOut();
-		const after = client.$store.atoms.session!.get();
-
-		expect(after).toMatchObject({
-			...before,
-			data: null,
-			error: null,
-			isPending: false,
+		await vi.waitFor(() => {
+			expect(client.$store.atoms.session!.get()).toEqual({
+				data: null,
+				error: null,
+				isPending: false,
+				isRefetching: false,
+				refetch,
+			});
 		});
 	});
 
-	it("should modify origin header to electron origin if origin is not set", async ({
+	it("should set origin header directly from electron client", async ({
 		setProcessType,
 	}) => {
 		setProcessType("browser");
 
-		let originalOrigin: string | null = null;
 		let origin: string | null = null;
 		const { auth, client } = testUtils({
 			hooks: {
@@ -1250,16 +1883,7 @@ describe("Electron", () => {
 					origin = ctx.request?.headers.get("origin") ?? null;
 				}),
 			},
-			plugins: [
-				{
-					id: "test",
-					async onRequest(request, ctx) {
-						const origin = request.headers.get("origin");
-						originalOrigin = origin;
-					},
-				},
-				electron(),
-			],
+			plugins: [electron()],
 		});
 		const { runMigrations } = await getMigrations(auth.options);
 		await runMigrations();
@@ -1270,17 +1894,16 @@ describe("Electron", () => {
 			callbackURL: "http://localhost:3000/callback",
 		});
 		expect(origin).toBe("myapp:/");
-		expect(originalOrigin).toBeNull();
 	});
 
-	it("should not modify origin header if origin is set", async ({
+	it("should allow caller to override origin header", async ({
 		setProcessType,
 	}) => {
 		setProcessType("browser");
 
-		const originalOrigin = "test.com";
 		let origin: string | null = null;
 		const { auth, client } = testUtils({
+			trustedOrigins: ["http://custom-origin.com"],
 			hooks: {
 				before: createAuthMiddleware(async (ctx) => {
 					origin = ctx.request?.headers.get("origin") ?? null;
@@ -1299,21 +1922,21 @@ describe("Electron", () => {
 			},
 			{
 				headers: {
-					origin: originalOrigin,
+					origin: "http://custom-origin.com",
 				},
 			},
 		);
-		expect(origin).toBe(originalOrigin);
+		expect(origin).toBe("http://custom-origin.com");
 	});
 
-	it("should not modify origin header if disableOriginOverride is set", async ({
+	it("should not use electron-origin header for origin substitution", async ({
 		setProcessType,
 	}) => {
 		setProcessType("browser");
 
 		let origin: string | null = null;
-		const { auth, client } = testUtils({
-			plugins: [electron({ disableOriginOverride: true })],
+		const { auth } = testUtils({
+			plugins: [electron()],
 			hooks: {
 				before: createAuthMiddleware(async (ctx) => {
 					origin = ctx.request?.headers.get("origin") ?? null;
@@ -1322,13 +1945,15 @@ describe("Electron", () => {
 		});
 		const { runMigrations } = await getMigrations(auth.options);
 		await runMigrations();
-		await client.signUp.email({
-			name: "Test User",
-			email: "test@test.com",
-			password: "password",
-			callbackURL: "http://localhost:3000/callback",
-		});
-		expect(origin).toBe(null);
+		await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				method: "GET",
+				headers: {
+					"electron-origin": "http://attacker.com",
+				},
+			}),
+		);
+		expect(origin).not.toBe("http://attacker.com");
 	});
 
 	it("should register ipc handlers", async ({ setProcessType }) => {
@@ -1357,7 +1982,7 @@ describe("Electron", () => {
 	it("should not store when encryption fails", async ({ setProcessType }) => {
 		setProcessType("browser");
 
-		const { user } = await auth.api.signUpEmail({
+		const { user, token } = await auth.api.signUpEmail({
 			body: {
 				name: "Sage Storage Test",
 				email: "safe-storage@test.com",
@@ -1366,9 +1991,7 @@ describe("Electron", () => {
 		});
 
 		const codeVerifier = base64Url.encode(randomBytes(32));
-		const codeChallenge = base64Url.encode(
-			await createHash("SHA-256").digest(codeVerifier),
-		);
+		const codeChallenge = await s256Challenge(codeVerifier);
 
 		const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 		await (await auth.$context).adapter.create({
@@ -1377,8 +2000,8 @@ describe("Electron", () => {
 				identifier: `electron:${identifier}`,
 				value: JSON.stringify({
 					userId: user.id,
+					sourceSessionTokenHash: await hashSessionToken(token),
 					codeChallenge,
-					codeChallengeMethod: "s256",
 					state: "abc",
 				}),
 				expiresAt: new Date(Date.now() + 300 * 1000),
@@ -1430,7 +2053,7 @@ describe("Electron", () => {
 				],
 			});
 
-			const { user } = await auth.api.signUpEmail({
+			const { user, token } = await auth.api.signUpEmail({
 				body: {
 					name: "Memory Storage Test",
 					email: "memory-storage@test.com",
@@ -1439,9 +2062,7 @@ describe("Electron", () => {
 			});
 
 			const codeVerifier = base64Url.encode(randomBytes(32));
-			const codeChallenge = base64Url.encode(
-				await createHash("SHA-256").digest(codeVerifier),
-			);
+			const codeChallenge = await s256Challenge(codeVerifier);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
 			await (await auth.$context).adapter.create({
@@ -1450,8 +2071,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
+						sourceSessionTokenHash: await hashSessionToken(token),
 						codeChallenge,
-						codeChallengeMethod: "s256",
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
@@ -1627,7 +2248,7 @@ describe("Electron", () => {
 		}) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signUpEmail({
+			const { user, token } = await auth.api.signUpEmail({
 				body: {
 					email: "sanitize-strip@test.com",
 					password: "password",
@@ -1635,8 +2256,11 @@ describe("Electron", () => {
 				},
 			});
 
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
+
 			(globalThis as any)[kElectron] = new Map<string, string>([
-				["abc", "test-challenge"],
+				["abc", codeVerifier],
 			]);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -1646,8 +2270,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
-						codeChallenge: "test-challenge",
-						codeChallengeMethod: "plain",
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge,
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
@@ -1685,7 +2309,7 @@ describe("Electron", () => {
 		}) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signUpEmail({
+			const { user, token } = await auth.api.signUpEmail({
 				body: {
 					email: "sanitize-throw@test.com",
 					password: "password",
@@ -1693,8 +2317,11 @@ describe("Electron", () => {
 				},
 			});
 
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
+
 			(globalThis as any)[kElectron] = new Map<string, string>([
-				["abc", "test-challenge"],
+				["abc", codeVerifier],
 			]);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -1704,8 +2331,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
-						codeChallenge: "test-challenge",
-						codeChallengeMethod: "plain",
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge,
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
@@ -1869,7 +2496,7 @@ describe("Electron", () => {
 		it("should apply async sanitizeUser", async ({ setProcessType }) => {
 			setProcessType("browser");
 
-			const { user } = await auth.api.signUpEmail({
+			const { user, token } = await auth.api.signUpEmail({
 				body: {
 					email: "sanitize-async@test.com",
 					password: "password",
@@ -1877,8 +2504,11 @@ describe("Electron", () => {
 				},
 			});
 
+			const codeVerifier = base64Url.encode(randomBytes(32));
+			const codeChallenge = await s256Challenge(codeVerifier);
+
 			(globalThis as any)[kElectron] = new Map<string, string>([
-				["abc", "test-challenge"],
+				["abc", codeVerifier],
 			]);
 
 			const identifier = generateRandomString(16, "A-Z", "a-z", "0-9");
@@ -1888,8 +2518,8 @@ describe("Electron", () => {
 					identifier: `electron:${identifier}`,
 					value: JSON.stringify({
 						userId: user.id,
-						codeChallenge: "test-challenge",
-						codeChallengeMethod: "plain",
+						sourceSessionTokenHash: await hashSessionToken(token),
+						codeChallenge,
 						state: "abc",
 					}),
 					expiresAt: new Date(Date.now() + 300 * 1000),
@@ -2221,5 +2851,45 @@ describe("Electron", () => {
 				expect(result).not.toBeNull();
 			});
 		});
+	});
+});
+
+describe("cookies getCookie", () => {
+	it("serializes stored cookies into a Cookie header string", () => {
+		const stored = JSON.stringify({
+			"better-auth.session_token": { value: "abc", expires: null },
+		});
+		expect(getCookie(stored)).toBe("better-auth.session_token=abc");
+	});
+
+	it("joins multiple stored cookies with `; ` without a leading separator", () => {
+		const stored = JSON.stringify({
+			a: { value: "1", expires: null },
+			b: { value: "2", expires: null },
+		});
+		expect(getCookie(stored)).toBe("a=1; b=2");
+	});
+
+	it("percent-encodes stored values containing reserved cookie-octet bytes", () => {
+		const stored = JSON.stringify({
+			session: { value: "safe", expires: null },
+			pref: { value: "foo;bar=baz", expires: null },
+		});
+		expect(getCookie(stored)).toBe("session=safe; pref=foo%3Bbar%3Dbaz");
+	});
+
+	it("skips stored entries whose name violates the cookie-name token", () => {
+		const stored = JSON.stringify({
+			session: { value: "safe", expires: null },
+			"bad name": { value: "x", expires: null },
+		});
+		expect(getCookie(stored)).toBe("session=safe");
+	});
+
+	it("skips expired entries", () => {
+		const stored = JSON.stringify({
+			session: { value: "abc", expires: new Date(0).toISOString() },
+		});
+		expect(getCookie(stored)).toBe("");
 	});
 });

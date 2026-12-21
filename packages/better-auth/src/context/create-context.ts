@@ -6,12 +6,18 @@ import type {
 import { getBetterAuthVersion } from "@better-auth/core/context";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
+import {
+	redactSecondaryStorageErrors,
+	runtimeSchemaCheckFor,
+	schemaCheckFor,
+} from "@better-auth/core/db/internal";
 import { createLogger, env, isProduction, isTest } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { OAuthProvider } from "@better-auth/core/oauth2";
 import type { SocialProviders } from "@better-auth/core/social-providers";
 import { socialProviders } from "@better-auth/core/social-providers";
 import { generateId } from "@better-auth/core/utils/id";
+import { findInvalidTrustedProxies } from "@better-auth/core/utils/ip";
 import { createTelemetry } from "@better-auth/telemetry";
 import defu from "defu";
 import type { Entries } from "type-fest";
@@ -35,6 +41,7 @@ import {
 	parseSecretsEnv,
 	validateSecretsArray,
 } from "./secret-utils";
+import { hasServerSessionStore } from "./store-capabilities";
 
 /**
  * Estimates the entropy of a string in bits.
@@ -96,8 +103,13 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 	options: Options,
 	getDatabaseType: (database: Options["database"]) => string,
 ): Promise<AuthContext<Options>> {
-	//set default options for stateless mode
-	if (!options.database) {
+	// secondaryStorage is a durable server-side session store, so treat it like
+	// a database for session cache defaults.
+	const isStateful = hasServerSessionStore(options);
+
+	// Cookie-cached sessions stand in for a durable store; only default them on
+	// when there is no durable store at all.
+	if (!isStateful) {
 		options = defu(options, {
 			session: {
 				cookieCache: {
@@ -107,8 +119,15 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 					maxAge: options.session?.expiresIn || 60 * 60 * 24 * 7, // match session expiresIn, default 7 days
 				},
 			},
+		}) as Options;
+	}
+
+	// secondaryStorage holds sessions and verification, not account records, so
+	// without a primary database the account (and its OAuth tokens) only has a
+	// durable home in a cookie. Keep it enabled whenever there is no database.
+	if (!options.database) {
+		options = defu(options, {
 			account: {
-				storeStateStrategy: "cookie" as const,
 				storeAccountCookie: true,
 			},
 		}) as Options;
@@ -144,7 +163,7 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 	) {
 		baseURLWarnEmitted = true;
 		logger.warn(
-			`[better-auth] Base URL could not be determined at startup. It will be inferred from the first incoming request. For reliable redirects and callbacks, set the BETTER_AUTH_URL environment variable or the baseURL option.`,
+			`[better-auth] Base URL is not set. Set the baseURL option or BETTER_AUTH_URL env, or use a dynamic baseURL with allowedHosts for multi-host setups. Without it the origin is derived from the incoming request, and callbacks and redirects may not work correctly.`,
 		);
 	}
 
@@ -189,9 +208,23 @@ Most of the features of Better Auth will not work correctly.`,
 				: "",
 		basePath: options.basePath || "/api/auth",
 		plugins: plugins.concat(internalPlugins),
+		secondaryStorage:
+			options.secondaryStorage &&
+			redactSecondaryStorageErrors(options.secondaryStorage),
 	};
 
 	checkEndpointConflicts(options, logger);
+
+	const trustedProxies = options.advanced?.ipAddress?.trustedProxies;
+	if (trustedProxies && trustedProxies.length > 0) {
+		const invalid = findInvalidTrustedProxies(trustedProxies);
+		if (invalid.length > 0) {
+			logger.warn(
+				`Ignoring invalid \`advanced.ipAddress.trustedProxies\` entries: ${invalid.join(", ")}. Each entry must be an IP address or CIDR range.`,
+			);
+		}
+	}
+
 	const cookies = getCookies(options);
 	const tables = getAuthTables(options);
 	// TODO(#9294): allow registering the same provider multiple times under
@@ -271,7 +304,7 @@ Most of the features of Better Auth will not work correctly.`,
 		oauthConfig: {
 			storeStateStrategy:
 				options.account?.storeStateStrategy ||
-				(options.database ? "database" : "cookie"),
+				(isStateful ? "database" : "cookie"),
 			skipStateCookieCheck: !!options.account?.skipStateCookieCheck,
 		},
 		tables,
@@ -304,7 +337,6 @@ Most of the features of Better Auth will not work correctly.`,
 				// `refreshCache` is intended for fully stateless / DB-less setups.
 				// If a server-side store is configured, prefer fetching/refreshing from that source
 				// and disable stateless refresh behavior to avoid confusing/unsafe configurations.
-				const isStateful = !!options.database || !!options.secondaryStorage;
 				if (isStateful && refreshCache) {
 					logger.warn(
 						"[better-auth] `session.cookieCache.refreshCache` is enabled while `database` or `secondaryStorage` is configured. `refreshCache` is meant for stateless (DB-less) setups. Disabling `refreshCache` — remove it from your config to silence this warning.",
@@ -417,5 +449,7 @@ Most of the features of Better Auth will not work correctly.`,
 		await initOrPromise;
 	}
 
+	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);
+	ctx.explicitSchemaCheck = schemaCheckFor(ctx.adapter);
 	return ctx as unknown as AuthContext<Options>;
 }

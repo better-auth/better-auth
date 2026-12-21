@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type {
 	AuthenticationExtensionsClientInputs,
 	AuthenticationResponseJSON,
+	COSEAlgorithmIdentifier,
 	CredentialDeviceType,
 	RegistrationResponseJSON,
 	VerifiedAuthenticationResponse,
@@ -39,6 +40,15 @@ export type PasskeyExtensionsResolver =
 
 export interface PasskeyRegistrationOptions {
 	/**
+	 * COSE algorithms to offer for new credentials, most preferred first.
+	 * Registration verification accepts only algorithms in this list when set.
+	 * By default, registration offers EdDSA, ES256, and RS256 and uses the
+	 * bundled SimpleWebAuthn registration allowlist. ES384 requires an explicit list.
+	 * An empty list, duplicate IDs, or IDs unsupported by the bundled
+	 * SimpleWebAuthn throw when the plugin is created.
+	 */
+	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
+	/**
 	 * Require an authenticated session for passkey registration.
 	 *
 	 * @default true
@@ -56,7 +66,13 @@ export interface PasskeyRegistrationOptions {
 		| undefined;
 	/**
 	 * Callback after a successful registration verification.
-	 * Useful for user linking or auditing.
+	 * Useful for user linking, auditing, or labeling the passkey.
+	 *
+	 * Return `userId` to attribute the passkey to a different user. Return `name`
+	 * to set the stored label when the client did not provide one; the AAGUID is
+	 * available via `verification.registrationInfo?.aaguid`. A non-empty
+	 * client-supplied name always takes precedence over the returned `name`;
+	 * whitespace-only input is treated as absent.
 	 */
 	afterVerification?:
 		| ((args: {
@@ -65,7 +81,7 @@ export interface PasskeyRegistrationOptions {
 				user: PasskeyRegistrationUser;
 				clientData: RegistrationResponseJSON;
 				context?: string | null | undefined;
-		  }) => Awaitable<{ userId?: string } | void>)
+		  }) => Awaitable<{ userId?: string; name?: string } | void>)
 		| undefined;
 	/**
 	 * Optional WebAuthn extensions to include in registration options.
@@ -105,12 +121,14 @@ export interface PasskeyOptions {
 	 */
 	rpName?: string | undefined;
 	/**
-	 * The URL at which registrations and authentications should occur.
-	 * `http://localhost` and `http://localhost:PORT` are also valid.
-	 * Do NOT include any trailing /
+	 * The origin, or list of origins, where registrations and authentications
+	 * run, without a trailing `/`.
 	 *
-	 * if this isn't provided. The client itself will
-	 * pass this value.
+	 * @default the origin of `baseURL`, plus a frontend origin listed exactly in
+	 * `trustedOrigins`. When `rpID` is set and a wildcard in
+	 * `baseURL.allowedHosts` covers it, the default is the origin the credential
+	 * reports, if an exact `allowedHosts` entry, the `fallback`, or
+	 * `trustedOrigins` lists it exactly.
 	 */
 	origin?: (string | string[] | null) | undefined;
 	/**

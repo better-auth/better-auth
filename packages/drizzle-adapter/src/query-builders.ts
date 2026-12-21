@@ -1,22 +1,49 @@
-import type { SQL } from "drizzle-orm";
-import { ilike, sql } from "drizzle-orm";
+import type { ilike, SQL } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 
 type DrizzleColumn = Parameters<typeof ilike>[0];
 
 type DrizzleProvider = "pg" | "mysql" | "sqlite";
 
 /**
- * Case-insensitive LIKE/ILIKE for pattern matching.
- * Uses ILIKE on PostgreSQL, LOWER()+LIKE on MySQL/SQLite.
+ * Escapes backslash, `%` and `_` so a value matches literally inside a LIKE pattern
+ * used with {@link escapedLike}.
  */
-export function insensitiveIlike(
+export function escapeLikePattern(
+	value: string | number | boolean | string[] | number[] | Date | null,
+): string {
+	// Escape the backslash first so the `\` added for `%` and `_` is not
+	// re-escaped, and a literal backslash in the input stays literal under the
+	// `ESCAPE '\'` clause.
+	return String(value)
+		.replace(/\\/g, "\\\\")
+		.replace(/%/g, "\\%")
+		.replace(/_/g, "\\_");
+}
+
+/**
+ * LIKE/ILIKE with an explicit backslash escape character so callers can match a
+ * literal `%` or `_`. SQLite has no default LIKE escape, so the ESCAPE clause is
+ * always supplied. The escape character is passed as a bound parameter.
+ *
+ * This does not support MySQL's `NO_BACKSLASH_ESCAPES` sql_mode, under which the
+ * bound backslash is rejected as a two-character ESCAPE argument.
+ *
+ * @see https://www.sqlite.org/lang_expr.html
+ */
+export function escapedLike(
 	column: DrizzleColumn,
 	pattern: string,
 	provider: DrizzleProvider,
+	mode: "sensitive" | "insensitive" = "sensitive",
 ): SQL {
-	return provider === "pg"
-		? ilike(column, pattern)
-		: sql`LOWER(${column}) LIKE LOWER(${pattern})`;
+	const escape = "\\";
+	if (mode === "insensitive") {
+		return provider === "pg"
+			? sql`${column} ILIKE ${pattern} ESCAPE ${escape}`
+			: sql`LOWER(${column}) LIKE LOWER(${pattern}) ESCAPE ${escape}`;
+	}
+	return sql`${column} LIKE ${pattern} ESCAPE ${escape}`;
 }
 
 /**

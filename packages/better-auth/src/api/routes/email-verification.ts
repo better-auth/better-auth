@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { appendQueryParams } from "@better-auth/core/utils/url";
 import type { JWTPayload, JWTVerifyResult } from "jose";
 import { jwtVerify } from "jose";
 import { JWTExpired } from "jose/errors";
@@ -9,6 +10,7 @@ import { setSessionCookie } from "../../cookies";
 import { signJWT } from "../../crypto/jwt";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
+import { safeCloneRequest } from "../../utils/request";
 import { originCheck } from "../middlewares";
 import { getSessionFromCtx } from "./session";
 
@@ -59,20 +61,21 @@ export async function sendVerificationEmailFn(
 		user.email,
 		undefined,
 		ctx.context.options.emailVerification?.expiresIn,
+		{ userId: user.id },
 	);
 	const callbackURL = ctx.body.callbackURL
 		? encodeURIComponent(ctx.body.callbackURL)
 		: encodeURIComponent("/");
 	const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
-	await ctx.context.runInBackgroundOrAwait(
-		ctx.context.options.emailVerification.sendVerificationEmail(
-			{
-				user: user,
-				url,
-				token,
-			},
-			ctx.request,
-		),
+	// Await directly: `runInBackgroundOrAwait` may defer work or swallow errors (see #8757).
+	// This path only runs once a real unverified user is known, so timing here does not weaken the unauthenticated anti-enumeration behavior above.
+	await ctx.context.options.emailVerification.sendVerificationEmail(
+		{
+			user: user,
+			url,
+			token,
+		},
+		ctx.request,
 	);
 }
 export const sendVerificationEmail = createAuthEndpoint(
@@ -80,6 +83,7 @@ export const sendVerificationEmail = createAuthEndpoint(
 	{
 		method: "POST",
 		operationId: "sendVerificationEmail",
+		cloneRequest: true,
 		body: z.object({
 			email: z.email().meta({
 				description: "The email to send the verification email to",
@@ -170,7 +174,16 @@ export const sendVerificationEmail = createAuthEndpoint(
 		const { email } = ctx.body;
 		const session = await getSessionFromCtx(ctx);
 		if (!session) {
+			/**
+			 * Enforce a constant-time floor so an attacker cannot distinguish
+			 * "email not found / already verified" (fast local JWT sign) from
+			 * "email found and unverified" (slow external email-send) by
+			 * comparing response times.
+			 */
+			const MINIMUM_MS = 500;
+			const start = Date.now();
 			const user = await ctx.context.internalAdapter.findUserByEmail(email);
+			let error: unknown;
 			if (!user || user.user.emailVerified) {
 				await createEmailVerificationToken(
 					ctx.context.secret,
@@ -178,12 +191,18 @@ export const sendVerificationEmail = createAuthEndpoint(
 					undefined,
 					ctx.context.options.emailVerification?.expiresIn,
 				);
-				// We're returning true to avoid leaking information about the user
-				return ctx.json({
-					status: true,
-				});
+			} else {
+				try {
+					await sendVerificationEmailFn(ctx, user.user);
+				} catch (e) {
+					error = e;
+				}
 			}
-			await sendVerificationEmailFn(ctx, user.user);
+			const remaining = MINIMUM_MS - (Date.now() - start);
+			if (remaining > 0) {
+				await new Promise((resolve) => setTimeout(resolve, remaining));
+			}
+			if (error) throw error;
 			return ctx.json({
 				status: true,
 			});
@@ -274,10 +293,10 @@ export const verifyEmail = createAuthEndpoint(
 	async (ctx) => {
 		function redirectOnError(error: { code: string; message: string }) {
 			if (ctx.query.callbackURL) {
-				if (ctx.query.callbackURL.includes("?")) {
-					throw ctx.redirect(`${ctx.query.callbackURL}&error=${error.code}`);
-				}
-				throw ctx.redirect(`${ctx.query.callbackURL}?error=${error.code}`);
+				const params = new URLSearchParams({ error: error.code });
+				const redirectURL = appendQueryParams(ctx.query.callbackURL, params);
+
+				throw ctx.redirect(redirectURL);
 			}
 			throw APIError.from("UNAUTHORIZED", error);
 		}
@@ -301,17 +320,25 @@ export const verifyEmail = createAuthEndpoint(
 			email: z.email(),
 			updateTo: z.string().optional(),
 			requestType: z.string().optional(),
+			userId: z.string().optional(),
 		});
 		const parsed = schema.parse(jwt.payload);
-		const user = await ctx.context.internalAdapter.findUserByEmail(
-			parsed.email,
-		);
-		if (!user) {
-			return redirectOnError(BASE_ERROR_CODES.USER_NOT_FOUND);
-		}
 		if (parsed.updateTo) {
+			// A released address must not transfer links to its next owner.
+			if (!parsed.userId) {
+				return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
+			}
+			const boundUser = await ctx.context.internalAdapter.findUserById(
+				parsed.userId,
+			);
+			if (!boundUser) {
+				return redirectOnError(BASE_ERROR_CODES.USER_NOT_FOUND);
+			}
+			if (boundUser.email.toLowerCase() !== parsed.email) {
+				return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
+			}
 			const session = await getSessionFromCtx(ctx);
-			if (session && session.user.email !== parsed.email) {
+			if (session && session.user.id !== boundUser.id) {
 				return redirectOnError(BASE_ERROR_CODES.INVALID_USER);
 			}
 			switch (parsed.requestType) {
@@ -324,7 +351,10 @@ export const verifyEmail = createAuthEndpoint(
 						parsed.email,
 						parsed.updateTo,
 						ctx.context.options.emailVerification?.expiresIn,
-						{ requestType: "change-email-verification" },
+						{
+							requestType: "change-email-verification",
+							userId: boundUser.id,
+						},
 					);
 					const updateCallbackURL = ctx.query.callbackURL
 						? encodeURIComponent(ctx.query.callbackURL)
@@ -334,11 +364,14 @@ export const verifyEmail = createAuthEndpoint(
 						await ctx.context.runInBackgroundOrAwait(
 							ctx.context.options.emailVerification.sendVerificationEmail(
 								{
-									user: { ...user.user, email: parsed.updateTo },
+									user: {
+										...boundUser,
+										email: parsed.updateTo,
+									},
 									url,
 									token: newToken,
 								},
-								ctx.request,
+								safeCloneRequest(ctx.request),
 							),
 						);
 					}
@@ -351,41 +384,37 @@ export const verifyEmail = createAuthEndpoint(
 				 * User clicks verification -> updates email
 				 */
 				case "change-email-verification": {
-					let activeSession = session;
-					if (!activeSession) {
-						const newSession = await ctx.context.internalAdapter.createSession(
-							user.user.id,
-						);
-						if (!newSession) {
-							throw APIError.from(
-								"INTERNAL_SERVER_ERROR",
-								BASE_ERROR_CODES.FAILED_TO_CREATE_SESSION,
-							);
-						}
-						activeSession = {
-							session: newSession,
-							user: user.user,
-						};
-					}
-					const updatedUser =
-						await ctx.context.internalAdapter.updateUserByEmail(parsed.email, {
+					// A requester who never proved the current address does not get
+					// a verified address from the change.
+					const emailVerified = boundUser.emailVerified;
+					const updatedUser = await ctx.context.internalAdapter.updateUser(
+						boundUser.id,
+						{
 							email: parsed.updateTo,
-							emailVerified: true,
-						});
-					if (ctx.context.options.emailVerification?.afterEmailVerification) {
+							emailVerified,
+						},
+					);
+					if (
+						emailVerified &&
+						ctx.context.options.emailVerification?.afterEmailVerification
+					) {
 						await ctx.context.options.emailVerification.afterEmailVerification(
 							updatedUser,
 							ctx.request,
 						);
 					}
-					await setSessionCookie(ctx, {
-						session: activeSession.session,
-						user: {
-							...activeSession.user,
-							email: parsed.updateTo,
-							emailVerified: true,
-						},
-					});
+					// The link proves the new inbox, not the account: only refresh an
+					// existing session, never start one.
+					if (session) {
+						await setSessionCookie(ctx, {
+							session: session.session,
+							user: {
+								...session.user,
+								email: parsed.updateTo,
+								emailVerified,
+							},
+						});
+					}
 					if (ctx.query.callbackURL) {
 						throw ctx.redirect(ctx.query.callbackURL);
 					}
@@ -401,30 +430,19 @@ export const verifyEmail = createAuthEndpoint(
 				 * - updates email immediately
 				 */
 				default: {
-					let activeSession = session;
-					if (!activeSession) {
-						const newSession = await ctx.context.internalAdapter.createSession(
-							user.user.id,
-						);
-						if (!newSession) {
-							throw APIError.from(
-								"INTERNAL_SERVER_ERROR",
-								BASE_ERROR_CODES.FAILED_TO_CREATE_SESSION,
-							);
-						}
-						activeSession = {
-							session: newSession,
-							user: user.user,
-						};
-					}
-					const updatedUser =
-						await ctx.context.internalAdapter.updateUserByEmail(parsed.email, {
+					const updatedUser = await ctx.context.internalAdapter.updateUser(
+						boundUser.id,
+						{
 							email: parsed.updateTo,
 							emailVerified: false,
-						});
+						},
+					);
 					const newToken = await createEmailVerificationToken(
 						ctx.context.secret,
 						parsed.updateTo,
+						undefined,
+						undefined,
+						{ userId: boundUser.id },
 					);
 					const updateCallbackURL = ctx.query.callbackURL
 						? encodeURIComponent(ctx.query.callbackURL)
@@ -437,18 +455,20 @@ export const verifyEmail = createAuthEndpoint(
 									url: `${ctx.context.baseURL}/verify-email?token=${newToken}&callbackURL=${updateCallbackURL}`,
 									token: newToken,
 								},
-								ctx.request,
+								safeCloneRequest(ctx.request),
 							),
 						);
 					}
-					await setSessionCookie(ctx, {
-						session: activeSession.session,
-						user: {
-							...activeSession.user,
-							email: parsed.updateTo,
-							emailVerified: false,
-						},
-					});
+					if (session) {
+						await setSessionCookie(ctx, {
+							session: session.session,
+							user: {
+								...session.user,
+								email: parsed.updateTo,
+								emailVerified: false,
+							},
+						});
+					}
 					if (ctx.query.callbackURL) {
 						throw ctx.redirect(ctx.query.callbackURL);
 					}
@@ -458,6 +478,17 @@ export const verifyEmail = createAuthEndpoint(
 					});
 				}
 			}
+		}
+		const user = await ctx.context.internalAdapter.findUserByEmail(
+			parsed.email,
+		);
+		if (!user) {
+			return redirectOnError(BASE_ERROR_CODES.USER_NOT_FOUND);
+		}
+		// A link issued to an earlier owner of this address must not verify the
+		// current one. Links without a user id predate the binding.
+		if (parsed.userId && parsed.userId !== user.user.id) {
+			return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
 		}
 		if (user.user.emailVerified) {
 			if (ctx.query.callbackURL) {

@@ -1,4 +1,5 @@
 ---
+icon: adaptersOtherRelationalDatabases
 title: Other Relational Databases
 description: Integrate Better Auth with other relational databases.
 ---
@@ -6,6 +7,10 @@ description: Integrate Better Auth with other relational databases.
 Better Auth supports a wide range of database dialects out of the box thanks to <Link href="https://kysely.dev/">Kysely</Link>.
 
 Any dialect supported by Kysely can be utilized with Better Auth, including capabilities for generating and migrating database schemas through the <Link href="/docs/concepts/cli">CLI</Link>.
+
+## String filters
+
+`contains`, `starts_with`, and `ends_with` match a substring, prefix, or suffix of the field. The value is matched as written, including `_`, `%`, and `\`. On SQL Server, `[` is matched as written as well.
 
 ## Core Dialects
 

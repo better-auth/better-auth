@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
 	Awaitable,
 	BetterAuthClientOptions,
@@ -19,17 +19,61 @@ import { getBaseURL, isDynamicBaseURLConfig } from "../utils/url";
 
 const cleanupSet = new Set<Function>();
 
+// One MongoDB database per test file: Vitest loads this module once per file,
+// so files running in parallel cannot drop each other's data. Instances in one
+// file share it, as they share the file's `afterAll` cleanup.
+const mongodbDatabase = `ba_test_${randomUUID().replaceAll("-", "_")}`;
+
 type CurrentUserContext = {
 	headers: Headers;
 };
 const currentUserContextStorage = new AsyncLocalStorage<CurrentUserContext>();
 
-afterAll(async () => {
+/**
+ * Runs the cleanup of every instance this file created, such as dropping its
+ * database. Each cleanup runs once, even if it throws, since it also closes
+ * the connection a retry would need. A failing cleanup does not stop the
+ * others; afterwards this rethrows its error, or an `AggregateError` when
+ * several fail.
+ *
+ * @internal
+ */
+export async function cleanupTestInstances() {
+	const errors: unknown[] = [];
 	for (const cleanup of cleanupSet) {
-		await cleanup();
 		cleanupSet.delete(cleanup);
+		try {
+			await cleanup();
+		} catch (error) {
+			errors.push(error);
+		}
 	}
-});
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		throw new AggregateError(errors, "Failed to clean up test instances");
+	}
+}
+
+afterAll(cleanupTestInstances);
+
+const TEST_PASSWORD_HASH_PREFIX = "$test$sha256$";
+
+/**
+ * Intentionally fast for tests
+ */
+function createTestPasswordHash(password: string) {
+	return `${TEST_PASSWORD_HASH_PREFIX}${createHash("sha256")
+		.update(password.normalize("NFKC"))
+		.digest("hex")}`;
+}
+
+const testPassword = {
+	hash: async (password: string) => createTestPasswordHash(password),
+	verify: async ({ hash, password }: { hash: string; password: string }) =>
+		hash === createTestPasswordHash(password),
+};
 
 export async function getTestInstance<
 	O extends Partial<BetterAuthOptions>,
@@ -43,12 +87,19 @@ export async function getTestInstance<
 				disableTestUser?: boolean;
 				testUser?: Partial<User>;
 				testWith?: "sqlite" | "postgres" | "mongodb" | "mysql";
+				transaction?: boolean;
 		  }
 		| undefined,
 ) {
 	const testWith = config?.testWith || "sqlite";
 	const postgresSchema =
 		testWith === "postgres"
+			? `ba_test_${randomUUID().replaceAll("-", "_")}`
+			: undefined;
+
+	const mysqlServerURL = "mysql://root:root_password@127.0.0.1:3306";
+	const mysqlDatabase =
+		testWith === "mysql"
 			? `ba_test_${randomUUID().replaceAll("-", "_")}`
 			: undefined;
 
@@ -85,25 +136,38 @@ export async function getTestInstance<
 
 	async function getMysql() {
 		const { Kysely, MysqlDialect } = await import("kysely");
-		const { createPool } = await import("mysql2/promise");
+		// Kysely's MysqlDialect drives mysql2's callback API; a mysql2/promise
+		// pool never invokes those callbacks, so every query hangs.
+		const { createConnection, createPool } = await import("mysql2");
+		const admin = createConnection(mysqlServerURL).promise();
+		try {
+			await admin.query(`CREATE DATABASE \`${mysqlDatabase}\``);
+		} finally {
+			await admin.end();
+		}
 		return new Kysely({
 			dialect: new MysqlDialect({
-				pool: createPool("mysql://user:password@localhost:3306/better_auth"),
+				pool: createPool(`${mysqlServerURL}/${mysqlDatabase}`),
 			}),
 		});
 	}
 
-	async function mongodbClient() {
+	async function getMongodb() {
 		const { MongoClient } = await import("mongodb");
-		const dbClient = async (connectionString: string, dbName: string) => {
-			const client = new MongoClient(connectionString);
-			await client.connect();
-			const db = client.db(dbName);
-			return db;
-		};
-		const db = await dbClient("mongodb://127.0.0.1:27017", "better-auth");
-		return db;
+		// Fail fast in CI/local when Mongo is unreachable instead of hanging
+		// until Vitest's default 10s testTimeout (driver default is 30s).
+		const client = new MongoClient("mongodb://127.0.0.1:27017", {
+			serverSelectionTimeoutMS: 2000,
+			connectTimeoutMS: 2000,
+		});
+		await client.connect();
+		return { client, db: client.db(mongodbDatabase) };
 	}
+
+	const mongodb = testWith === "mongodb" ? await getMongodb() : undefined;
+	const postgres = testWith === "postgres" ? await getPostgres() : undefined;
+	const mysql = testWith === "mysql" ? await getMysql() : undefined;
+	const sqlite = testWith === "sqlite" ? await getSqlite() : undefined;
 
 	const opts = {
 		socialProviders: {
@@ -117,17 +181,23 @@ export async function getTestInstance<
 			},
 		},
 		secret: "better-auth-secret-that-is-long-enough-for-validation-test",
-		database:
-			testWith === "postgres"
-				? { db: await getPostgres(), type: "postgres" }
-				: testWith === "mongodb"
-					? await Promise.all([
-							mongodbClient(),
-							await import("../adapters/mongodb-adapter"),
-						]).then(([db, { mongodbAdapter }]) => mongodbAdapter(db))
-					: testWith === "mysql"
-						? { db: await getMysql(), type: "mysql" }
-						: await getSqlite(),
+		database: postgres
+			? {
+					db: postgres,
+					type: "postgres",
+					transaction: config?.transaction,
+				}
+			: mongodb
+				? await import("../adapters/mongodb-adapter").then(
+						({ mongodbAdapter }) => mongodbAdapter(mongodb.db),
+					)
+				: mysql
+					? {
+							db: mysql,
+							type: "mysql",
+							transaction: config?.transaction,
+						}
+					: sqlite,
 		emailAndPassword: {
 			enabled: true,
 		},
@@ -142,12 +212,75 @@ export async function getTestInstance<
 		},
 	} satisfies BetterAuthOptions;
 
-	const auth = betterAuth({
+	// Register before migrations and test-user setup so a failed setup still
+	// drops the database it created.
+	const cleanup = async () => {
+		if (mongodb) {
+			try {
+				await mongodb.db.dropDatabase();
+			} finally {
+				await mongodb.client.close();
+			}
+			return;
+		}
+		if (postgres) {
+			try {
+				if (postgresSchema) {
+					await sql
+						.raw(
+							`DROP SCHEMA IF EXISTS ${quotePostgresIdentifier(
+								postgresSchema,
+							)} CASCADE`,
+						)
+						.execute(postgres);
+				} else {
+					await sql`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`.execute(
+						postgres,
+					);
+				}
+			} finally {
+				await postgres.destroy();
+			}
+			return;
+		}
+
+		if (mysql) {
+			try {
+				await sql
+					.raw(`DROP DATABASE IF EXISTS \`${mysqlDatabase}\``)
+					.execute(mysql);
+			} finally {
+				await mysql.destroy();
+			}
+			return;
+		}
+		if (sqlite) {
+			sqlite.close();
+		}
+	};
+	cleanupSet.add(cleanup);
+
+	const authOptions = {
 		baseURL: "http://localhost:" + (config?.port || 3000),
 		...opts,
 		...options,
+		emailAndPassword: {
+			...opts.emailAndPassword,
+			...options?.emailAndPassword,
+			password: options?.emailAndPassword?.password ?? testPassword,
+		},
 		plugins: [bearer(), ...(options?.plugins || [])],
-	} as unknown as O);
+	} as unknown as O;
+
+	if (testWith !== "mongodb") {
+		const { runMigrations } = await getMigrations({
+			...authOptions,
+			database: opts.database,
+		});
+		await runMigrations();
+	}
+
+	const auth = betterAuth(authOptions);
 
 	const testUser = {
 		email: "test@test.com",
@@ -182,59 +315,7 @@ export async function getTestInstance<
 		});
 	}
 
-	if (testWith !== "mongodb") {
-		const { runMigrations } = await getMigrations({
-			...auth.options,
-			database: opts.database,
-		});
-		await runMigrations();
-	}
-
 	await createTestUser();
-
-	const cleanup = async () => {
-		if (testWith === "mongodb") {
-			const db = await mongodbClient();
-			await db.dropDatabase();
-			return;
-		}
-		if (testWith === "postgres") {
-			const postgres = await getPostgres();
-			if (postgresSchema) {
-				await sql
-					.raw(
-						`DROP SCHEMA IF EXISTS ${quotePostgresIdentifier(
-							postgresSchema,
-						)} CASCADE`,
-					)
-					.execute(postgres);
-			} else {
-				await sql`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`.execute(
-					postgres,
-				);
-			}
-			await postgres.destroy();
-			return;
-		}
-
-		if (testWith === "mysql") {
-			const mysql = await getMysql();
-			await sql`SET FOREIGN_KEY_CHECKS = 0;`.execute(mysql);
-			const tables = await mysql.introspection.getTables();
-			for (const table of tables) {
-				// @ts-expect-error
-				await mysql.deleteFrom(table.name).execute();
-			}
-			await sql`SET FOREIGN_KEY_CHECKS = 1;`.execute(mysql);
-			return;
-		}
-		if (testWith === "sqlite") {
-			const sqlite = await getSqlite();
-			sqlite.close();
-			return;
-		}
-	};
-	cleanupSet.add(cleanup);
 
 	const customFetchImpl = async (
 		url: string | URL | Request,

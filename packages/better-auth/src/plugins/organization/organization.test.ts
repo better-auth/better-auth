@@ -1,7 +1,15 @@
-import type { APIError } from "@better-auth/core/error";
+import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import type { Prettify } from "better-call";
-import { describe, expect, expectTypeOf, it, onTestFinished } from "vitest";
+import {
+	beforeAll,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import type {
 	BetterFetchError,
 	PreinitializedWritableAtom,
@@ -14,7 +22,6 @@ import type { User } from "../../types";
 import type { PrettifyDeep } from "../../types/helper";
 import { isAPIError } from "../../utils/is-api-error";
 import { createAccessControl } from "../access";
-import { admin } from "../admin";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "./access";
 import { inferOrgAdditionalFields, organizationClient } from "./client";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
@@ -166,11 +173,13 @@ describe("organization", async () => {
 			activeOrganizationId: {
 				type: "string";
 				required: false;
+				input: false;
 			};
 		} & {
 			activeTeamId: {
 				type: "string";
 				required: false;
+				input: false;
 			};
 		};
 
@@ -189,8 +198,14 @@ describe("organization", async () => {
 
 	let organizationId: string;
 	let organization2Id: string;
-	it("create organization", async () => {
-		const organization = await client.organization.create({
+	let createdOrganization: Awaited<
+		ReturnType<typeof client.organization.create>
+	>;
+	let createdOrganization2: Awaited<
+		ReturnType<typeof auth.api.createOrganization>
+	>;
+	beforeAll(async () => {
+		createdOrganization = await client.organization.create({
 			name: "test",
 			slug: "test",
 			metadata: {
@@ -200,11 +215,26 @@ describe("organization", async () => {
 				headers,
 			},
 		});
-		organizationId = organization.data?.id as string;
-		expect(organization.data?.name).toBeDefined();
-		expect(organization.data?.metadata).toBeDefined();
-		expect(organization.data?.members.length).toBe(1);
-		expect(organization.data?.members[0]?.role).toBe("owner");
+		organizationId = createdOrganization.data?.id as string;
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+			},
+		});
+		createdOrganization2 = await auth.api.createOrganization({
+			body: {
+				name: "test2",
+				slug: "test2",
+				userId: session.data?.session.userId,
+			},
+		});
+		organization2Id = createdOrganization2?.id as string;
+	});
+	it("create organization", async () => {
+		expect(createdOrganization.data?.name).toBeDefined();
+		expect(createdOrganization.data?.metadata).toBeDefined();
+		expect(createdOrganization.data?.members.length).toBe(1);
+		expect(createdOrganization.data?.members[0]?.role).toBe("owner");
 		const session = await client.getSession({
 			fetchOptions: {
 				headers,
@@ -260,24 +290,9 @@ describe("organization", async () => {
 	});
 
 	it("should create organization directly in the server without cookie", async () => {
-		const session = await client.getSession({
-			fetchOptions: {
-				headers,
-			},
-		});
-
-		const organization = await auth.api.createOrganization({
-			body: {
-				name: "test2",
-				slug: "test2",
-				userId: session.data?.session.userId,
-			},
-		});
-
-		organization2Id = organization?.id as string;
-		expect(organization?.name).toBe("test2");
-		expect(organization?.members.length).toBe(1);
-		expect(organization?.members[0]?.role).toBe("owner");
+		expect(createdOrganization2?.name).toBe("test2");
+		expect(createdOrganization2?.members.length).toBe(1);
+		expect(createdOrganization2?.members[0]?.role).toBe("owner");
 	});
 	it("should allow listing organizations", async () => {
 		const organizations = await client.organization.list({
@@ -337,6 +352,22 @@ describe("organization", async () => {
 			},
 		});
 		expect(organization.data?.metadata?.test).toBe("test2");
+	});
+
+	it("should allow updating organization metadata with a constructor key", async () => {
+		const { headers } = await signInWithTestUser();
+		const organization = await auth.api.updateOrganization({
+			body: {
+				organizationId,
+				data: {
+					metadata: {
+						constructor: "acme",
+					},
+				},
+			},
+			headers,
+		});
+		expect(organization?.metadata).toEqual({ constructor: "acme" });
 	});
 
 	it("should prevent updating organization to empty slug", async () => {
@@ -1365,7 +1396,8 @@ describe("organization", async () => {
 				headers: headers,
 			},
 		});
-		expect(invitations.data?.length).toBe(5);
+		// The caller was demoted to admin above, so the owner invitation is hidden.
+		expect(invitations.data?.length).toBe(4);
 	});
 
 	it("should allow listing invitations for a user using authClient", async () => {
@@ -2233,7 +2265,7 @@ describe("resend invitation should reuse existing", async () => {
 	});
 });
 
-describe("owner can update roles", async () => {
+describe("owner can update roles", () => {
 	const statement = {
 		custom: ["custom"],
 	} as const;
@@ -2244,67 +2276,53 @@ describe("owner can update roles", async () => {
 		custom: ["custom"],
 	});
 
-	const { auth } = await getTestInstance({
-		emailAndPassword: {
-			enabled: true,
-		},
-		plugins: [
-			admin(),
-			organization({
-				ac,
-				roles: {
-					custom,
-					owner: ownerAc,
-				},
-			}),
-		],
-	});
+	async function setupOwnerOrg() {
+		const { auth, signInWithTestUser, signInWithUser } = await getTestInstance({
+			plugins: [
+				organization({
+					ac,
+					roles: {
+						custom,
+						owner: ownerAc,
+					},
+				}),
+			],
+		});
 
-	const adminEmail = "admin@email.com";
-	const adminPassword = "adminpassword";
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: {
+				name: "Org",
+				slug: "org",
+			},
+		});
 
-	await auth.api.createUser({
-		body: {
-			email: adminEmail,
-			password: adminPassword,
-			name: "Admin",
-			role: "admin",
-		},
-	});
+		if (!org) {
+			throw new Error("couldn't create an organization");
+		}
 
-	const { headers } = await auth.api.signInEmail({
-		returnHeaders: true,
-		body: {
-			email: adminEmail,
-			password: adminPassword,
-		},
-	});
+		const ownerMemberId = org.members.at(0)?.id;
+		if (!ownerMemberId) {
+			throw new Error("couldn't get the owner id");
+		}
 
-	const adminCookie = headers.getSetCookie()[0]!;
-
-	const org = await auth.api.createOrganization({
-		headers: { cookie: adminCookie },
-		body: {
-			name: "Org",
-			slug: "org",
-		},
-	});
-
-	if (!org) {
-		throw new Error("couldn't create an organization");
-	}
-
-	const ownerId = org.members.at(0)?.id;
-	if (!ownerId) {
-		throw new Error("couldn't get the owner id");
+		return {
+			auth,
+			signInWithUser,
+			ownerHeaders,
+			organizationId: org.id,
+			ownerMemberId,
+		};
 	}
 
 	it("allows setting custom role to a user", async () => {
+		const { auth, signInWithUser, ownerHeaders, organizationId } =
+			await setupOwnerOrg();
 		const userEmail = "user@email.com";
 		const userPassword = "userpassword";
 
-		const { user } = await auth.api.createUser({
-			headers: { cookie: adminCookie },
+		const { user } = await auth.api.signUpEmail({
 			body: {
 				name: "user",
 				email: userEmail,
@@ -2313,41 +2331,35 @@ describe("owner can update roles", async () => {
 		});
 
 		const addMemberRes = await auth.api.addMember({
-			headers: { cookie: adminCookie },
 			body: {
-				organizationId: org.id,
+				organizationId,
 				userId: user.id,
 				role: [],
 			},
 		});
 
 		if (!addMemberRes) {
-			throw new Error("couldn't add user as a member to a repo");
+			throw new Error("couldn't add user as a member");
 		}
 
 		await auth.api.updateMemberRole({
-			headers: { cookie: adminCookie },
+			headers: ownerHeaders,
 			body: {
-				organizationId: org.id,
+				organizationId,
 				memberId: addMemberRes.id,
 				role: ["custom", "owner"],
 			},
 		});
 
-		const signInRes = await auth.api.signInEmail({
-			returnHeaders: true,
-			body: {
-				email: userEmail,
-				password: userPassword,
-			},
-		});
-
-		const userCookie = signInRes.headers.getSetCookie()[0]!;
+		const { headers: userHeaders } = await signInWithUser(
+			userEmail,
+			userPassword,
+		);
 
 		const permissionRes = await auth.api.hasPermission({
-			headers: { cookie: userCookie },
+			headers: userHeaders,
 			body: {
-				organizationId: org.id,
+				organizationId,
 				permissions: {
 					custom: ["custom"],
 				},
@@ -2359,19 +2371,22 @@ describe("owner can update roles", async () => {
 	});
 
 	it("allows org owner to set a custom role for themselves", async () => {
+		const { auth, ownerHeaders, organizationId, ownerMemberId } =
+			await setupOwnerOrg();
+
 		await auth.api.updateMemberRole({
-			headers: { cookie: adminCookie },
+			headers: ownerHeaders,
 			body: {
-				organizationId: org.id,
-				memberId: ownerId,
+				organizationId,
+				memberId: ownerMemberId,
 				role: ["owner", "custom"],
 			},
 		});
 
 		const permissionRes = await auth.api.hasPermission({
-			headers: { cookie: adminCookie },
+			headers: ownerHeaders,
 			body: {
-				organizationId: org.id,
+				organizationId,
 				permissions: {
 					custom: ["custom"],
 				},
@@ -2383,46 +2398,73 @@ describe("owner can update roles", async () => {
 	});
 
 	it("allows an org owner to remove their own creator role if not sole owner", async () => {
-		await auth.api.updateMemberRole({
-			headers: { cookie: adminCookie },
+		const { auth, ownerHeaders, organizationId, ownerMemberId } =
+			await setupOwnerOrg();
+
+		const { user } = await auth.api.signUpEmail({
 			body: {
-				organizationId: org.id,
-				memberId: ownerId,
-				role: [],
+				name: "second-owner",
+				email: "second-owner@email.com",
+				password: "userpassword",
 			},
 		});
+
+		await auth.api.addMember({
+			body: {
+				organizationId,
+				userId: user.id,
+				role: "owner",
+			},
+		});
+
+		const updated = await auth.api.updateMemberRole({
+			headers: ownerHeaders,
+			body: {
+				organizationId,
+				memberId: ownerMemberId,
+				role: ["custom"],
+			},
+		});
+		expect(updated.role).toBe("custom");
 	});
 
-	it("should throw error if sole org owner tries to remove creator role"),
-		async () => {
-			const userEmail = "user@email.com";
-			const userPassword = "userpassword";
+	it("should throw error if sole org owner tries to remove creator role", async () => {
+		const { auth, ownerHeaders, organizationId, ownerMemberId } =
+			await setupOwnerOrg();
 
-			const signInRes = await auth.api.signInEmail({
-				returnHeaders: true,
+		const promoted = await auth.api.updateMemberRole({
+			headers: ownerHeaders,
+			body: {
+				organizationId,
+				memberId: ownerMemberId,
+				role: ["owner", "custom"],
+			},
+		});
+		expect(promoted.role).toBe("owner,custom");
+
+		await expect(
+			auth.api.updateMemberRole({
+				headers: ownerHeaders,
 				body: {
-					email: userEmail,
-					password: userPassword,
+					organizationId,
+					memberId: ownerMemberId,
+					role: ["custom"],
 				},
-			});
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: ORGANIZATION_ERROR_CODES
+					.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER.code,
+			},
+		});
 
-			const userCookie = signInRes.headers.getSetCookie()[0]!;
-
-			await auth.api
-				.updateMemberRole({
-					headers: { cookie: userCookie },
-					body: {
-						organizationId: org.id,
-						memberId: ownerId,
-						role: [],
-					},
-				})
-				.catch((e: APIError) => {
-					expect(e.message).toBe(
-						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER,
-					);
-				});
-		};
+		const retained = await auth.api.getActiveMemberRole({
+			headers: ownerHeaders,
+			query: { organizationId },
+		});
+		expect(retained.role).toBe("owner,custom");
+	});
 });
 
 describe("types", async () => {
@@ -2611,7 +2653,7 @@ describe("Additional Fields", async () => {
 		expectTypeOf<Params>().toEqualTypeOf<{
 			name: string;
 			slug: string;
-			logo?: string | undefined;
+			logo?: string | null | undefined;
 			userId?: string | undefined;
 			metadata?: Record<string, any> | undefined;
 			someRequiredField: string;
@@ -2621,7 +2663,7 @@ describe("Additional Fields", async () => {
 		expectTypeOf<Params2>().toEqualTypeOf<{
 			name: string;
 			slug: string;
-			logo?: string | undefined;
+			logo?: string | null | undefined;
 			userId?: string | undefined;
 			metadata?: Record<string, any> | undefined;
 			someRequiredField: string;
@@ -2655,32 +2697,30 @@ describe("Additional Fields", async () => {
 		)[];
 	} | null;
 	let org: NonNullable<ExpectedResult>;
-	it("create organization", async () => {
-		try {
-			const orgRes = await auth.api.createOrganization({
-				body: {
-					name: "test",
-					slug: "test",
-					someRequiredField: "hey",
-					someOptionalField: "hey",
-				},
-				headers,
-			});
+	beforeAll(async () => {
+		const orgRes = await auth.api.createOrganization({
+			body: {
+				name: "test",
+				slug: "test",
+				someRequiredField: "hey",
+				someOptionalField: "hey",
+			},
+			headers,
+		});
 
-			type Result = PrettifyDeep<typeof orgRes>;
-			expectTypeOf<Result>().toMatchTypeOf<ExpectedResult>();
-			expect(orgRes).not.toBeNull();
-			if (!orgRes) throw new Error("Organization is null");
-			org = orgRes;
-			expect(org.someRequiredField).toBeDefined();
-			expect(org.someRequiredField).toBe("hey");
-			expect(org.someOptionalField).toBe("hey");
-			expect(org.someHiddenField).toBeUndefined();
-			//@ts-expect-error
-			expect(db.organization[0]?.someRequiredField).toBe("hey");
-		} catch (error) {
-			throw error;
-		}
+		type Result = PrettifyDeep<typeof orgRes>;
+		expectTypeOf<Result>().toMatchTypeOf<ExpectedResult>();
+		if (!orgRes) throw new Error("Organization is null");
+		org = orgRes;
+	});
+	it("create organization", async () => {
+		expect(org).not.toBeNull();
+		expect(org.someRequiredField).toBeDefined();
+		expect(org.someRequiredField).toBe("hey");
+		expect(org.someOptionalField).toBe("hey");
+		expect(org.someHiddenField).toBeUndefined();
+		//@ts-expect-error
+		expect(db.organization[0]?.someRequiredField).toBe("hey");
 	});
 
 	it("update organization", async () => {
@@ -3634,6 +3674,109 @@ describe("organization hooks", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/8494
+ */
+describe("organization delete hooks receive endpoint context", async () => {
+	const seen: Record<string, { hasCtx: boolean; hasRequest: boolean }> = {};
+
+	const { auth, signInWithTestUser } = await getTestInstance({
+		plugins: [
+			organization({
+				organizationHooks: {
+					beforeDeleteOrganization: async (_data, ctx) => {
+						seen.beforeDeleteOrganization = {
+							hasCtx: !!ctx,
+							hasRequest: !!ctx?.request,
+						};
+					},
+					afterDeleteOrganization: async (_data, ctx) => {
+						seen.afterDeleteOrganization = {
+							hasCtx: !!ctx,
+							hasRequest: !!ctx?.request,
+						};
+					},
+				},
+				async sendInvitationEmail() {},
+			}),
+		],
+	});
+
+	const client = createAuthClient({
+		plugins: [organizationClient()],
+		baseURL: "http://localhost:3000/api/auth",
+		fetchOptions: {
+			customFetchImpl: async (url, init) => {
+				return auth.handler(new Request(url, init));
+			},
+		},
+	});
+
+	const { headers } = await signInWithTestUser();
+
+	it("passes endpoint context to beforeDeleteOrganization and afterDeleteOrganization", async () => {
+		const created = await client.organization.create({
+			name: "Org For Delete Ctx",
+			slug: "org-for-delete-ctx",
+			fetchOptions: { headers },
+		});
+		expect(created.data?.id).toBeTruthy();
+
+		await client.organization.delete({
+			organizationId: created.data!.id,
+			fetchOptions: { headers },
+		});
+
+		expect(seen.beforeDeleteOrganization?.hasCtx).toBe(true);
+		expect(seen.beforeDeleteOrganization?.hasRequest).toBe(true);
+		expect(seen.afterDeleteOrganization?.hasCtx).toBe(true);
+		expect(seen.afterDeleteOrganization?.hasRequest).toBe(true);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10590
+ */
+describe("organization delete rejected by beforeDeleteOrganization", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		plugins: [
+			organization({
+				organizationHooks: {
+					beforeDeleteOrganization: async () => {
+						throw new APIError("BAD_REQUEST", {
+							message: "deletion refused",
+						});
+					},
+				},
+			}),
+		],
+	});
+
+	const { headers } = await signInWithTestUser();
+
+	it("keeps the active organization", async () => {
+		const org = await auth.api.createOrganization({
+			headers,
+			body: {
+				name: "Kept Org",
+				slug: "kept-org",
+			},
+		});
+
+		await expect(
+			auth.api.deleteOrganization({
+				headers,
+				body: {
+					organizationId: org.id,
+				},
+			}),
+		).rejects.toThrow("deletion refused");
+
+		const session = await auth.api.getSession({ headers });
+		expect(session?.session.activeOrganizationId).toBe(org.id);
+	});
+});
+
 describe("organization additionalFields with returned: false", async () => {
 	const db = {
 		user: [] as { id: string }[],
@@ -3912,5 +4055,212 @@ describe("organization additionalFields with returned: false", async () => {
 
 		const dbOrg = db.organization.find((o) => o.id === org.data?.id);
 		expect(dbOrg?.secretField).toBe("updated-secret");
+	});
+});
+
+describe("delete cascade rollback", async () => {
+	it("rolls back deleteOrganization when an intermediate step throws", async () => {
+		const db: Record<string, any[]> = {
+			users: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+			team: [],
+			teamMember: [],
+		};
+		const { auth, signInWithTestUser, client } = await getTestInstance(
+			{
+				database: memoryAdapter(db, { debugLogs: false }),
+				user: { modelName: "users" },
+				plugins: [
+					organization({
+						async sendInvitationEmail() {},
+						teams: { enabled: true },
+					}),
+				],
+				logger: { level: "error" },
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+		const ctx = await auth.$context;
+		const { headers } = await signInWithTestUser();
+
+		const orgRes = await client.organization.create({
+			name: "Cascade Org",
+			slug: "cascade-org",
+			fetchOptions: { headers },
+		});
+		const organizationId = orgRes.data?.id as string;
+		expect(organizationId).toBeDefined();
+
+		const inviteRes = await client.organization.inviteMember(
+			{
+				email: "invitee@email.com",
+				role: "member",
+				organizationId,
+			},
+			{ headers },
+		);
+		expect(inviteRes.data).toBeDefined();
+
+		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+		const spy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (cb: any) => {
+				return originalTransaction(async (trx: any) => {
+					const originalDeleteMany = trx.deleteMany.bind(trx);
+					trx.deleteMany = async (args: any) => {
+						if (args.model === "invitation") {
+							throw new Error("simulated mid-cascade failure");
+						}
+						return originalDeleteMany(args);
+					};
+					return cb(trx);
+				});
+			});
+
+		try {
+			await expect(
+				auth.api.deleteOrganization({
+					headers,
+					body: { organizationId },
+				}),
+			).rejects.toThrow();
+		} finally {
+			spy.mockRestore();
+		}
+
+		const memberCount = await ctx.adapter.count({
+			model: "member",
+			where: [{ field: "organizationId", value: organizationId }],
+		});
+		expect(memberCount).toBeGreaterThan(0);
+		const invitationCount = await ctx.adapter.count({
+			model: "invitation",
+			where: [{ field: "organizationId", value: organizationId }],
+		});
+		expect(invitationCount).toBeGreaterThan(0);
+		const org = await ctx.adapter.findOne({
+			model: "organization",
+			where: [{ field: "id", value: organizationId }],
+		});
+		expect(org).not.toBeNull();
+	});
+
+	it("rolls back removeMember when an intermediate step throws", async () => {
+		const db: Record<string, any[]> = {
+			users: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+			team: [],
+			teamMember: [],
+		};
+		const { auth, signInWithTestUser, client, cookieSetter } =
+			await getTestInstance(
+				{
+					database: memoryAdapter(db, { debugLogs: false }),
+					user: { modelName: "users" },
+					plugins: [
+						organization({
+							async sendInvitationEmail() {},
+							teams: { enabled: true },
+						}),
+					],
+					logger: { level: "error" },
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient({ teams: { enabled: true } })],
+					},
+				},
+			);
+		const ctx = await auth.$context;
+		const { headers } = await signInWithTestUser();
+
+		const orgRes = await client.organization.create({
+			name: "Cascade Member Org",
+			slug: "cascade-member-org",
+			fetchOptions: { headers },
+		});
+		const organizationId = orgRes.data?.id as string;
+
+		const teamRes = await client.organization.createTeam(
+			{ name: "Cascade Team", organizationId },
+			{ headers },
+		);
+		const teamId = teamRes.data?.id as string;
+
+		const newUserHeaders = new Headers();
+		const signUpRes = await client.signUp.email(
+			{
+				email: "memberuser@email.com",
+				password: "password",
+				name: "Member User",
+			},
+			{ onSuccess: cookieSetter(newUserHeaders) },
+		);
+		const newUserId = signUpRes.data?.user.id as string;
+
+		const addedMember = await auth.api.addMember({
+			body: { organizationId, userId: newUserId, role: "member" },
+		});
+		const memberId = addedMember!.id;
+
+		await auth.api.addTeamMember({
+			headers,
+			body: { userId: newUserId, teamId, organizationId },
+		});
+
+		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+		const spy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (cb: any) => {
+				return originalTransaction(async (trx: any) => {
+					const originalDeleteMany = trx.deleteMany.bind(trx);
+					trx.deleteMany = async (args: any) => {
+						if (args.model === "teamMember") {
+							throw new Error("simulated mid-cascade failure");
+						}
+						return originalDeleteMany(args);
+					};
+					return cb(trx);
+				});
+			});
+
+		try {
+			await expect(
+				auth.api.removeMember({
+					headers,
+					body: { organizationId, memberIdOrEmail: memberId },
+				}),
+			).rejects.toThrow();
+		} finally {
+			spy.mockRestore();
+		}
+
+		const memberStillThere = await ctx.adapter.findOne({
+			model: "member",
+			where: [{ field: "id", value: memberId }],
+		});
+		expect(memberStillThere).not.toBeNull();
+		const teamMemberCount = await ctx.adapter.count({
+			model: "teamMember",
+			where: [
+				{ field: "teamId", value: teamId },
+				{ field: "userId", value: newUserId },
+			],
+		});
+		expect(teamMemberCount).toBe(1);
 	});
 });

@@ -1,10 +1,10 @@
 {
   "name": "@better-auth/mongo-adapter",
-  "version": "1.6.11",
+  "version": "1.7.31",
   "description": "Mongo adapter for Better Auth",
   "type": "module",
   "license": "MIT",
-  "homepage": "https://www.better-auth.com/docs/adapters/mongodb",
+  "homepage": "https://www.better-auth.com/docs/adapters/mongo",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/better-auth/better-auth.git",
@@ -27,7 +27,8 @@
     "lint:package": "publint run --strict --pack false",
     "lint:types": "attw --profile esm-only --pack .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest"
+    "test": "vitest",
+    "coverage": "vitest run --coverage --coverage.provider=istanbul"
   },
   "files": [
     "dist"
@@ -44,7 +45,7 @@
   },
   "peerDependencies": {
     "@better-auth/core": "workspace:^",
-    "@better-auth/utils": "catalog:",
+    "@better-auth/utils": "catalog:peer",
     "mongodb": "^6.0.0 || ^7.0.0"
   },
   "peerDependenciesMeta": {
@@ -55,7 +56,7 @@
   "devDependencies": {
     "@better-auth/core": "workspace:*",
     "@better-auth/utils": "catalog:",
-    "mongodb": "^7.1.0",
+    "mongodb": "^7.9.0",
     "tsdown": "catalog:",
     "typescript": "catalog:"
   }

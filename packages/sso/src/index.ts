@@ -1,4 +1,4 @@
-import type { BetterAuthPlugin } from "better-auth";
+import type { AuthContext, BetterAuthPlugin, Verification } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { XMLValidator } from "fast-xml-parser";
 import { SAML_SESSION_BY_ID_PREFIX } from "./constants";
@@ -16,7 +16,6 @@ import {
 import {
 	acsEndpoint,
 	callbackSSO,
-	callbackSSOSAML,
 	callbackSSOShared,
 	initiateSLO,
 	registerSSOProvider,
@@ -31,13 +30,11 @@ export {
 	DEFAULT_MAX_SAML_METADATA_SIZE,
 	DEFAULT_MAX_SAML_RESPONSE_SIZE,
 } from "./constants";
-
 export {
-	type SAMLConditions,
-	type TimestampValidationOptions,
-	validateSAMLTimestamp,
-} from "./routes/sso";
-
+	deriveSAMLIdentityProviderEntityID,
+	deriveSAMLServiceProviderPolicy,
+	type SAMLServiceProviderPolicy,
+} from "./routes/helpers";
 export {
 	type AlgorithmValidationOptions,
 	DataEncryptionAlgorithm,
@@ -46,11 +43,50 @@ export {
 	KeyEncryptionAlgorithm,
 	SignatureAlgorithm,
 } from "./saml";
+export {
+	type SAMLConditions,
+	type TimestampValidationOptions,
+	validateSAMLTimestamp,
+} from "./saml/timestamp";
 
-import type { OIDCConfig, SAMLConfig, SSOOptions, SSOProvider } from "./types";
+import type {
+	InferSSOProvider,
+	OIDCConfig,
+	SAMLConfig,
+	SAMLIdentityProviderMetadata,
+	SAMLSessionRecord,
+	SSOOIDCUserResolutionInput,
+	SSOOptions,
+	SSOProvider,
+	SSOProviderMutationGuardContext,
+	SSOProviderMutationGuardInput,
+	SSOProviderReference,
+	SSOProviderSchema,
+	SSOProviderUserProfile,
+	SSOSAMLUserResolutionInput,
+	SSOUserResolution,
+	SSOUserResolutionContext,
+	SSOUserResolutionInput,
+} from "./types";
+import { safeJsonParse } from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
-export type { SAMLConfig, OIDCConfig, SSOOptions, SSOProvider };
+export type {
+	OIDCConfig,
+	SAMLConfig,
+	SAMLIdentityProviderMetadata,
+	SSOOIDCUserResolutionInput,
+	SSOOptions,
+	SSOProvider,
+	SSOProviderMutationGuardContext,
+	SSOProviderMutationGuardInput,
+	SSOProviderReference,
+	SSOProviderUserProfile,
+	SSOSAMLUserResolutionInput,
+	SSOUserResolution,
+	SSOUserResolutionContext,
+	SSOUserResolutionInput,
+};
 
 declare module "@better-auth/core" {
 	interface BetterAuthPluginRegistry<AuthOptions, Options> {
@@ -102,7 +138,6 @@ type SSOEndpoints<O extends SSOOptions> = {
 	signInSSO: ReturnType<typeof signInSSO>;
 	callbackSSO: ReturnType<typeof callbackSSO>;
 	callbackSSOShared: ReturnType<typeof callbackSSOShared>;
-	callbackSSOSAML: ReturnType<typeof callbackSSOSAML>;
 	acsEndpoint: ReturnType<typeof acsEndpoint>;
 	sloEndpoint: ReturnType<typeof sloEndpoint>;
 	initiateSLO: ReturnType<typeof initiateSLO>;
@@ -119,6 +154,11 @@ export type SSOPlugin<O extends SSOOptions> = {
 		(O extends { domainVerification: { enabled: true } }
 			? DomainVerificationEndpoints
 			: {});
+	schema: SSOProviderSchema<O>;
+	$Infer: {
+		SSOProvider: InferSSOProvider<O>;
+	};
+	options: NoInfer<O>;
 };
 
 /**
@@ -127,10 +167,146 @@ export type SSOPlugin<O extends SSOOptions> = {
  * which won't have a matching Origin header.
  */
 const SAML_SKIP_ORIGIN_CHECK_PATHS = [
-	"/sso/saml2/callback", // SP-initiated SSO callback (prefix matches /callback/:providerId)
-	"/sso/saml2/sp/acs", // IdP-initiated SSO ACS (prefix matches /sp/acs/:providerId)
-	"/sso/saml2/sp/slo", // IdP-initiated SLO (prefix matches /sp/slo/:providerId)
+	"/sso/saml2/sp/acs", // SAML ACS endpoint (prefix matches /sp/acs/:providerId)
+	"/sso/saml2/sp/slo", // SAML SLO endpoint (prefix matches /sp/slo/:providerId)
 ];
+
+const SSO_PROVIDER_BUILT_IN_FIELD_KEYS = [
+	"id",
+	"issuer",
+	"oidcConfig",
+	"samlConfig",
+	"userId",
+	"providerId",
+	"organizationId",
+	"domain",
+	"domainVerified",
+] as const;
+
+const SSO_PROVIDER_RESPONSE_FIELD_KEYS = [
+	"type",
+	"spMetadataUrl",
+	"redirectURI",
+	"domainVerificationToken",
+] as const;
+
+const SSO_PROVIDER_BUILT_IN_FIELD_KEY_SET = new Set<string>(
+	SSO_PROVIDER_BUILT_IN_FIELD_KEYS,
+);
+
+const SSO_PROVIDER_RESPONSE_FIELD_KEY_SET = new Set<string>(
+	SSO_PROVIDER_RESPONSE_FIELD_KEYS,
+);
+
+type SSOProviderBuiltInFieldKey =
+	(typeof SSO_PROVIDER_BUILT_IN_FIELD_KEYS)[number];
+
+function getSSOProviderBuiltInFieldName(
+	options: SSOOptions | undefined,
+	key: SSOProviderBuiltInFieldKey,
+) {
+	const fieldNames = options?.fields as
+		| Partial<Record<SSOProviderBuiltInFieldKey, string>>
+		| undefined;
+	const schemaFieldNames = options?.schema?.ssoProvider?.fields as
+		| Partial<Record<SSOProviderBuiltInFieldKey, string>>
+		| undefined;
+	return fieldNames?.[key] ?? schemaFieldNames?.[key] ?? key;
+}
+
+function assertNoAdditionalFieldCollisions(options?: SSOOptions) {
+	const additionalFields = options?.schema?.ssoProvider?.additionalFields ?? {};
+	const builtInFieldNames = new Set(
+		SSO_PROVIDER_BUILT_IN_FIELD_KEYS.map((key) =>
+			getSSOProviderBuiltInFieldName(options, key),
+		),
+	);
+	for (const [key, field] of Object.entries(additionalFields)) {
+		if (SSO_PROVIDER_BUILT_IN_FIELD_KEY_SET.has(key)) {
+			throw new Error(
+				`ssoProvider additional field "${key}" conflicts with a built-in field`,
+			);
+		}
+		if (SSO_PROVIDER_RESPONSE_FIELD_KEY_SET.has(key)) {
+			throw new Error(
+				`ssoProvider additional field "${key}" conflicts with a returned provider field`,
+			);
+		}
+		const fieldName = field.fieldName ?? key;
+		if (builtInFieldNames.has(fieldName)) {
+			throw new Error(
+				`ssoProvider additional field "${key}" maps to built-in field "${fieldName}"`,
+			);
+		}
+	}
+}
+
+const SAML_SESSION_RECORD_PAGE_SIZE = 100;
+
+async function findSAMLSessionRecord(
+	ctx: AuthContext,
+	identifier: string,
+	isOwnRecord: (record: Verification) => boolean,
+) {
+	for (let offset = 0; ; offset += SAML_SESSION_RECORD_PAGE_SIZE) {
+		const page = await ctx.adapter.findMany<Verification>({
+			model: "verification",
+			where: [{ field: "identifier", value: identifier }],
+			sortBy: { field: "createdAt", direction: "desc" },
+			limit: SAML_SESSION_RECORD_PAGE_SIZE,
+			offset,
+		});
+		const record = page.find(isOwnRecord);
+		if (record || page.length < SAML_SESSION_RECORD_PAGE_SIZE) return record;
+	}
+}
+
+/**
+ * SLO records are written with the session's expiry at sign-in. Move it when a
+ * refresh extends the session, so expired-row cleanup doesn't drop them early.
+ */
+async function extendSAMLSessionRecords(
+	ctx: AuthContext,
+	session: { id: string; expiresAt: Date },
+) {
+	const lookupKey = `${SAML_SESSION_BY_ID_PREFIX}${session.id}`;
+	const lookup = await ctx.internalAdapter.findVerificationValue(lookupKey);
+	const expiresAt = new Date(session.expiresAt);
+	if (!lookup || new Date(lookup.expiresAt) >= expiresAt) return;
+	const isOwnRecord = (record: Verification) =>
+		safeJsonParse<SAMLSessionRecord>(record.value)?.sessionId === session.id;
+	const latest = await ctx.internalAdapter.findVerificationValue(lookup.value);
+	const secondaryStorageOnly =
+		ctx.options.secondaryStorage && !ctx.options.verification?.storeInDatabase;
+	if (latest && secondaryStorageOnly) {
+		// Secondary storage keeps one record per key, written by the latest sign-in.
+		if (isOwnRecord(latest)) {
+			await ctx.internalAdapter.updateVerificationByIdentifier(lookup.value, {
+				expiresAt,
+			});
+		}
+	} else if (latest) {
+		// Every sign-in with the same NameID adds a row under this identifier, and
+		// an update by identifier may change another session's row. A cached copy
+		// needs no write: once it expires, reads fall back to these rows.
+		const record = await findSAMLSessionRecord(
+			ctx,
+			latest.identifier,
+			isOwnRecord,
+		);
+		if (record) {
+			await ctx.adapter.update({
+				model: "verification",
+				where: [{ field: "id", value: record.id }],
+				update: { expiresAt },
+			});
+		}
+	}
+	// Lookup row last: it gates the early return, so a failed write retries.
+	await ctx.internalAdapter.updateVerificationByIdentifier(lookupKey, {
+		expiresAt,
+	});
+}
 
 export function sso<
 	O extends SSOOptions & {
@@ -142,21 +318,30 @@ export function sso<
 	id: "sso";
 	version: string;
 	endpoints: SSOEndpoints<O> & DomainVerificationEndpoints;
-	schema: NonNullable<BetterAuthPlugin["schema"]>;
+	schema: SSOProviderSchema<O>;
+	$Infer: {
+		SSOProvider: InferSSOProvider<O>;
+	};
 	options: NoInfer<O>;
 };
+
 export function sso<O extends SSOOptions>(
 	options?: O | undefined,
 ): {
 	id: "sso";
 	version: string;
 	endpoints: SSOEndpoints<O>;
+	schema: SSOProviderSchema<O>;
+	$Infer: {
+		SSOProvider: InferSSOProvider<O>;
+	};
 	options: NoInfer<O>;
 };
 
 export function sso<O extends SSOOptions>(
 	options?: O | undefined,
 ): BetterAuthPlugin {
+	assertNoAdditionalFieldCollisions(options);
 	const optionsWithStore = options as O;
 
 	let endpoints = {
@@ -165,14 +350,13 @@ export function sso<O extends SSOOptions>(
 		signInSSO: signInSSO(optionsWithStore),
 		callbackSSO: callbackSSO(optionsWithStore),
 		callbackSSOShared: callbackSSOShared(optionsWithStore),
-		callbackSSOSAML: callbackSSOSAML(optionsWithStore),
 		acsEndpoint: acsEndpoint(optionsWithStore),
 		sloEndpoint: sloEndpoint(optionsWithStore),
 		initiateSLO: initiateSLO(optionsWithStore),
-		listSSOProviders: listSSOProviders(),
-		getSSOProvider: getSSOProvider(),
+		listSSOProviders: listSSOProviders(optionsWithStore),
+		getSSOProvider: getSSOProvider(optionsWithStore),
 		updateSSOProvider: updateSSOProvider(optionsWithStore),
-		deleteSSOProvider: deleteSSOProvider(),
+		deleteSSOProvider: deleteSSOProvider(optionsWithStore),
 	};
 
 	if (options?.domainVerification?.enabled) {
@@ -192,13 +376,32 @@ export function sso<O extends SSOOptions>(
 		version: PACKAGE_VERSION,
 		init(ctx) {
 			const existing = ctx.skipOriginCheck;
-			if (existing === true) {
-				return {};
-			}
 			const existingPaths = Array.isArray(existing) ? existing : [];
 			return {
-				context: {
-					skipOriginCheck: [...existingPaths, ...SAML_SKIP_ORIGIN_CHECK_PATHS],
+				...(existing !== true && {
+					context: {
+						skipOriginCheck: [
+							...existingPaths,
+							...SAML_SKIP_ORIGIN_CHECK_PATHS,
+						],
+					},
+				}),
+				options: {
+					databaseHooks: {
+						session: {
+							update: {
+								async after(session) {
+									if (!options?.saml?.enableSingleLogout) return;
+									await extendSAMLSessionRecords(ctx, session).catch(
+										(error: unknown) =>
+											ctx.logger.warn("Failed to extend SAML session records", {
+												error,
+											}),
+									);
+								},
+							},
+						},
+					},
 				},
 			};
 		},
@@ -259,22 +462,34 @@ export function sso<O extends SSOOptions>(
 		},
 		schema: {
 			ssoProvider: {
-				modelName: options?.modelName ?? "ssoProvider",
+				modelName:
+					options?.modelName ??
+					options?.schema?.ssoProvider?.modelName ??
+					"ssoProvider",
 				fields: {
 					issuer: {
 						type: "string",
 						required: true,
-						fieldName: options?.fields?.issuer ?? "issuer",
+						fieldName:
+							options?.fields?.issuer ??
+							options?.schema?.ssoProvider?.fields?.issuer ??
+							"issuer",
 					},
 					oidcConfig: {
 						type: "string",
 						required: false,
-						fieldName: options?.fields?.oidcConfig ?? "oidcConfig",
+						fieldName:
+							options?.fields?.oidcConfig ??
+							options?.schema?.ssoProvider?.fields?.oidcConfig ??
+							"oidcConfig",
 					},
 					samlConfig: {
 						type: "string",
 						required: false,
-						fieldName: options?.fields?.samlConfig ?? "samlConfig",
+						fieldName:
+							options?.fields?.samlConfig ??
+							options?.schema?.ssoProvider?.fields?.samlConfig ??
+							"samlConfig",
 					},
 					userId: {
 						type: "string",
@@ -282,29 +497,53 @@ export function sso<O extends SSOOptions>(
 							model: "user",
 							field: "id",
 						},
-						fieldName: options?.fields?.userId ?? "userId",
+						fieldName:
+							options?.fields?.userId ??
+							options?.schema?.ssoProvider?.fields?.userId ??
+							"userId",
 					},
 					providerId: {
 						type: "string",
 						required: true,
 						unique: true,
-						fieldName: options?.fields?.providerId ?? "providerId",
+						fieldName:
+							options?.fields?.providerId ??
+							options?.schema?.ssoProvider?.fields?.providerId ??
+							"providerId",
 					},
 					organizationId: {
 						type: "string",
 						required: false,
-						fieldName: options?.fields?.organizationId ?? "organizationId",
+						fieldName:
+							options?.fields?.organizationId ??
+							options?.schema?.ssoProvider?.fields?.organizationId ??
+							"organizationId",
 					},
 					domain: {
 						type: "string",
 						required: true,
-						fieldName: options?.fields?.domain ?? "domain",
+						fieldName:
+							options?.fields?.domain ??
+							options?.schema?.ssoProvider?.fields?.domain ??
+							"domain",
 					},
 					...(options?.domainVerification?.enabled
-						? { domainVerified: { type: "boolean", required: false } }
+						? {
+								domainVerified: {
+									type: "boolean",
+									required: false,
+									fieldName:
+										options?.schema?.ssoProvider?.fields?.domainVerified ??
+										"domainVerified",
+								},
+							}
 						: {}),
+					...(options?.schema?.ssoProvider?.additionalFields ?? {}),
 				},
 			},
+		} as unknown as SSOProviderSchema<O>,
+		$Infer: {
+			SSOProvider: {} as InferSSOProvider<O>,
 		},
 		options: options as NoInfer<O>,
 	} satisfies BetterAuthPlugin;

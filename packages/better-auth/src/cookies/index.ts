@@ -1,7 +1,9 @@
 import type {
+	Awaitable,
 	BetterAuthCookie,
 	BetterAuthCookies,
 	BetterAuthOptions,
+	CookieCachePayload,
 	GenericEndpointContext,
 } from "@better-auth/core";
 import { env, isProduction } from "@better-auth/core/env";
@@ -12,11 +14,14 @@ import { base64Url } from "@better-auth/utils/base64";
 import { binary } from "@better-auth/utils/binary";
 import { createHMAC } from "@better-auth/utils/hmac";
 import type { CookieOptions } from "better-call";
+import type { JSONWebKeySet, JWTPayload } from "jose";
+import { isSessionOutsideStore } from "../api/state/session-source";
+import { shouldBindAccountCookieToSessionUser } from "../context/store-capabilities";
 import {
-	signJWT,
+	signJWT as signSecretJWT,
 	symmetricDecodeJWT,
 	symmetricEncodeJWT,
-	verifyJWT,
+	verifyJWT as verifySecretJWT,
 } from "../crypto/jwt";
 import { parseUserOutput } from "../db/schema";
 import type { Session, User } from "../types";
@@ -24,7 +29,13 @@ import { getDate } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
 import { isDynamicBaseURLConfig } from "../utils/url";
-import { SECURE_COOKIE_PREFIX } from "./cookie-utils";
+import { parseCompactCookieCache, parseCookieCachePayload } from "./cache";
+import {
+	parseCookies,
+	SECURE_COOKIE_PREFIX,
+	splitSetCookieHeader,
+} from "./cookie-utils";
+import { verifySessionCookieJwtWithJwks } from "./jwt";
 import {
 	createAccountStore,
 	createSessionStore,
@@ -147,12 +158,17 @@ export function getCookies(options: BetterAuthOptions) {
 export async function setCookieCache(
 	ctx: GenericEndpointContext,
 	session: {
-		session: Session & Record<string, any>;
+		session: Session & Record<string, unknown>;
 		user: User;
 	},
 	dontRememberMe: boolean,
 ) {
 	if (!ctx.context.options.session?.cookieCache?.enabled) {
+		return;
+	}
+	// A session built outside the store is authenticated on every request, and
+	// a cached copy would outlive its credential.
+	if (await isSessionOutsideStore(session.session.token)) {
 		return;
 	}
 
@@ -179,7 +195,7 @@ export async function setCookieCache(
 		user: filteredUser,
 		updatedAt: Date.now(),
 		version,
-	};
+	} satisfies CookieCachePayload;
 
 	const options = {
 		...ctx.context.authCookies.sessionData.attributes,
@@ -203,12 +219,14 @@ export async function setCookieCache(
 			options.maxAge || 60 * 5,
 		);
 	} else if (strategy === "jwt") {
-		// Use JWT strategy with HMAC-SHA256 signature (HS256), no encryption
-		data = await signJWT(
-			sessionData,
-			ctx.context.secret,
-			options.maxAge || 60 * 5,
-		);
+		const cookieCacheSigner = ctx.context.sessionConfig.cookieCacheSigner;
+		data = cookieCacheSigner
+			? await cookieCacheSigner.sign(ctx, sessionData, options.maxAge || 60 * 5)
+			: await signSecretJWT(
+					sessionData,
+					ctx.context.secret,
+					options.maxAge || 60 * 5,
+				);
 	} else {
 		// Use compact strategy (base64url + HMAC, no JWT spec overhead)
 		// Also handles legacy "base64-hmac" for backward compatibility
@@ -230,46 +248,145 @@ export async function setCookieCache(
 		);
 	}
 
-	// Check if we need to chunk the cookie (only if it exceeds 4093 bytes)
-	if (data.length > 4093) {
-		const sessionStore = createSessionStore(
-			ctx.context.authCookies.sessionData.name,
-			options,
-			ctx,
-		);
-		const cookies = sessionStore.chunk(data, options);
-		sessionStore.setCookies(cookies);
-	} else {
-		const sessionStore = createSessionStore(
-			ctx.context.authCookies.sessionData.name,
-			options,
-			ctx,
-		);
-		if (sessionStore.hasChunks()) {
-			const cleanCookies = sessionStore.clean();
-			sessionStore.setCookies(cleanCookies);
-		}
-		ctx.setCookie(ctx.context.authCookies.sessionData.name, data, options);
-	}
+	const sessionStore = createSessionStore(
+		ctx.context.authCookies.sessionData.name,
+		options,
+		ctx,
+	);
+	sessionStore.setCookies(sessionStore.chunk(data, options));
 
-	// Refresh account cookie to keep it in sync
-	if (ctx.context.options.account?.storeAccountCookie) {
+	// Keep the account cookie in sync, unless this response already set a
+	// fresh one that the stale request copy would downgrade or expire.
+	if (
+		ctx.context.options.account?.storeAccountCookie &&
+		!hasPendingSetCookie(ctx, ctx.context.authCookies.accountData.name)
+	) {
 		const accountData = await getAccountCookie(ctx);
 		if (accountData) {
-			await setAccountCookie(ctx, accountData);
+			if (
+				!shouldBindAccountCookieToSessionUser(ctx.context.options) ||
+				accountData.userId === session.user.id
+			) {
+				await setAccountCookie(ctx, accountData);
+			} else {
+				expireCookie(ctx, ctx.context.authCookies.accountData);
+				const accountStore = createAccountStore(
+					ctx.context.authCookies.accountData.name,
+					ctx.context.authCookies.accountData.attributes,
+					ctx,
+				);
+				accountStore.setCookies(accountStore.clean());
+			}
 		}
 	}
+}
+
+async function verifyCompactCookieCache(value: string, secret: string) {
+	const text = binary.decode(base64Url.decode(value));
+	const parsed = parseCompactCookieCache(safeJSONParse(text));
+	if (!parsed) {
+		return null;
+	}
+	// The signature covers the payload as serialized after parsing, so only
+	// text that serializes back unchanged carries the values that were signed.
+	const serialized = JSON.stringify({
+		session: parsed.session,
+		expiresAt: parsed.expiresAt,
+		signature: parsed.signature,
+	});
+	if (serialized !== text) {
+		return null;
+	}
+
+	const valid = await createHMAC("SHA-256", "base64urlnopad").verify(
+		secret,
+		JSON.stringify({
+			...parsed.session,
+			expiresAt: parsed.expiresAt,
+		}),
+		parsed.signature,
+	);
+	return valid ? parsed : null;
+}
+
+export async function decodeCookieCache(
+	ctx: GenericEndpointContext,
+	value: string,
+): Promise<{ session: CookieCachePayload; expiresAt: number } | null> {
+	const strategy =
+		ctx.context.options.session?.cookieCache?.strategy || "compact";
+
+	if (strategy === "jwe") {
+		const decoded = await symmetricDecodeJWT<JWTPayload>(
+			value,
+			ctx.context.secretConfig,
+			"better-auth-session",
+		);
+		const payload = parseCookieCachePayload(decoded);
+		if (!payload) {
+			return null;
+		}
+		return {
+			session: payload,
+			expiresAt: decoded?.exp ? decoded.exp * 1000 : Date.now(),
+		};
+	}
+
+	if (strategy === "jwt") {
+		const cookieCacheSigner = ctx.context.sessionConfig.cookieCacheSigner;
+		if (cookieCacheSigner) {
+			const verified = await cookieCacheSigner.verify(ctx, value);
+			if (!verified) {
+				return null;
+			}
+			return {
+				session: verified.payload,
+				expiresAt: verified.expiresAt,
+			};
+		}
+
+		const decoded = await verifySecretJWT<JWTPayload>(
+			value,
+			ctx.context.secret,
+		);
+		const payload = parseCookieCachePayload(decoded);
+		if (!payload) {
+			return null;
+		}
+		return {
+			session: payload,
+			expiresAt: decoded?.exp ? decoded.exp * 1000 : Date.now(),
+		};
+	}
+
+	const parsed = await verifyCompactCookieCache(value, ctx.context.secret);
+	if (!parsed) {
+		return null;
+	}
+
+	const payload = parseCookieCachePayload(parsed.session);
+	return payload
+		? {
+				session: payload,
+				expiresAt: parsed.expiresAt,
+			}
+		: null;
 }
 
 export async function setSessionCookie(
 	ctx: GenericEndpointContext,
 	session: {
-		session: Session & Record<string, any>;
+		session: Session & Record<string, unknown>;
 		user: User;
 	},
 	dontRememberMe?: boolean | undefined,
 	overrides?: Partial<CookieOptions> | undefined,
 ) {
+	// A session built outside the store, such as one from an API key, lasts
+	// only for the request that authenticated it.
+	if (await isSessionOutsideStore(session.session.token)) {
+		return;
+	}
 	const dontRememberMeCookie = await ctx.getSignedCookie(
 		ctx.context.authCookies.dontRememberToken.name,
 		ctx.context.secret,
@@ -300,9 +417,105 @@ export async function setSessionCookie(
 			ctx.context.secret,
 			ctx.context.authCookies.dontRememberToken.attributes,
 		);
+	} else if (dontRememberMeCookie) {
+		// A marker left by an earlier non-remembered session would otherwise
+		// keep this persistent session from being refreshed.
+		expireCookie(ctx, ctx.context.authCookies.dontRememberToken);
 	}
 	await setCookieCache(ctx, session, dontRememberMe);
 	ctx.context.setNewSession(session);
+}
+
+type CookieScrubView = GenericEndpointContext & {
+	responseHeaders?: Headers;
+	context: GenericEndpointContext["context"] & { responseHeaders?: Headers };
+};
+
+/**
+ * Remove any prior `Set-Cookie` entries on the current response whose cookie
+ * name matches `cookieName` or any chunked variant (`${cookieName}.0`, etc.).
+ *
+ * Prevents a valid cookie value from leaking on the wire when the same cookie
+ * is set and then expired within a single request (e.g. `/sign-in/email`
+ * writes credential session cookies and the 2FA after-hook expires them).
+ * Browsers honor the expiring entry, but anything reading the raw response
+ * headers — proxy/LB logs, server-side SDK consumers, observability tools —
+ * sees the earlier valid value and could replay it (bypassing the 2FA gate
+ * when the cookie cache is enabled).
+ *
+ * Scrubs both the local middleware scope's `responseHeaders` and the outer
+ * endpoint scope's `ctx.context.responseHeaders`, because plugin after-hooks
+ * run in a fresh local scope while accumulated response headers live on the
+ * outer one. `scoped.context` is required by {@link GenericEndpointContext}
+ * but unit-test mocks pass a minimal object via `as any`, so we use optional
+ * chaining defensively. The `Set` collapses the case where both scopes
+ * reference the same `Headers`.
+ */
+function removeSetCookieEntries(
+	ctx: GenericEndpointContext,
+	cookieName: string,
+) {
+	const scoped = ctx as CookieScrubView;
+	const targets = new Set<Headers>();
+	if (scoped.responseHeaders) targets.add(scoped.responseHeaders);
+	if (scoped.context?.responseHeaders)
+		targets.add(scoped.context.responseHeaders);
+
+	const exact = `${cookieName}=`;
+	const chunk = `${cookieName}.`;
+
+	for (const headers of targets) {
+		// `Headers.getSetCookie()` is standard on Node ≥18.14, Bun, Deno, and
+		// Cloudflare Workers, but older Node and some polyfilled Headers shims
+		// expose Set-Cookie as a collapsed string. Parse that fallback before
+		// rewriting the header so stale session cookies don't survive there.
+		const existing =
+			typeof headers.getSetCookie === "function"
+				? headers.getSetCookie()
+				: splitSetCookieHeader(headers.get("set-cookie") || "");
+		if (!existing.length) continue;
+		const survivors = existing.filter(
+			(entry) => !entry.startsWith(exact) && !entry.startsWith(chunk),
+		);
+		if (survivors.length === existing.length) continue;
+		headers.delete("set-cookie");
+		for (const entry of survivors) {
+			headers.append("set-cookie", entry);
+		}
+	}
+}
+
+/**
+ * Whether the response already has a pending `Set-Cookie` for `cookieName`
+ * or a chunked variant.
+ */
+function hasPendingSetCookie(
+	ctx: GenericEndpointContext,
+	cookieName: string,
+): boolean {
+	const scoped = ctx as CookieScrubView;
+	const targets = new Set<Headers>();
+	if (scoped.responseHeaders) targets.add(scoped.responseHeaders);
+	if (scoped.context?.responseHeaders)
+		targets.add(scoped.context.responseHeaders);
+
+	const exact = `${cookieName}=`;
+	const chunk = `${cookieName}.`;
+
+	for (const headers of targets) {
+		const existing =
+			typeof headers.getSetCookie === "function"
+				? headers.getSetCookie()
+				: splitSetCookieHeader(headers.get("set-cookie") || "");
+		if (
+			existing.some(
+				(entry) => entry.startsWith(exact) || entry.startsWith(chunk),
+			)
+		) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -312,6 +525,7 @@ export function expireCookie(
 	ctx: GenericEndpointContext,
 	cookie: BetterAuthCookie,
 ) {
+	removeSetCookieEntries(ctx, cookie.name);
 	ctx.setCookie(cookie.name, "", {
 		...cookie.attributes,
 		maxAge: 0,
@@ -356,15 +570,17 @@ export function deleteSessionCookie(
 	}
 }
 
-export function parseCookies(cookieHeader: string) {
-	const cookies = cookieHeader.split("; ");
-	const cookieMap = new Map<string, string>();
+function isEmbeddedSessionExpired(
+	session: { expiresAt?: unknown } | undefined,
+) {
+	if (!session?.expiresAt) {
+		return false;
+	}
 
-	cookies.forEach((cookie) => {
-		const [name, value] = cookie.split(/=(.*)/s);
-		cookieMap.set(name!, value!);
-	});
-	return cookieMap;
+	const expiresAt = new Date(
+		session.expiresAt as string | number | Date,
+	).getTime();
+	return Number.isFinite(expiresAt) && expiresAt < Date.now();
 }
 
 export type EligibleCookies = (string & {}) | (keyof BetterAuthCookies & {});
@@ -390,9 +606,10 @@ export const getSessionCookie = (
 	const { cookieName = "session_token", cookiePrefix = "better-auth" } =
 		config || {};
 	const parsedCookie = parseCookies(cookies);
+	// Prefer __Secure- (HTTPS-only) over a non-secure leftover.
 	const getCookie = (name: string) =>
-		parsedCookie.get(name) ||
-		parsedCookie.get(`${SECURE_COOKIE_PREFIX}${name}`);
+		parsedCookie.get(`${SECURE_COOKIE_PREFIX}${name}`) ??
+		parsedCookie.get(name);
 
 	const sessionToken =
 		getCookie(`${cookiePrefix}.${cookieName}`) ||
@@ -404,13 +621,26 @@ export const getSessionCookie = (
 	return null;
 };
 
+type CookieCacheVersion =
+	| string
+	| ((
+			session: CookieCachePayload["session"],
+			user: CookieCachePayload["user"],
+	  ) => Awaitable<string>);
+
+async function matchesVersion(
+	payload: CookieCachePayload,
+	version: CookieCacheVersion,
+) {
+	const expectedVersion =
+		typeof version === "string"
+			? version
+			: await version(payload.session, payload.user);
+	return (payload.version || "1") === expectedVersion;
+}
+
 export const getCookieCache = async <
-	S extends {
-		session: Session & Record<string, any>;
-		user: User & Record<string, any>;
-		updatedAt: number;
-		version?: string;
-	},
+	S extends CookieCachePayload = CookieCachePayload,
 >(
 	request: Request | Headers,
 	config?:
@@ -420,16 +650,14 @@ export const getCookieCache = async <
 				isSecure?: boolean;
 				secret?: string;
 				strategy?: "compact" | "jwt" | "jwe"; // base64-hmac for backward compatibility
-				version?:
-					| string
-					| ((
-							session: Session & Record<string, any>,
-							user: User & Record<string, any>,
-					  ) => string)
-					| ((
-							session: Session & Record<string, any>,
-							user: User & Record<string, any>,
-					  ) => Promise<string>);
+				jwt?:
+					| {
+							jwks?: JSONWebKeySet;
+							issuer?: string;
+							audience?: string;
+					  }
+					| undefined;
+				version?: CookieCacheVersion;
 		  }
 		| undefined,
 ) => {
@@ -477,104 +705,96 @@ export const getCookieCache = async <
 	}
 
 	if (sessionData) {
-		const secret = config?.secret || env.BETTER_AUTH_SECRET;
-		if (!secret) {
-			throw new BetterAuthError(
-				"getCookieCache requires a secret to be provided. Either pass it as an option or set the BETTER_AUTH_SECRET environment variable",
-			);
-		}
-
 		const strategy = config?.strategy || "compact";
 
 		if (strategy === "jwe") {
+			const secret = config?.secret || env.BETTER_AUTH_SECRET;
+			if (!secret) {
+				throw new BetterAuthError(
+					"getCookieCache requires a secret to be provided. Either pass it as an option or set the BETTER_AUTH_SECRET environment variable",
+				);
+			}
 			// Use JWE strategy (encrypted)
-			const payload = await symmetricDecodeJWT<S>(
+			const decoded = await symmetricDecodeJWT<unknown>(
 				sessionData,
 				secret,
 				"better-auth-session",
 			);
+			const payload = parseCookieCachePayload(decoded);
+			if (!payload) return null;
 
-			if (payload && payload.session && payload.user) {
-				// Validate version if provided
-				if (config?.version) {
-					const cookieVersion = payload.version || "1";
-					let expectedVersion = "1";
-					if (typeof config.version === "string") {
-						expectedVersion = config.version;
-					} else if (typeof config.version === "function") {
-						const result = config.version(payload.session, payload.user);
-						expectedVersion = isPromise(result) ? await result : result;
-					}
-					if (cookieVersion !== expectedVersion) {
-						return null;
-					}
-				}
-				return payload;
+			if (config?.version) {
+				const versionMatches = await matchesVersion(payload, config.version);
+				if (!versionMatches) return null;
 			}
-			return null;
+			if (isEmbeddedSessionExpired(payload.session)) return null;
+
+			return payload as S;
 		} else if (strategy === "jwt") {
-			// Use JWT strategy with HMAC signature (HS256), no encryption
-			const payload = await verifyJWT<S>(sessionData, secret);
-
-			if (payload && payload.session && payload.user) {
-				// Validate version if provided
-				if (config?.version) {
-					const cookieVersion = payload.version || "1";
-					let expectedVersion = "1";
-					if (typeof config.version === "string") {
-						expectedVersion = config.version;
-					} else if (typeof config.version === "function") {
-						const result = config.version(payload.session, payload.user);
-						expectedVersion = isPromise(result) ? await result : result;
-					}
-					if (cookieVersion !== expectedVersion) {
-						return null;
-					}
+			const jwks = config?.jwt?.jwks;
+			let payload: CookieCachePayload | null;
+			if (jwks) {
+				payload = await verifySessionCookieJwtWithJwks(sessionData, jwks, {
+					issuer: config?.jwt?.issuer,
+					audience: config?.jwt?.audience,
+				});
+			} else {
+				const secret = config?.secret || env.BETTER_AUTH_SECRET;
+				if (!secret) {
+					throw new BetterAuthError(
+						"getCookieCache requires a secret to be provided. Either pass it as an option or set the BETTER_AUTH_SECRET environment variable",
+					);
 				}
-				return payload;
+				const decoded = await verifySecretJWT<unknown>(sessionData, secret);
+				payload = parseCookieCachePayload(decoded);
 			}
-			return null;
+			if (!payload) return null;
+
+			if (config?.version) {
+				const versionMatches = await matchesVersion(payload, config.version);
+				if (!versionMatches) return null;
+			}
+			if (isEmbeddedSessionExpired(payload.session)) return null;
+
+			return payload as S;
 		} else {
+			const secret = config?.secret || env.BETTER_AUTH_SECRET;
+			if (!secret) {
+				throw new BetterAuthError(
+					"getCookieCache requires a secret to be provided. Either pass it as an option or set the BETTER_AUTH_SECRET environment variable",
+				);
+			}
 			// Use compact strategy (or legacy base64-hmac)
-			const sessionDataPayload = safeJSONParse<{
-				session: S;
-				expiresAt: number;
-				signature: string;
-			}>(binary.decode(base64Url.decode(sessionData)));
+			const sessionDataPayload = await verifyCompactCookieCache(
+				sessionData,
+				secret,
+			);
 			if (!sessionDataPayload) {
 				return null;
 			}
-			const isValid = await createHMAC("SHA-256", "base64urlnopad").verify(
-				secret,
-				JSON.stringify({
-					...sessionDataPayload.session,
-					expiresAt: sessionDataPayload.expiresAt,
-				}),
-				sessionDataPayload.signature,
-			);
-			if (!isValid) {
+			const payload = parseCookieCachePayload(sessionDataPayload.session);
+			if (!payload) {
+				return null;
+			}
+			if (config?.version) {
+				const versionMatches = await matchesVersion(payload, config.version);
+				if (!versionMatches) return null;
+			}
+
+			// The compact strategy carries no `exp` claim, so the outer cache window
+			// and the embedded session lifetime must be checked explicitly (the
+			// jwt/jwe strategies get the outer window from their `exp` claim).
+			if (
+				typeof sessionDataPayload.expiresAt === "number" &&
+				sessionDataPayload.expiresAt < Date.now()
+			) {
+				return null;
+			}
+			if (isEmbeddedSessionExpired(payload.session)) {
 				return null;
 			}
 
-			// Validate version if provided
-			if (config?.version && sessionDataPayload.session) {
-				const cookieVersion = sessionDataPayload.session.version || "1";
-				let expectedVersion = "1";
-				if (typeof config.version === "string") {
-					expectedVersion = config.version;
-				} else if (typeof config.version === "function") {
-					const result = config.version(
-						sessionDataPayload.session.session,
-						sessionDataPayload.session.user,
-					);
-					expectedVersion = isPromise(result) ? await result : result;
-				}
-				if (cookieVersion !== expectedVersion) {
-					return null;
-				}
-			}
-
-			return sessionDataPayload.session;
+			return payload as S;
 		}
 	}
 	return null;
@@ -585,4 +805,5 @@ export {
 	createSessionStore,
 	getAccountCookie,
 	getChunkedCookie,
+	setAccountCookie,
 } from "./session-store";

@@ -1,3 +1,6 @@
+# Policy: fix shell-injection, cache, and credential-persistence findings.
+# Suppress only intentional metadata-only workflows, and state the trust
+# boundary so future workflow changes do not mix privilege with PR code.
 rules:
   dangerous-triggers:
     ignore:
@@ -5,11 +8,33 @@ rules:
       # never checks out fork code. The pull_request_target trigger is required
       # for the action to post/delete PR comments.
       - semantic-pull-request.yml
-      # Intentional: reads .changeset/*.md content via GitHub API only.
-      # No checkout of fork code. No code execution.
+      # Intentional: the detect job checks out the default branch and runs
+      # repository tooling with a read-only token, reading the PR only through
+      # the GitHub API. The App token exists only in the retarget job, which
+      # checks out and installs nothing.
       - auto-retarget.yml
-  cache-poisoning:
+      # Intentional: applies labels from repository-owned config only. It does
+      # not check out or execute PR code; pull_request_target is required so
+      # labels can be applied to fork PRs.
+      - auto-label.yml
+      # Intentional: creates backports for already-merged PRs or maintainer
+      # slash commands. The pinned action retains a scoped token to push the
+      # generated branch but does not execute checked-out repository code.
+      - backport.yml
+      # Intentional: runs trusted code from main and validates the triggering
+      # branch and commit before creating a token. It never executes that revision.
+      - sync-version-docs.yml
+      # Intentional: /changeset and /release-notes require write permission
+      # through .github/actions/require-write-permission and check out the
+      # default branch, reading the PR only as git data or through the GitHub
+      # API. The changeset apply job never checks out code.
+      - auto-changeset.yml
+      - release-notes-command.yml
+  use-trusted-publishing:
     ignore:
-      # False positive: neither setup-node call has caching enabled (no `cache:` param).
-      # The workflow only triggers on tag push, with no shared cache surface.
-      - release.yml
+      # Intentional: pkg.pr.new publishes ephemeral PR preview packages, not npm
+      # release artifacts. Do not add id-token: write to this pull_request
+      # workflow without redesigning the preview-publish trust boundary. If a
+      # future maintainer enables trusted publishing here, also re-evaluate
+      # the pull_request trigger.
+      - preview.yml

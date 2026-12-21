@@ -5,7 +5,8 @@
     "affectedUsingTaskInputs": true
   },
   "global": {
-    "inputs": ["tsconfig.json", "tsconfig.base.json", "pnpm-workspace.yaml"]
+    "inputs": ["tsconfig.json", "tsconfig.base.json", "pnpm-workspace.yaml"],
+    "passThroughEnv": ["PNPM_CONFIG_GLOBAL_SHIMS"]
   },
   "tasks": {
     "dev": {
@@ -19,8 +20,13 @@
     },
     "docs#build": {
       "dependsOn": ["^build"],
-      "inputs": ["$TURBO_DEFAULT$", ".env*"],
-      "outputs": [".next/**", "!.next/cache/**"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/better-auth/package.json",
+        ".env*"
+      ],
+      "outputs": [".next/**", "!.next/cache/**", "content/_generated/docs/**"],
+      "env": ["DOCS_SYNC_REPO"],
       "passThroughEnv": [
         "ENABLE_EXPERIMENTAL_COREPACK",
         "ORAMA_PRIVATE_API_KEY",
@@ -31,7 +37,7 @@
         "RESEND_API_KEY",
         "TYPESENSE_ADMIN_API_KEY",
         "GITHUB_TOKEN",
-        "OPENROUTER_API_KEY",
+        "AI_GATEWAY_API_KEY",
         "UPSTASH_REDIS_REST_URL",
         "UPSTASH_REDIS_REST_TOKEN"
       ]
@@ -59,6 +65,10 @@
       "inputs": ["dist/**", "package.json"],
       "outputs": []
     },
+    "typecheck:consumer": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    },
     "test": {
       "dependsOn": ["^build", "build"],
       "inputs": [
@@ -72,6 +82,7 @@
         "package.json"
       ],
       "outputs": [".vitest/**", "coverage/**", "test-results/**"],
+      "env": ["NODE_VERSION"],
       "cache": true
     },
     "coverage": {
@@ -86,7 +97,8 @@
         "*.spec.*",
         "package.json"
       ],
-      "outputs": ["coverage/**", "coverage-final.json", ".nyc_output/**"]
+      "outputs": ["coverage/**", "coverage-final.json", ".nyc_output/**"],
+      "env": ["NODE_VERSION"]
     },
     "e2e:smoke": {
       "dependsOn": ["^build"],

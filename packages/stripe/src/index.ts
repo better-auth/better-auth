@@ -1,5 +1,6 @@
+import { APIError } from "@better-auth/core/error";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { BetterAuthPlugin, User } from "better-auth";
-import { APIError } from "better-auth";
 import type { Organization } from "better-auth/plugins/organization";
 import { defu } from "defu";
 import type Stripe from "stripe";
@@ -15,13 +16,13 @@ import {
 	upgradeSubscription,
 } from "./routes";
 import { getSchema } from "./schema";
-import type {
-	StripeOptions,
-	StripePlan,
-	Subscription,
-	WithStripeCustomerId,
-} from "./types";
-import { escapeStripeSearchValue, getPlans, isActiveOrTrialing } from "./utils";
+import type { StripeOptions, StripePlan, WithStripeCustomerId } from "./types";
+import {
+	escapeStripeSearchValue,
+	findActiveOrTrialingSubscription,
+	getPlans,
+	isActiveOrTrialing,
+} from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
 declare module "@better-auth/core" {
@@ -140,13 +141,13 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 					if (!organization.stripeCustomerId) return;
 
 					try {
-						// Check if organization has any active subscriptions
-						const subscriptions = await client.subscriptions.list({
+						// Auto-paginate across every subscription so an active one on
+						// any page blocks deletion, then stop at the first match.
+						for await (const sub of client.subscriptions.list({
 							customer: organization.stripeCustomerId,
 							status: "all",
-							limit: 100, // 1 ~ 100
-						});
-						for (const sub of subscriptions.data) {
+							limit: 100,
+						})) {
 							if (
 								sub.status !== "canceled" &&
 								sub.status !== "incomplete" &&
@@ -159,7 +160,7 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 							}
 						}
 					} catch (error: any) {
-						if (error instanceof APIError) {
+						if (isAPIError(error)) {
 							throw error;
 						}
 						ctx.logger.error(
@@ -201,15 +202,12 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 						const seatPlanNames = new Set(
 							seatPlans.map((p) => p.name.toLowerCase()),
 						);
-						const dbSub = await ctx.adapter.findOne<Subscription>({
-							model: "subscription",
-							where: [
-								{
-									field: "referenceId",
-									value: data.organization.id,
-								},
-							],
-						});
+						// Canceled subscriptions remain in the organization's history.
+						// Select a current subscription before checking its seat plan.
+						const dbSub = await findActiveOrTrialingSubscription(
+							ctx.adapter,
+							data.organization.id,
+						);
 						if (
 							!dbSub?.stripeSubscriptionId ||
 							!isActiveOrTrialing(dbSub) ||
@@ -262,8 +260,8 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 							}
 						: afterUpdateStripeOrg,
 					beforeDeleteOrganization: existingHooks.beforeDeleteOrganization
-						? async (data) => {
-								await existingHooks.beforeDeleteOrganization!(data);
+						? async (data, ctx) => {
+								await existingHooks.beforeDeleteOrganization!(data, ctx);
 								await beforeDeleteStripeOrg(data);
 							}
 						: beforeDeleteStripeOrg,
@@ -328,6 +326,19 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 													stripeCustomer = customer;
 													break;
 												}
+											}
+										}
+
+										// Reuse a customer matched by email only when the email is
+										// verified and it is not already associated with a
+										// different user. Otherwise create a new one.
+										if (stripeCustomer) {
+											const ownerId = customerMetadata.get(
+												stripeCustomer.metadata,
+											).userId;
+											const ownedByOther = !!ownerId && ownerId !== user.id;
+											if (ownedByOther || !user.emailVerified) {
+												stripeCustomer = undefined;
 											}
 										}
 

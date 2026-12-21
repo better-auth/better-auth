@@ -333,6 +333,222 @@ describe("stripe subscription", () => {
 		expect(listAfterRes.data?.length).toBeGreaterThan(0);
 	});
 
+	test("should list only active and trialing subscriptions from the adapter where", async ({
+		stripeMock,
+		memory,
+		stripeOptions,
+	}) => {
+		const { client, auth, sessionSetter } = await getTestInstance(
+			{
+				database: memory,
+				plugins: [stripe(stripeOptions)],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [stripeClient({ subscription: true })],
+				},
+			},
+		);
+		const ctx = await auth.$context;
+
+		const userRes = await client.signUp.email(
+			{
+				...testUser,
+				email: "list-where-filter@email.com",
+			},
+			{ throw: true },
+		);
+		const userId = userRes.user.id;
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				...testUser,
+				email: "list-where-filter@email.com",
+			},
+			{
+				throw: true,
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		await ctx.adapter.create<Subscription>({
+			model: "subscription",
+			data: {
+				plan: "starter",
+				referenceId: userId,
+				status: "canceled",
+				stripeCustomerId: "cus_list_where",
+				stripeSubscriptionId: "sub_list_canceled",
+			},
+		});
+		await ctx.adapter.create<Subscription>({
+			model: "subscription",
+			data: {
+				plan: "starter",
+				referenceId: userId,
+				status: "incomplete",
+				stripeCustomerId: "cus_list_where",
+				stripeSubscriptionId: "sub_list_incomplete",
+			},
+		});
+		await ctx.adapter.create<Subscription>({
+			model: "subscription",
+			data: {
+				plan: "starter",
+				referenceId: userId,
+				status: "active",
+				stripeCustomerId: "cus_list_where",
+				stripeSubscriptionId: "sub_list_active",
+			},
+		});
+		await ctx.adapter.create<Subscription>({
+			model: "subscription",
+			data: {
+				plan: "premium",
+				referenceId: userId,
+				status: "trialing",
+				stripeCustomerId: "cus_list_where",
+				stripeSubscriptionId: "sub_list_trialing",
+			},
+		});
+
+		const findMany = vi.spyOn(ctx.adapter, "findMany");
+		const listRes = await client.subscription.list({
+			fetchOptions: { headers },
+		});
+
+		const subscriptionQuery = findMany.mock.calls
+			.map(([query]) => query)
+			.find((query) => query.model === "subscription");
+		expect(subscriptionQuery?.where).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					field: "referenceId",
+					value: userId,
+				}),
+				expect.objectContaining({
+					field: "status",
+					operator: "in",
+					value: ["active", "trialing"],
+				}),
+			]),
+		);
+		expect(listRes.data?.map((sub) => sub.status).sort()).toEqual([
+			"active",
+			"trialing",
+		]);
+	});
+
+	test("should find an active subscription beyond the default findMany limit", async ({
+		stripeMock,
+		memory,
+		stripeOptions,
+	}) => {
+		const { client, auth, sessionSetter } = await getTestInstance(
+			{
+				database: memory,
+				advanced: { database: { defaultFindManyLimit: 2 } },
+				plugins: [stripe(stripeOptions)],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [stripeClient({ subscription: true })],
+				},
+			},
+		);
+		const ctx = await auth.$context;
+
+		const userRes = await client.signUp.email(
+			{
+				...testUser,
+				email: "findmany-limit@email.com",
+			},
+			{ throw: true },
+		);
+		const userId = userRes.user.id;
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				...testUser,
+				email: "findmany-limit@email.com",
+			},
+			{
+				throw: true,
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		await ctx.adapter.update({
+			model: "user",
+			update: { stripeCustomerId: "cus_findmany_limit" },
+			where: [{ field: "id", value: userId }],
+		});
+
+		for (const index of [0, 1]) {
+			await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					status: "canceled",
+					stripeCustomerId: "cus_findmany_limit",
+					stripeSubscriptionId: `sub_canceled_${index}`,
+				},
+			});
+		}
+		await ctx.adapter.create<Subscription>({
+			model: "subscription",
+			data: {
+				plan: "starter",
+				referenceId: userId,
+				status: "active",
+				stripeCustomerId: "cus_findmany_limit",
+				stripeSubscriptionId: "sub_active_beyond_limit",
+				periodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+			},
+		});
+
+		const listRes = await client.subscription.list({
+			fetchOptions: { headers },
+		});
+		expect(listRes.data).toHaveLength(1);
+		expect(listRes.data?.[0]?.status).toBe("active");
+		expect(listRes.data?.[0]?.stripeSubscriptionId).toBe(
+			"sub_active_beyond_limit",
+		);
+
+		stripeMock.subscriptions.list.mockResolvedValueOnce({
+			data: [
+				{
+					id: "sub_active_beyond_limit",
+					status: "active",
+					items: {
+						data: [
+							{
+								id: "si_beyond_limit",
+								price: { id: TEST_PRICES.starter },
+								quantity: 1,
+							},
+						],
+					},
+				},
+			],
+		});
+		stripeMock.checkout.sessions.create.mockClear();
+		stripeMock.billingPortal.sessions.create.mockClear();
+
+		await client.subscription.upgrade({
+			plan: "premium",
+			fetchOptions: { headers },
+		});
+		expect(stripeMock.billingPortal.sessions.create).toHaveBeenCalled();
+		expect(stripeMock.checkout.sessions.create).not.toHaveBeenCalled();
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/7721
 	 */
@@ -810,102 +1026,106 @@ describe("stripe subscription", () => {
 			periodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
 			shouldAllow: false,
 		},
-	])("should handle re-subscribing when periodEnd is in the $name", async ({
-		periodEnd,
-		shouldAllow,
-	}, { stripeMock, memory, stripeOptions }) => {
-		const starterPriceId = "price_starter_periodend_test";
-		const subscriptionId = "sub_periodend_test_123";
+	])(
+		"should handle re-subscribing when periodEnd is in the $name",
+		async ({ periodEnd, shouldAllow }, {
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const starterPriceId = "price_starter_periodend_test";
+			const subscriptionId = "sub_periodend_test_123";
 
-		const stripeOptionsWithPrice = {
-			...stripeOptions,
-			subscription: {
-				enabled: true,
-				plans: [
+			const stripeOptionsWithPrice = {
+				...stripeOptions,
+				subscription: {
+					enabled: true,
+					plans: [
+						{
+							name: "starter",
+							priceId: starterPriceId,
+						},
+					],
+				},
+			} satisfies StripeOptions;
+
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{
+					database: memory,
+					plugins: [stripe(stripeOptionsWithPrice)],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [stripeClient({ subscription: true })],
+					},
+				},
+			);
+			const ctx = await auth.$context;
+
+			const userRes = await client.signUp.email(
+				{ ...testUser, email: `periodend-${periodEnd.getTime()}@email.com` },
+				{ throw: true },
+			);
+
+			const headers = new Headers();
+			await client.signIn.email(
+				{ ...testUser, email: `periodend-${periodEnd.getTime()}@email.com` },
+				{ throw: true, onSuccess: sessionSetter(headers) },
+			);
+
+			await client.subscription.upgrade({
+				plan: "starter",
+				seats: 1,
+				fetchOptions: { headers },
+			});
+
+			await ctx.adapter.update({
+				model: "subscription",
+				update: {
+					status: "active",
+					seats: 1,
+					periodEnd,
+					stripeSubscriptionId: subscriptionId,
+				},
+				where: [{ field: "referenceId", value: userRes.user.id }],
+			});
+
+			// Mock Stripe to return the existing subscription with the same price ID
+			stripeMock.subscriptions.list.mockResolvedValue({
+				data: [
 					{
-						name: "starter",
-						priceId: starterPriceId,
+						id: subscriptionId,
+						status: "active",
+						items: {
+							data: [
+								{
+									id: "si_periodend_item",
+									price: {
+										id: starterPriceId,
+									},
+									quantity: 1,
+								},
+							],
+						},
 					},
 				],
-			},
-		} satisfies StripeOptions;
+			});
 
-		const { client, auth, sessionSetter } = await getTestInstance(
-			{
-				database: memory,
-				plugins: [stripe(stripeOptionsWithPrice)],
-			},
-			{
-				disableTestUser: true,
-				clientOptions: {
-					plugins: [stripeClient({ subscription: true })],
-				},
-			},
-		);
-		const ctx = await auth.$context;
-
-		const userRes = await client.signUp.email(
-			{ ...testUser, email: `periodend-${periodEnd.getTime()}@email.com` },
-			{ throw: true },
-		);
-
-		const headers = new Headers();
-		await client.signIn.email(
-			{ ...testUser, email: `periodend-${periodEnd.getTime()}@email.com` },
-			{ throw: true, onSuccess: sessionSetter(headers) },
-		);
-
-		await client.subscription.upgrade({
-			plan: "starter",
-			seats: 1,
-			fetchOptions: { headers },
-		});
-
-		await ctx.adapter.update({
-			model: "subscription",
-			update: {
-				status: "active",
+			const upgradeRes = await client.subscription.upgrade({
+				plan: "starter",
 				seats: 1,
-				periodEnd,
-				stripeSubscriptionId: subscriptionId,
-			},
-			where: [{ field: "referenceId", value: userRes.user.id }],
-		});
+				fetchOptions: { headers },
+			});
 
-		// Mock Stripe to return the existing subscription with the same price ID
-		stripeMock.subscriptions.list.mockResolvedValue({
-			data: [
-				{
-					id: subscriptionId,
-					status: "active",
-					items: {
-						data: [
-							{
-								id: "si_periodend_item",
-								price: {
-									id: starterPriceId,
-								},
-								quantity: 1,
-							},
-						],
-					},
-				},
-			],
-		});
-
-		const upgradeRes = await client.subscription.upgrade({
-			plan: "starter",
-			seats: 1,
-			fetchOptions: { headers },
-		});
-
-		if (shouldAllow) {
-			expect(upgradeRes.error).toBeNull();
-			expect(upgradeRes.data?.url).toBeDefined();
-		} else {
-			expect(upgradeRes.error?.message).toContain("already subscribed");
-		}
-	});
+			if (shouldAllow) {
+				expect(upgradeRes.error).toBeNull();
+				expect(upgradeRes.data?.url).toBeDefined();
+			} else {
+				expect(upgradeRes.error?.message).toContain("already subscribed");
+			}
+		},
+	);
 
 	test("should create billing portal session", async ({
 		stripeMock,
@@ -2040,6 +2260,82 @@ describe("stripe subscription", () => {
 			const callArgs = stripeMock.checkout.sessions.create.mock.lastCall?.[0];
 			expect(callArgs?.subscription_data?.trial_period_days).toBeUndefined();
 		});
+
+		test("should detect past trials beyond the default findMany limit", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{
+					database: memory,
+					advanced: { database: { defaultFindManyLimit: 2 } },
+					plugins: [
+						stripe({
+							...stripeOptions,
+							subscription: {
+								...stripeOptions.subscription,
+								plans: stripeOptions.subscription.plans.map((plan) => ({
+									...plan,
+									freeTrial: { days: 7 },
+								})),
+							},
+						}),
+					],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [stripeClient({ subscription: true })],
+					},
+				},
+			);
+			const ctx = await auth.$context;
+
+			const userRes = await client.signUp.email(
+				{ ...testUser, email: "trial-beyond-limit@email.com" },
+				{ throw: true },
+			);
+			const headers = new Headers();
+			await client.signIn.email(
+				{ ...testUser, email: "trial-beyond-limit@email.com" },
+				{ throw: true, onSuccess: sessionSetter(headers) },
+			);
+
+			for (const index of [0, 1]) {
+				await ctx.adapter.create<Subscription>({
+					model: "subscription",
+					data: {
+						plan: "starter",
+						referenceId: userRes.user.id,
+						status: "canceled",
+						stripeCustomerId: "cus_trial_beyond_limit",
+						stripeSubscriptionId: `sub_canceled_no_trial_${index}`,
+					},
+				});
+			}
+			await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userRes.user.id,
+					status: "canceled",
+					stripeCustomerId: "cus_trial_beyond_limit",
+					stripeSubscriptionId: "sub_canceled_with_trial",
+					trialStart: new Date(Date.now() - 1000000),
+					trialEnd: new Date(Date.now() - 500000),
+				},
+			});
+
+			stripeMock.checkout.sessions.create.mockClear();
+			const upgradeRes = await client.subscription.upgrade({
+				plan: "premium",
+				fetchOptions: { headers },
+			});
+			expect(upgradeRes.data?.url).toBeDefined();
+			const callArgs = stripeMock.checkout.sessions.create.mock.lastCall?.[0];
+			expect(callArgs?.subscription_data?.trial_period_days).toBeUndefined();
+		});
 	});
 
 	describe("restore subscription", () => {
@@ -2092,15 +2388,11 @@ describe("stripe subscription", () => {
 				},
 			});
 
-			stripeMock.subscriptions.list.mockResolvedValueOnce({
-				data: [
-					{
-						id: "sub_restore_period_end",
-						status: "active",
-						cancel_at_period_end: true,
-						cancel_at: null,
-					},
-				],
+			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+				id: "sub_restore_period_end",
+				status: "active",
+				cancel_at_period_end: true,
+				cancel_at: null,
 			});
 
 			stripeMock.subscriptions.update.mockResolvedValueOnce({
@@ -2185,15 +2477,11 @@ describe("stripe subscription", () => {
 				},
 			});
 
-			stripeMock.subscriptions.list.mockResolvedValueOnce({
-				data: [
-					{
-						id: "sub_restore_cancel_at",
-						status: "active",
-						cancel_at_period_end: false,
-						cancel_at: Math.floor(cancelAt.getTime() / 1000),
-					},
-				],
+			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+				id: "sub_restore_cancel_at",
+				status: "active",
+				cancel_at_period_end: false,
+				cancel_at: Math.floor(cancelAt.getTime() / 1000),
 			});
 
 			stripeMock.subscriptions.update.mockResolvedValueOnce({
@@ -2410,16 +2698,13 @@ describe("stripe subscription", () => {
 				},
 			});
 
-			// Stripe has the subscription already scheduled to cancel with cancel_at
-			stripeMock.subscriptions.list.mockResolvedValueOnce({
-				data: [
-					{
-						id: "sub_missed_webhook",
-						status: "active",
-						cancel_at_period_end: false,
-						cancel_at: cancelAt,
-					},
-				],
+			// Stripe has the subscription already scheduled to cancel with cancel_at.
+			// First retrieve resolves the row's subscription for the cancel flow.
+			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+				id: "sub_missed_webhook",
+				status: "active",
+				cancel_at_period_end: false,
+				cancel_at: cancelAt,
 			});
 
 			// Billing portal returns error because subscription is already set to cancel
@@ -2427,7 +2712,7 @@ describe("stripe subscription", () => {
 				new Error("This subscription is already set to be canceled"),
 			);
 
-			// When fallback kicks in, it retrieves from Stripe
+			// When the fallback kicks in, it retrieves the latest state from Stripe.
 			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
 				id: "sub_missed_webhook",
 				status: "active",
@@ -2960,5 +3245,323 @@ describe("stripe subscription", () => {
 
 		// Should still proceed with the upgrade via billing portal
 		expect(stripeMock.billingPortal.sessions.create).toHaveBeenCalled();
+	});
+
+	describe("Subscription targeting", () => {
+		async function signUpAndIn(
+			client: any,
+			sessionSetter: any,
+			email = "target@email.com",
+		) {
+			const userRes = await client.signUp.email(
+				{ email, password: "password", name: "Test User" },
+				{ throw: true },
+			);
+			const headers = new Headers();
+			await client.signIn.email(
+				{ email, password: "password" },
+				{ throw: true, onSuccess: sessionSetter(headers) },
+			);
+			return { userId: userRes.user.id, headers };
+		}
+
+		test("cancel removes only the targeted subscription row when its Stripe subscription is gone", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{ database: memory, plugins: [stripe(stripeOptions)] },
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+			const ctx = await auth.$context;
+			const { userId, headers } = await signUpAndIn(client, sessionSetter);
+
+			await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					stripeSubscriptionId: "sub_active",
+					status: "active",
+					seats: 1,
+				} as any,
+			});
+			await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "premium",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					stripeSubscriptionId: "sub_history",
+					status: "canceled",
+					seats: 1,
+				} as any,
+			});
+
+			// Stripe no longer has the subscription this row points to.
+			stripeMock.subscriptions.retrieve.mockRejectedValue({
+				code: "resource_missing",
+			});
+
+			const reqHeaders = new Headers(headers);
+			reqHeaders.set("content-type", "application/json");
+			await auth.handler(
+				new Request("http://localhost:3000/api/auth/subscription/cancel", {
+					method: "POST",
+					headers: reqHeaders,
+					body: JSON.stringify({
+						subscriptionId: "sub_active",
+						returnUrl: "/",
+					}),
+				}),
+			);
+
+			const remaining = await ctx.adapter.findMany<Subscription>({
+				model: "subscription",
+				where: [{ field: "referenceId", value: userId }],
+			});
+			expect(remaining.map((s) => s.stripeSubscriptionId)).toEqual([
+				"sub_history",
+			]);
+		});
+
+		test("restore clears cancellation on the requested subscription, not the first active one", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{ database: memory, plugins: [stripe(stripeOptions)] },
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+			const ctx = await auth.$context;
+			const { userId, headers } = await signUpAndIn(client, sessionSetter);
+
+			await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					stripeSubscriptionId: "sub_target",
+					status: "active",
+					seats: 1,
+					cancelAtPeriodEnd: true,
+				} as any,
+			});
+
+			// The row points to sub_target; restore must act on that exact
+			// subscription, retrieved by id (not the customer's first active one).
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				id: "sub_target",
+				status: "active",
+				cancel_at_period_end: true,
+			});
+			stripeMock.subscriptions.update.mockResolvedValue({ id: "sub_target" });
+
+			const reqHeaders = new Headers(headers);
+			reqHeaders.set("content-type", "application/json");
+			await auth.handler(
+				new Request("http://localhost:3000/api/auth/subscription/restore", {
+					method: "POST",
+					headers: reqHeaders,
+					body: JSON.stringify({ subscriptionId: "sub_target" }),
+				}),
+			);
+
+			expect(stripeMock.subscriptions.retrieve).toHaveBeenCalledWith(
+				"sub_target",
+			);
+			expect(stripeMock.subscriptions.update).toHaveBeenCalledWith(
+				"sub_target",
+				expect.anything(),
+			);
+		});
+
+		test("success does not activate a subscription when the checkout is unpaid", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{ database: memory, plugins: [stripe(stripeOptions)] },
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+			const ctx = await auth.$context;
+			const { userId, headers } = await signUpAndIn(client, sessionSetter);
+
+			const local = await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					status: "incomplete",
+					seats: 1,
+				} as any,
+			});
+
+			stripeMock.checkout.sessions.retrieve.mockResolvedValue({
+				id: "cs_unpaid",
+				status: "open",
+				payment_status: "unpaid",
+				subscription: null,
+				metadata: { subscriptionId: (local as any).id },
+			});
+			// An unrelated active subscription exists on the same customer.
+			stripeMock.subscriptions.list.mockResolvedValue({
+				data: [
+					{
+						id: "sub_preexisting",
+						status: "active",
+						cancel_at_period_end: false,
+						items: {
+							data: [
+								{
+									id: "si_pre",
+									price: {
+										id: TEST_PRICES.starter,
+										recurring: { interval: "month" },
+									},
+									quantity: 1,
+									current_period_start: 1_700_000_000,
+									current_period_end: 1_702_000_000,
+								},
+							],
+						},
+					},
+				],
+			});
+
+			await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_unpaid",
+					{ method: "GET", headers },
+				),
+			);
+
+			const after = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: (local as any).id }],
+			});
+			expect(after?.status).toBe("incomplete");
+		});
+
+		test("success activates using the checkout session's own subscription", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{ database: memory, plugins: [stripe(stripeOptions)] },
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+			const ctx = await auth.$context;
+			const { userId, headers } = await signUpAndIn(client, sessionSetter);
+
+			const local = await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					status: "incomplete",
+					seats: 1,
+				} as any,
+			});
+
+			stripeMock.checkout.sessions.retrieve.mockResolvedValue({
+				id: "cs_paid",
+				status: "complete",
+				payment_status: "paid",
+				subscription: "sub_from_session",
+				metadata: { subscriptionId: (local as any).id },
+			});
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				id: "sub_from_session",
+				status: "active",
+				cancel_at_period_end: false,
+				items: {
+					data: [
+						{
+							id: "si_1",
+							price: {
+								id: TEST_PRICES.starter,
+								recurring: { interval: "month" },
+							},
+							quantity: 1,
+							current_period_start: 1_700_000_000,
+							current_period_end: 1_702_000_000,
+						},
+					],
+				},
+			});
+
+			await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_paid",
+					{ method: "GET", headers },
+				),
+			);
+
+			const after = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: (local as any).id }],
+			});
+			expect(after?.status).toBe("active");
+			expect(after?.stripeSubscriptionId).toBe("sub_from_session");
+		});
+
+		test("upgrade rejects a returnUrl that is not a trusted origin", async ({
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{
+					database: memory,
+					plugins: [stripe(stripeOptions)],
+					// Origin validation is skipped in test mode by default; enable it
+					// so the returnUrl check is exercised.
+					advanced: { cookies: {}, disableOriginCheck: false },
+				},
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+			const { headers } = await signUpAndIn(client, sessionSetter);
+
+			const reqHeaders = new Headers(headers);
+			reqHeaders.set("content-type", "application/json");
+			// Matching Origin header so the request's own origin check passes; this
+			// test covers returnUrl validation specifically.
+			reqHeaders.set("origin", "http://localhost:3000");
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/subscription/upgrade", {
+					method: "POST",
+					headers: reqHeaders,
+					body: JSON.stringify({
+						plan: "starter",
+						returnUrl: "https://external.example.com/return",
+					}),
+				}),
+			);
+
+			expect(res.status).toBe(403);
+		});
 	});
 });

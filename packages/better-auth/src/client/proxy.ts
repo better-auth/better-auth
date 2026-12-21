@@ -3,34 +3,12 @@ import type {
 	ClientAtomListener,
 	ClientFetchOption,
 } from "@better-auth/core";
+import { toKebabCase } from "@better-auth/core/utils/string";
 import type { BetterFetch } from "@better-fetch/fetch";
+import { isPayloadMethod } from "@better-fetch/fetch";
 import type { Atom } from "nanostores";
 import { isAtom } from "../utils/is-atom";
 import type { ProxyRequest } from "./path-to-object";
-
-function getMethod(
-	path: string,
-	knownPathMethods: Record<string, "POST" | "GET">,
-	args:
-		| {
-				fetchOptions?: ClientFetchOption | undefined;
-				query?: Record<string, any> | undefined;
-		  }
-		| undefined,
-) {
-	const method = knownPathMethods[path];
-	const { fetchOptions, query: _query, ...body } = args || {};
-	if (method) {
-		return method;
-	}
-	if (fetchOptions?.method) {
-		return fetchOptions.method;
-	}
-	if (body && Object.keys(body).length > 0) {
-		return "POST";
-	}
-	return "GET";
-}
 
 export function createDynamicPathProxy<T extends Record<string, any>>(
 	routes: T,
@@ -67,13 +45,7 @@ export function createDynamicPathProxy<T extends Record<string, any>>(
 				return createProxy(fullPath);
 			},
 			apply: async (_, __, args) => {
-				const routePath =
-					"/" +
-					path
-						.map((segment) =>
-							segment.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`),
-						)
-						.join("/");
+				const routePath = "/" + path.map(toKebabCase).join("/");
 				const arg = (args[0] || {}) as ProxyRequest;
 				const fetchOptions = (args[1] || {}) as ClientFetchOption;
 				const { query, fetchOptions: argFetchOptions, ...body } = arg;
@@ -81,16 +53,18 @@ export function createDynamicPathProxy<T extends Record<string, any>>(
 					...fetchOptions,
 					...argFetchOptions,
 				} as ClientFetchOption;
-				const method = getMethod(routePath, knownPathMethods, arg);
+				const method =
+					knownPathMethods[routePath] ||
+					options.method ||
+					(Object.keys(body).length > 0 ? "POST" : "GET");
 				return await client(routePath, {
 					...options,
-					body:
-						method === "GET"
-							? undefined
-							: {
-									...body,
-									...(options?.body || {}),
-								},
+					body: isPayloadMethod(method)
+						? {
+								...body,
+								...(options?.body || {}),
+							}
+						: undefined,
 					query: query || options?.query,
 					method,
 					async onSuccess(context) {

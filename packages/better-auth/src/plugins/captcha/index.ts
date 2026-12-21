@@ -1,6 +1,8 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
-import { getIp } from "../../utils/get-request-ip";
+import { getIP } from "@better-auth/core/utils/ip";
+import { normalizePathname } from "@better-auth/core/utils/url";
 import { middlewareResponse } from "../../utils/middleware-response";
+import { wildcardMatch } from "../../utils/wildcard";
 import { PACKAGE_VERSION } from "../../version";
 import { defaultEndpoints, Providers, siteVerifyMap } from "./constants";
 import { EXTERNAL_ERROR_CODES, INTERNAL_ERROR_CODES } from "./error-codes";
@@ -29,34 +31,25 @@ export const captcha = (options: CaptchaOptions) =>
 					? options.endpoints
 					: defaultEndpoints;
 
-				const url = new URL(request.url);
-				const basePath = ctx.options.basePath ?? "/api/auth";
-				let pathname = url.pathname.replace(basePath, "");
+				const basePath = new URL(ctx.baseURL).pathname;
+				const pathname = normalizePathname(request.url, basePath);
 
-				// remove trailing or leading slashes & add leading slash if not present
-				if (pathname.endsWith("//")) pathname = pathname.slice(0, -1);
-				if (pathname.startsWith("//")) pathname = pathname.slice(1);
-				if (!pathname.startsWith("/")) pathname = "/" + pathname;
-
-				// we don't want to accidentally block email-otp endpoint.
-				const blockedPaths = ["/sign-in/email-otp"].reduce<string[]>(
-					(acc, curr) => {
-						// if custom endpoints includes a blocked path, we dont include the blocked path in the blocked paths array
-						if (options.endpoints?.length && options.endpoints.includes(curr)) {
-							return acc;
-						}
-						return [...acc, curr];
-					},
-					[],
+				const match = endpoints.some((endpoint) =>
+					endpoint.includes("*")
+						? wildcardMatch(endpoint)(pathname)
+						: endpoint === pathname,
 				);
-				const match = endpoints.some((endpoint) => {
-					return (
-						pathname.includes(endpoint) && !blockedPaths.includes(endpoint)
-					);
-				});
 
 				if (!match) {
 					return undefined;
+				}
+
+				if (options.provider === Providers.VERCEL_BOTID) {
+					return await verifyHandlers.vercelBotId({
+						request,
+						checkBotId: options.checkBotId,
+						validateRequest: options.validateRequest,
+					});
 				}
 
 				if (!options.secretKey) {
@@ -64,7 +57,7 @@ export const captcha = (options: CaptchaOptions) =>
 				}
 
 				const captchaResponse = request.headers.get("x-captcha-response");
-				const remoteUserIP = getIp(request, ctx.options) ?? undefined;
+				const remoteUserIP = getIP(request, ctx.options) ?? undefined;
 
 				if (!captchaResponse) {
 					return middlewareResponse({
@@ -85,13 +78,20 @@ export const captcha = (options: CaptchaOptions) =>
 				};
 
 				if (options.provider === Providers.CLOUDFLARE_TURNSTILE) {
-					return await verifyHandlers.cloudflareTurnstile(handlerParams);
+					return await verifyHandlers.cloudflareTurnstile({
+						...handlerParams,
+						logger: ctx.logger,
+						expectedAction: options.expectedAction,
+						allowedHostnames: options.allowedHostnames,
+					});
 				}
 
 				if (options.provider === Providers.GOOGLE_RECAPTCHA) {
 					return await verifyHandlers.googleRecaptcha({
 						...handlerParams,
 						minScore: options.minScore,
+						expectedAction: options.expectedAction,
+						allowedHostnames: options.allowedHostnames,
 					});
 				}
 

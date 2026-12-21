@@ -8,6 +8,20 @@ describe("prisma-adapter", () => {
 			provider: "sqlite",
 		})({} as BetterAuthOptions);
 
+	// incrementOne mutates numeric counters; declare the fields it touches on an
+	// existing model so the factory's where/input transforms recognize them.
+	const createCounterAdapter = (prisma: Record<string, unknown>) =>
+		prismaAdapter(prisma as never, {
+			provider: "sqlite",
+		})({
+			verification: {
+				additionalFields: {
+					remaining: { type: "number" },
+					lastRefill: { type: "number", required: false },
+				},
+			},
+		} as BetterAuthOptions);
+
 	it("should create prisma adapter", () => {
 		const prisma = {
 			$transaction: vi.fn(),
@@ -16,6 +30,107 @@ describe("prisma-adapter", () => {
 			provider: "sqlite",
 		});
 		expect(adapter).toBeDefined();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12071
+	 */
+	it("reports which models key rows by ObjectId", () => {
+		const idField = (nativeType: [string, unknown[]] | null) => ({
+			name: "id",
+			kind: "scalar",
+			isId: true,
+			nativeType,
+		});
+		const adapter = prismaAdapter(
+			{
+				$transaction: vi.fn(),
+				_runtimeDataModel: {
+					models: {
+						Verification: { fields: [idField(["ObjectId", []])] },
+						Identity: { fields: [idField(["ObjectId", []])] },
+						User: { fields: [idField(null)] },
+					},
+				},
+			} as never,
+			{ provider: "mongodb" },
+		)({ account: { modelName: "identity" } } as BetterAuthOptions);
+		const usesObjectIdKey = adapter.options?.usesObjectIdKey;
+
+		expect(usesObjectIdKey("verification")).toBe(true);
+		expect(usesObjectIdKey("account")).toBe(true);
+		expect(usesObjectIdKey("user")).toBe(false);
+		expect(usesObjectIdKey("session")).toBe(false);
+	});
+
+	it("keeps field mapping tied to the schema model", async () => {
+		const findFirst = vi.fn(async () => ({
+			id: "user-id",
+			email: "ada@example.com",
+		}));
+		const adapter = prismaAdapter(
+			{
+				$transaction: vi.fn(),
+				account: { findFirst },
+			} as never,
+			{ provider: "sqlite" },
+		)({
+			user: { modelName: "account" },
+			account: { modelName: "identity" },
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "email", value: "ada@example.com" }],
+			select: ["email"],
+		});
+
+		expect(findFirst).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: { email: { equals: "ada@example.com" } },
+				select: { email: true },
+			}),
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10716
+	 */
+	it("joins the user relation when a user field references an app table", async () => {
+		const findFirst = vi.fn(async () => null);
+		const adapter = prismaAdapter(
+			{
+				$transaction: vi.fn(),
+				session: { findFirst },
+			} as never,
+			{ provider: "sqlite" },
+		)({
+			user: {
+				additionalFields: {
+					roleId: {
+						type: "string",
+						required: false,
+						references: {
+							model: "roles",
+							field: "id",
+						},
+					},
+				},
+			},
+			advanced: { database: { joins: true } },
+		});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "token", value: "session-token" }],
+			join: { user: true },
+		});
+
+		expect(findFirst).toHaveBeenCalledWith(
+			expect.objectContaining({
+				select: expect.objectContaining({ user: true }),
+			}),
+		);
 	});
 
 	/**
@@ -48,7 +163,10 @@ describe("prisma-adapter", () => {
 		expect(updateMany).toHaveBeenCalledWith(
 			expect.objectContaining({
 				where: {
-					identifier: { equals: "magic-link-token" },
+					AND: [
+						{ identifier: { equals: "magic-link-token" } },
+						{ id: "verification-id" },
+					],
 				},
 				data: expect.objectContaining({
 					value: "updated-value",
@@ -111,6 +229,60 @@ describe("prisma-adapter", () => {
 		});
 	});
 
+	// A guarded `adapter.update` (e.g. `WHERE id = ? AND revoked IS NULL`)
+	// uses Prisma's `db.update` because `id` is unique, but the extra
+	// predicates still gate the write. When the guard misses, Prisma raises
+	// P2025; we must surface that as `null` so the contract matches every
+	// other adapter (Kysely's RETURNING/OUTPUT paths, the memory adapter).
+	// Without this, callers building CAS on top of `adapter.update` see an
+	// exception on Prisma and `null` everywhere else.
+	it("update returns null when a guarded predicate excludes the row (P2025)", async () => {
+		const notFound = Object.assign(new Error("Record to update not found."), {
+			code: "P2025",
+		});
+		const update = vi.fn().mockRejectedValue(notFound);
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(),
+			user: {
+				update,
+			},
+		});
+
+		const result = await adapter.update({
+			model: "user",
+			where: [
+				{ field: "id", value: "user-id" },
+				{ field: "emailVerified", value: false },
+			],
+			update: { emailVerified: true },
+		});
+
+		expect(result).toBeNull();
+		expect(update).toHaveBeenCalledTimes(1);
+	});
+
+	it("update propagates non-P2025 errors from db.update", async () => {
+		const failure = Object.assign(new Error("connection refused"), {
+			code: "P1001",
+		});
+		const update = vi.fn().mockRejectedValue(failure);
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(),
+			user: {
+				update,
+			},
+		});
+
+		await expect(
+			adapter.update({
+				model: "user",
+				where: [{ field: "id", value: "user-id" }],
+				update: { name: "test" },
+			}),
+		).rejects.toThrow("connection refused");
+		expect(update).toHaveBeenCalledTimes(1);
+	});
+
 	it("should fall back to updateMany when where has insensitive mode on a supporting provider", async () => {
 		const update = vi.fn();
 		const updateMany = vi.fn().mockResolvedValue({ count: 1 });
@@ -147,7 +319,10 @@ describe("prisma-adapter", () => {
 		expect(updateMany).toHaveBeenCalledWith(
 			expect.objectContaining({
 				where: {
-					email: { equals: "test@example.com", mode: "insensitive" },
+					AND: [
+						{ email: { equals: "test@example.com", mode: "insensitive" } },
+						{ id: "user-id" },
+					],
 				},
 				data: expect.objectContaining({
 					name: "Updated",
@@ -165,6 +340,219 @@ describe("prisma-adapter", () => {
 			email: "Test@Example.COM",
 			name: "Updated",
 		});
+	});
+
+	it("escapes regex characters in values the MongoDB connector matches as regex", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const createAdapter = (provider: "mongodb" | "postgresql") =>
+			prismaAdapter({ $transaction: vi.fn(), user: { findMany } } as never, {
+				provider,
+			})({} as BetterAuthOptions);
+		const where = [
+			{ field: "name", value: ".*", operator: "contains" as const },
+			{ field: "name", value: "a.c", operator: "starts_with" as const },
+			{ field: "name", value: "(x)", operator: "ends_with" as const },
+			{ field: "email", value: "a.c@x.io", mode: "insensitive" as const },
+			{
+				field: "email",
+				value: ["a+b@x.io"],
+				operator: "in" as const,
+				mode: "insensitive" as const,
+			},
+			{ field: "email", value: "a.c@x.io" },
+			{
+				field: "name",
+				value: "a.c",
+				operator: "gte" as const,
+				mode: "insensitive" as const,
+			},
+		];
+
+		await createAdapter("mongodb").findMany({ model: "user", where });
+		expect(findMany.mock.calls[0]![0].where).toEqual({
+			AND: [
+				{ name: { contains: "\\.\\*" } },
+				{ name: { startsWith: "a\\.c" } },
+				{ name: { endsWith: "\\(x\\)" } },
+				{ email: { equals: "a\\.c@x\\.io", mode: "insensitive" } },
+				{ email: { in: ["a\\+b@x\\.io"], mode: "insensitive" } },
+				{ email: { equals: "a.c@x.io" } },
+				{ name: { gte: "a.c", mode: "insensitive" } },
+			],
+		});
+
+		await createAdapter("postgresql").findMany({ model: "user", where });
+		expect(findMany.mock.calls[1]![0].where).toEqual({
+			AND: [
+				{ name: { contains: ".*" } },
+				{ name: { startsWith: "a.c" } },
+				{ name: { endsWith: "(x)" } },
+				{ email: { equals: "a.c@x.io", mode: "insensitive" } },
+				{ email: { in: ["a+b@x.io"], mode: "insensitive" } },
+				{ email: { equals: "a.c@x.io" } },
+				{ name: { gte: "a.c", mode: "insensitive" } },
+			],
+		});
+	});
+
+	/**
+	 * @see https://www.prisma.io/docs/orm/overview/databases/mongodb#filtering-for-null-and-missing-fields
+	 */
+	it("matches unset fields for `eq null` on MongoDB", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const update = vi.fn().mockResolvedValue({ id: "user-id" });
+		const adapter = prismaAdapter(
+			{ $transaction: vi.fn(), user: { findMany, update } },
+			{ provider: "mongodb" },
+		)({});
+		const isNull = {
+			OR: [{ image: null }, { image: { isSet: false } }],
+		};
+
+		await adapter.findMany({
+			model: "user",
+			where: [{ field: "image", operator: "eq", value: null }],
+		});
+		expect(findMany).toHaveBeenCalledWith(
+			expect.objectContaining({ where: isNull }),
+		);
+
+		await adapter.update({
+			model: "user",
+			where: [
+				{ field: "id", value: "user-id" },
+				{ field: "image", operator: "eq", value: null },
+			],
+			update: { name: "Updated" },
+		});
+		expect(update).toHaveBeenCalledWith(
+			expect.objectContaining({ where: { id: "user-id", AND: [isNull] } }),
+		);
+	});
+
+	/**
+	 * A unique field compared with `null` can match many rows, so it does not
+	 * select a single row for Prisma's `update`.
+	 *
+	 * @see https://www.prisma.io/docs/orm/reference/prisma-client-reference#update
+	 */
+	describe("a unique field compared with null", () => {
+		const createAdapter = (
+			provider: "sqlite" | "mongodb",
+			user: Record<string, unknown>,
+		) =>
+			prismaAdapter(
+				{ $transaction: vi.fn(), user },
+				{ provider },
+			)({
+				user: {
+					additionalFields: {
+						username: { type: "string", unique: true, required: false },
+					},
+				},
+			});
+		const isNull = {
+			sqlite: { username: { equals: null } },
+			mongodb: { OR: [{ username: null }, { username: { isSet: false } }] },
+		};
+
+		it.each(["sqlite", "mongodb"] as const)(
+			"falls back to updateMany on %s",
+			async (provider) => {
+				const update = vi.fn();
+				const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+				const findFirst = vi
+					.fn()
+					.mockResolvedValueOnce({ id: "user-id" })
+					.mockResolvedValueOnce({ id: "user-id", username: "alice" });
+				const adapter = createAdapter(provider, {
+					update,
+					updateMany,
+					findFirst,
+				});
+
+				const result = await adapter.update({
+					model: "user",
+					where: [{ field: "username", value: null }],
+					update: { username: "alice" },
+				});
+
+				expect(update).not.toHaveBeenCalled();
+				// Only the row read first is written, still guarded by the filter.
+				expect(updateMany).toHaveBeenCalledWith({
+					where: { AND: [isNull[provider], { id: "user-id" }] },
+					data: expect.objectContaining({ username: "alice" }),
+				});
+				// The update changed the filtered field, so the row is read back by ID.
+				expect(findFirst).toHaveBeenLastCalledWith({
+					where: { id: "user-id" },
+				});
+				expect(result).toEqual({ id: "user-id", username: "alice" });
+			},
+		);
+
+		it("reads the row back by its new ID when the update changes it", async () => {
+			const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+			const findFirst = vi
+				.fn()
+				.mockResolvedValueOnce({ id: "old-id" })
+				.mockResolvedValueOnce({ id: "new-id" });
+			const adapter = createAdapter("sqlite", {
+				update: vi.fn(),
+				updateMany,
+				findFirst,
+			});
+
+			const result = await adapter.update({
+				model: "user",
+				where: [{ field: "username", value: null }],
+				update: { id: "new-id" },
+			});
+
+			expect(findFirst).toHaveBeenLastCalledWith({ where: { id: "new-id" } });
+			expect(result).toEqual({ id: "new-id" });
+		});
+
+		it("returns null without writing when no row matches", async () => {
+			const updateMany = vi.fn();
+			const adapter = createAdapter("sqlite", {
+				update: vi.fn(),
+				updateMany,
+				findFirst: vi.fn().mockResolvedValue(null),
+			});
+
+			await expect(
+				adapter.update({
+					model: "user",
+					where: [{ field: "username", value: null }],
+					update: { name: "Updated" },
+				}),
+			).resolves.toBeNull();
+			expect(updateMany).not.toHaveBeenCalled();
+		});
+
+		it.each(["sqlite", "mongodb"] as const)(
+			"keeps the null comparison out of the unique selector on %s",
+			async (provider) => {
+				const update = vi.fn().mockResolvedValue({ id: "user-id" });
+				const adapter = createAdapter(provider, { update });
+
+				await adapter.update({
+					model: "user",
+					where: [
+						{ field: "id", value: "user-id" },
+						{ field: "username", value: null },
+					],
+					update: { name: "Updated" },
+				});
+
+				expect(update).toHaveBeenCalledWith(
+					expect.objectContaining({
+						where: { id: "user-id", AND: [isNull[provider]] },
+					}),
+				);
+			},
+		);
 	});
 
 	it("should use update (not updateMany) for insensitive mode on unsupported providers", async () => {
@@ -249,6 +637,332 @@ describe("prisma-adapter", () => {
 				],
 			},
 		});
+	});
+
+	// A delete that fails for any reason other than the record not existing
+	// (constraint violation, connection loss, permission denial) must surface
+	// the error. Reporting success would hide real data-integrity failures.
+	it("delete propagates non-not-found errors instead of swallowing them", async () => {
+		const failure = Object.assign(new Error("connection refused"), {
+			code: "P1001",
+		});
+		const del = vi.fn().mockRejectedValue(failure);
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(),
+			user: {
+				delete: del,
+			},
+		});
+
+		await expect(
+			adapter.delete({
+				model: "user",
+				where: [{ field: "id", value: "user-id" }],
+			}),
+		).rejects.toThrow("connection refused");
+		expect(del).toHaveBeenCalledTimes(1);
+	});
+
+	// Prisma raises P2025 when the targeted row no longer exists. Deletes are
+	// idempotent, so this specific case is a no-op rather than an error.
+	it("delete treats a not-found (P2025) error as an idempotent no-op", async () => {
+		const failure = Object.assign(
+			new Error("Record to delete does not exist."),
+			{ code: "P2025" },
+		);
+		const del = vi.fn().mockRejectedValue(failure);
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(),
+			user: {
+				delete: del,
+			},
+		});
+
+		await expect(
+			adapter.delete({
+				model: "user",
+				where: [{ field: "id", value: "user-id" }],
+			}),
+		).resolves.toBeUndefined();
+		expect(del).toHaveBeenCalledTimes(1);
+	});
+
+	it("incrementOne keyed on the primary key updates that one row in a single round trip", async () => {
+		const update = vi
+			.fn()
+			.mockResolvedValue({ id: "counter-id", remaining: 4 });
+		const findFirst = vi.fn();
+		const adapter = createCounterAdapter({
+			$transaction: vi.fn(),
+			verification: { findFirst, update },
+		});
+
+		const result = await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "id", value: "counter-id" }],
+			increment: { remaining: 1 },
+		});
+
+		expect(result).toEqual({ id: "counter-id", remaining: 4 });
+		// No transaction or pre-read: the unique key resolves a single row directly.
+		expect(findFirst).not.toHaveBeenCalled();
+		expect(update).toHaveBeenCalledWith({
+			where: { id: "counter-id" },
+			data: { remaining: { increment: 1 } },
+		});
+	});
+
+	it("incrementOne decrements with a negative delta and applies set values", async () => {
+		const target = { id: "counter-id", remaining: 2 };
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue(target),
+				update: vi.fn().mockResolvedValue({
+					id: "counter-id",
+					remaining: 1,
+					lastRefill: 1700,
+				}),
+			},
+		};
+		const transaction = vi.fn(async (cb) => cb(txClient));
+		const adapter = createCounterAdapter({
+			$transaction: transaction,
+			verification: {},
+		});
+
+		const result = await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "remaining", value: 0, operator: "gt" }],
+			increment: { remaining: -1 },
+			set: { lastRefill: 1700 },
+		});
+
+		expect(result).toEqual({
+			id: "counter-id",
+			remaining: 1,
+			lastRefill: 1700,
+		});
+		expect(txClient.verification.update).toHaveBeenCalledWith({
+			where: {
+				id: "counter-id",
+				AND: [{ remaining: { gt: 0 } }],
+			},
+			data: expect.objectContaining({
+				lastRefill: 1700,
+				remaining: { increment: -1 },
+			}),
+		});
+	});
+
+	// A non-unique guard (e.g. `remaining > 0`) can match many rows, but the
+	// contract mutates at most one. The adapter resolves a single target id and
+	// keys the write on it, so `update` (single-row) runs and `updateMany` never
+	// does, leaving every other matching row untouched.
+	it("incrementOne with a non-unique guard mutates exactly one matching row", async () => {
+		const target = { id: "row-1", remaining: 5 };
+		const update = vi.fn().mockResolvedValue({ id: "row-1", remaining: 4 });
+		const updateMany = vi.fn();
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue(target),
+				update,
+				updateMany,
+			},
+		};
+		const transaction = vi.fn(async (cb) => cb(txClient));
+		const adapter = createCounterAdapter({
+			$transaction: transaction,
+			verification: {},
+		});
+
+		const result = await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "remaining", value: 0, operator: "gt" }],
+			increment: { remaining: -1 },
+		});
+
+		expect(result).toEqual({ id: "row-1", remaining: 4 });
+		expect(updateMany).not.toHaveBeenCalled();
+		expect(update).toHaveBeenCalledTimes(1);
+		expect(update).toHaveBeenCalledWith({
+			where: {
+				id: "row-1",
+				AND: [{ remaining: { gt: 0 } }],
+			},
+			data: { remaining: { increment: -1 } },
+		});
+	});
+
+	it("incrementOne returns null when the guard matches no row", async () => {
+		const update = vi.fn();
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue(null),
+				update,
+			},
+		};
+		const transaction = vi.fn(async (cb) => cb(txClient));
+		const adapter = createCounterAdapter({
+			$transaction: transaction,
+			verification: {},
+		});
+
+		const result = await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "remaining", value: 0, operator: "gt" }],
+			increment: { remaining: -1 },
+		});
+
+		expect(result).toBeNull();
+		expect(update).not.toHaveBeenCalled();
+	});
+
+	it("incrementOne returns null when a racer invalidated the guard between read and write", async () => {
+		const target = { id: "counter-id", remaining: 1 };
+		const notFound = Object.assign(new Error("Record to update not found."), {
+			code: "P2025",
+		});
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue(target),
+				// The guarded update matches no row because a concurrent caller
+				// already drove `remaining` to 0 after the read; Prisma raises P2025.
+				update: vi.fn().mockRejectedValue(notFound),
+			},
+		};
+		const transaction = vi.fn(async (cb) => cb(txClient));
+		const adapter = createCounterAdapter({
+			$transaction: transaction,
+			verification: {},
+		});
+
+		const result = await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "remaining", value: 0, operator: "gt" }],
+			increment: { remaining: -1 },
+		});
+
+		expect(result).toBeNull();
+		expect(txClient.verification.update).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["postgresql", "mongodb"] as const)(
+		"incrementOne keeps an insensitive guard case-insensitive on the keyed update (%s)",
+		async (provider) => {
+			const target = { id: "row-1", identifier: "Mixed@Example.com" };
+			const update = vi.fn().mockResolvedValue({ id: "row-1", remaining: 4 });
+			const txClient = {
+				verification: {
+					findFirst: vi.fn().mockResolvedValue(target),
+					update,
+				},
+			};
+			const adapter = prismaAdapter(
+				{
+					$transaction: vi.fn(async (cb) => cb(txClient)),
+					verification: {},
+				} as never,
+				{ provider },
+			)({
+				verification: {
+					additionalFields: { remaining: { type: "number" } },
+				},
+			} as BetterAuthOptions);
+
+			// The MongoDB connector matches insensitive equality as a regex.
+			const identifier =
+				provider === "mongodb" ? "mixed@example\\.com" : "mixed@example.com";
+
+			await adapter.incrementOne({
+				model: "verification",
+				where: [
+					{
+						field: "identifier",
+						value: "mixed@example.com",
+						mode: "insensitive",
+					},
+				],
+				increment: { remaining: -1 },
+			});
+
+			expect(txClient.verification.findFirst).toHaveBeenCalledWith({
+				where: {
+					identifier: { equals: identifier, mode: "insensitive" },
+				},
+			});
+			expect(update).toHaveBeenCalledWith({
+				where: {
+					id: "row-1",
+					AND: [
+						{
+							identifier: { equals: identifier, mode: "insensitive" },
+						},
+					],
+				},
+				data: { remaining: { increment: -1 } },
+			});
+		},
+	);
+
+	it("incrementOne resolves an insensitive id before the keyed update", async () => {
+		const update = vi.fn().mockResolvedValue({ id: "row-1", remaining: 4 });
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue({ id: "row-1" }),
+				update,
+			},
+		};
+		const adapter = prismaAdapter(
+			{
+				$transaction: vi.fn(async (cb) => cb(txClient)),
+				verification: {},
+			} as never,
+			{ provider: "postgresql" },
+		)({
+			verification: {
+				additionalFields: { remaining: { type: "number" } },
+			},
+		} as BetterAuthOptions);
+
+		await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "id", value: "row-1", mode: "insensitive" }],
+			increment: { remaining: -1 },
+		});
+
+		expect(update).toHaveBeenCalledWith({
+			where: {
+				id: "row-1",
+				AND: [{ id: { equals: "row-1", mode: "insensitive" } }],
+			},
+			data: { remaining: { increment: -1 } },
+		});
+	});
+
+	it("update keeps an insensitive predicate next to a unique key", async () => {
+		const update = vi.fn().mockResolvedValue({ id: "user-id" });
+		const adapter = prismaAdapter(
+			{ $transaction: vi.fn(), user: { update } },
+			{ provider: "postgresql" },
+		)({});
+
+		await adapter.update({
+			model: "user",
+			where: [
+				{ field: "id", value: "user-id" },
+				{ field: "email", value: "test@example.com", mode: "insensitive" },
+			],
+			update: { name: "Updated" },
+		});
+
+		expect(update).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: {
+					id: "user-id",
+					AND: [{ email: { equals: "test@example.com", mode: "insensitive" } }],
+				},
+			}),
+		);
 	});
 
 	it("consumeOne does not open a nested transaction from a transaction adapter", async () => {

@@ -1539,6 +1539,41 @@ export const getNormalTestSuiteTests = (
 			expect(result[0]!.id).toBe(literalRegexUser.id);
 			expect(result[0]!.name.includes(".*")).toBe(true);
 		},
+		"findMany - contains, starts_with and ends_with should match LIKE wildcards literally":
+			async () => {
+				const userTemplate = await generate("user");
+				const literal = await adapter.create<User>({
+					model: "user",
+					data: { ...userTemplate, name: "a_b%c\\d[x]" },
+					forceAllowId: true,
+				});
+				// Each decoy matches a query below only if `%`, `_`, `\` or (on MSSQL)
+				// `[` act as LIKE wildcards or escapes instead of literal characters.
+				for (const name of ["aXbYc\\dx", "aXbz", "noise c\\dx", "plain dx"]) {
+					await adapter.create<User>({
+						model: "user",
+						data: { ...(await generate("user")), name },
+						forceAllowId: true,
+					});
+				}
+
+				const queries = [
+					{ value: "_b%c", operator: "contains" },
+					{ value: "a_b", operator: "starts_with" },
+					{ value: "%c\\d[x]", operator: "ends_with" },
+					{ value: "d[x]", operator: "contains" },
+				] as const;
+				for (const { value, operator } of queries) {
+					const result = await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "name", value, operator }],
+					});
+					expect(
+						result.map((u) => u.id),
+						`${operator} "${value}"`,
+					).toEqual([literal.id]);
+				}
+			},
 		"findMany - should find many models with ends_with operator": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
 			for (const user of users) {
@@ -1608,7 +1643,7 @@ export const getNormalTestSuiteTests = (
 					const user = await adapter.create({
 						model: "user",
 						data: {
-							...generate("user"),
+							...(await generate("user")),
 							...data,
 						},
 						forceAllowId: true,
@@ -1680,6 +1715,69 @@ export const getNormalTestSuiteTests = (
 				expect(result3.length).toBe(1);
 				expect(result3[0]!.email).toBe("john@example.com");
 				expect(result3[0]!.name).toBe("john doe");
+			},
+		/**
+		 * Mixing default/`AND` conditions with `OR` must apply as
+		 * `(AND group) AND (OR group)`. Dropping the OR group leaks AND-only
+		 * rows; a left-to-right fold leaks OR-only rows.
+		 *
+		 * @see https://github.com/better-auth/better-auth/issues/12536
+		 */
+		"findMany - mixed AND/OR where applies as (AND group) AND (OR group)":
+			async () => {
+				const keep = "keep.png";
+				const other = "other.png";
+				const aliceKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Alice",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const bobKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Bob",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const carolKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Carol",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const aliceOther = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Alice",
+						image: other,
+					},
+					forceAllowId: true,
+				});
+
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [
+						{ field: "image", value: keep },
+						{ field: "name", value: "Alice", connector: "OR" },
+						{ field: "name", value: "Bob", connector: "OR" },
+					],
+				});
+
+				expect(sortModels(result).map((user) => user.id)).toEqual(
+					sortModels([aliceKeep, bobKeep]).map((user) => user.id),
+				);
+				expect(result.map((user) => user.id)).not.toContain(carolKeep.id);
+				expect(result.map((user) => user.id)).not.toContain(aliceOther.id);
 			},
 		"findMany - should find many models with contains operator (using symbol)":
 			async () => {
@@ -1847,6 +1945,18 @@ export const getNormalTestSuiteTests = (
 			if (options.advanced?.database?.generateId === "serial") {
 				expect(Number(users[0]!.id)).not.toBeNaN();
 			}
+		},
+		"findMany - should find many models with sortBy id": async () => {
+			await insertRandom("user", 3);
+			const asc = await adapter.findMany<User>({
+				model: "user",
+				sortBy: { field: "id", direction: "asc" },
+			});
+			const desc = await adapter.findMany<User>({
+				model: "user",
+				sortBy: { field: "id", direction: "desc" },
+			});
+			expect(desc.map((x) => x.id)).toEqual(asc.map((x) => x.id).reverse());
 		},
 		"findMany - should find many models with limit": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
@@ -2148,6 +2258,45 @@ export const getNormalTestSuiteTests = (
 					updatedAt: result!.updatedAt,
 				});
 			},
+		// A guarded single-row transition: set a field only while a non-unique
+		// guard field still holds. This is the portable, race-safe replacement
+		// for a multi-clause `update` whose return was read as a winner/loser
+		// signal (issue #10082); the guard miss must return null without mutating,
+		// on every adapter.
+		"incrementOne - guarded set transition returns the row on a matching guard and null on a guard miss":
+			async () => {
+				const [transitionUser] = await insertRandom("user");
+				const image = "https://example.com/avatar.png";
+
+				const won = await adapter.incrementOne<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: transitionUser.id },
+						{ field: "name", value: transitionUser.name },
+					],
+					increment: {},
+					set: { image },
+				});
+				expect(won).not.toBeNull();
+				expect(won!.image).toBe(image);
+
+				const lost = await adapter.incrementOne<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: transitionUser.id },
+						{ field: "name", value: "name-that-does-not-match" },
+					],
+					increment: {},
+					set: { image: "https://example.com/should-not-apply.png" },
+				});
+				expect(lost).toBeNull();
+
+				const after = await adapter.findOne<User>({
+					model: "user",
+					where: [{ field: "id", value: transitionUser.id }],
+				});
+				expect(after!.image).toBe(image);
+			},
 		"delete - should delete a model": async () => {
 			const [user] = await insertRandom("user");
 			await adapter.delete({
@@ -2186,6 +2335,23 @@ export const getNormalTestSuiteTests = (
 				where: [{ field: "identifier", value: verification.identifier }],
 			});
 			expect(result).toBeNull();
+		},
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/11737
+		 */
+		"delete - should not delete any rows when where is empty": async () => {
+			const users = (await insertRandom("user", 2)).map((x) => x[0]);
+			await adapter.delete({
+				model: "user",
+				where: [],
+			});
+			for (const user of users) {
+				const result = await adapter.findOne<User>({
+					model: "user",
+					where: [{ field: "id", value: user.id }],
+				});
+				expect(result).not.toBeNull();
+			}
 		},
 		"deleteMany - should delete many models": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
@@ -3166,6 +3332,62 @@ export const getNormalTestSuiteTests = (
 				console.log(findResult);
 			},
 		},
+		/**
+		 * @see https://node-postgres.com/features/types
+		 */
+		"create - should support json arrays": {
+			migrateBetterAuth: {
+				plugins: [
+					{
+						id: "json-array-test",
+						schema: {
+							testModel: {
+								fields: {
+									json: {
+										type: "json",
+										required: true,
+									},
+								},
+							},
+						},
+					} satisfies BetterAuthPlugin,
+				],
+			},
+			test: async () => {
+				const value = [{ type: "payment", amount: 1 }, { nested: [1, 2] }];
+				const result = await adapter.create<{
+					id: string;
+					json: unknown[];
+				}>({
+					model: "testModel",
+					data: { json: value },
+				});
+				expect(result.json).toEqual(value);
+
+				const findResult = await adapter.findOne<{
+					json: unknown[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+				});
+				expect(findResult?.json).toEqual(value);
+
+				const updated = await adapter.update<{ json: unknown[] }>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+					update: { json: ["a", { b: 2 }] },
+				});
+				expect(updated?.json).toEqual(["a", { b: 2 }]);
+
+				const afterUpdate = await adapter.findOne<{
+					json: unknown[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+				});
+				expect(afterUpdate?.json).toEqual(["a", { b: 2 }]);
+			},
+		},
 		"update - should support multiple where conditions under AND connector with unique field":
 			async () => {
 				// This test is specific to Prisma where unique fields must be at root level,
@@ -3326,6 +3548,54 @@ export const getNormalTestSuiteTests = (
 				expect(neIds).toContain(otherImage.id);
 			},
 
+		// The adapter factory omits `undefined` fields on create, so a document
+		// store may hold no value at all for an optional field.
+		"findMany - eq and ne operators with null value should treat an unset field as null":
+			async () => {
+				const { image: _, ...withoutImage } = await generate("user");
+				const unset = await adapter.create<User>({
+					model: "user",
+					data: withoutImage,
+					forceAllowId: true,
+				});
+				const withImage = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						image: "https://example.com/avatar.png",
+					},
+					forceAllowId: true,
+				});
+
+				const nullIds = (
+					await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "image", operator: "eq", value: null }],
+					})
+				).map((u) => u.id);
+				expect(nullIds).toContain(unset.id);
+				expect(nullIds).not.toContain(withImage.id);
+
+				const notNullIds = (
+					await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "image", operator: "ne", value: null }],
+					})
+				).map((u) => u.id);
+				expect(notNullIds).not.toContain(unset.id);
+				expect(notNullIds).toContain(withImage.id);
+
+				const updated = await adapter.update<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: unset.id },
+						{ field: "image", operator: "eq", value: null },
+					],
+					update: { name: "unset-where-updated" },
+				});
+				expect(updated?.name).toBe("unset-where-updated");
+			},
+
 		"update - should return updated record when where condition uses null value":
 			async () => {
 				const withNull = await adapter.create<User>({
@@ -3348,6 +3618,57 @@ export const getNormalTestSuiteTests = (
 				expect(result).toBeDefined();
 				expect(result!.id).toBe(withNull.id);
 				expect(result!.name).toBe("null-where-updated");
+			},
+
+		// `update` must surface a zero-row UPDATE as a null return on every
+		// adapter, the same way SQLite/Postgres/MSSQL `RETURNING`/`OUTPUT`
+		// paths naturally do. Without this contract the Kysely MySQL
+		// `withReturning` path silently re-SELECTs the row by `where[0]`
+		// alone, dropping every predicate past the first and making any
+		// caller that reads the result as a compare-and-swap winner/loser
+		// signal fail open on MySQL only. `incrementOne` is still the
+		// recommended portable CAS primitive (it serializes concurrent
+		// writers via `SELECT ... FOR UPDATE` on MySQL), but `update` must
+		// not lie to callers about whether the UPDATE matched.
+		"update - should return null when a multi-predicate where matches no row":
+			async () => {
+				const [user] = await insertRandom("user");
+
+				// First update: the guard (`emailVerified` matches the
+				// current value) holds, so the UPDATE matches exactly one
+				// row and the new emailVerified value sticks.
+				const winner = await adapter.update<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: user.id },
+						{ field: "emailVerified", value: user.emailVerified },
+					],
+					update: { emailVerified: !user.emailVerified },
+				});
+				expect(winner).not.toBeNull();
+				expect(winner!.id).toBe(user.id);
+				expect(winner!.emailVerified).toBe(!user.emailVerified);
+
+				// Second update with the same guard: the row's
+				// `emailVerified` was just flipped, so the predicate no
+				// longer holds. The UPDATE must match zero rows and the
+				// adapter must report that as `null` — not silently return
+				// the row anyway.
+				const loser = await adapter.update<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: user.id },
+						{ field: "emailVerified", value: user.emailVerified },
+					],
+					update: { emailVerified: user.emailVerified },
+				});
+				expect(loser).toBeNull();
+
+				const after = await adapter.findOne<User>({
+					model: "user",
+					where: [{ field: "id", value: user.id }],
+				});
+				expect(after!.emailVerified).toBe(!user.emailVerified);
 			},
 	};
 };
