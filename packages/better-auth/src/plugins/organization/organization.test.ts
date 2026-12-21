@@ -4264,3 +4264,136 @@ describe("delete cascade rollback", async () => {
 		expect(teamMemberCount).toBe(1);
 	});
 });
+
+describe("organization leave runs the member removal hooks", async () => {
+	let hooksCalled: string[] = [];
+
+	const { auth, signInWithTestUser, cookieSetter } = await getTestInstance({
+		plugins: [
+			organization({
+				organizationHooks: {
+					beforeRemoveMember: async (data) => {
+						hooksCalled.push(`before:${data.member.userId}`);
+					},
+					afterRemoveMember: async (data) => {
+						hooksCalled.push(`after:${data.member.userId}`);
+					},
+				},
+				async sendInvitationEmail() {},
+			}),
+		],
+	});
+
+	const client = createAuthClient({
+		plugins: [organizationClient()],
+		baseURL: "http://localhost:3000/api/auth",
+		fetchOptions: {
+			customFetchImpl: async (url, init) => {
+				return auth.handler(new Request(url, init));
+			},
+		},
+	});
+
+	const { headers } = await signInWithTestUser();
+
+	it("should run beforeRemoveMember and afterRemoveMember when a member leaves", async () => {
+		hooksCalled = [];
+		const org = await client.organization.create({
+			name: "leave hooks org",
+			slug: "leave-hooks-org",
+			fetchOptions: { headers },
+		});
+		const organizationId = org.data!.id;
+
+		const memberHeaders = new Headers();
+		const member = await client.signUp.email(
+			{
+				email: "leave-hooks-member@test.com",
+				name: "leaving member",
+				password: "password",
+			},
+			{ onSuccess: cookieSetter(memberHeaders) },
+		);
+		const userId = member.data!.user.id;
+		await auth.api.addMember({
+			body: { organizationId, userId, role: "member" },
+		});
+
+		const leaveRes = await client.organization.leave(
+			{ organizationId },
+			{ headers: memberHeaders },
+		);
+
+		expect(leaveRes.error).toBeNull();
+		expect(hooksCalled).toEqual([`before:${userId}`, `after:${userId}`]);
+	});
+});
+
+describe("organization leave respects a beforeRemoveMember hook that refuses", async () => {
+	const { auth, signInWithTestUser, cookieSetter } = await getTestInstance({
+		plugins: [
+			organization({
+				organizationHooks: {
+					beforeRemoveMember: async () => {
+						throw new APIError("FORBIDDEN", {
+							message: "this member can't be removed",
+						});
+					},
+				},
+				async sendInvitationEmail() {},
+			}),
+		],
+	});
+
+	const client = createAuthClient({
+		plugins: [organizationClient()],
+		baseURL: "http://localhost:3000/api/auth",
+		fetchOptions: {
+			customFetchImpl: async (url, init) => {
+				return auth.handler(new Request(url, init));
+			},
+		},
+	});
+
+	const { headers } = await signInWithTestUser();
+
+	it("should refuse the leave and keep the membership", async () => {
+		const org = await client.organization.create({
+			name: "refused leave org",
+			slug: "refused-leave-org",
+			fetchOptions: { headers },
+		});
+		const organizationId = org.data!.id;
+
+		const memberHeaders = new Headers();
+		const member = await client.signUp.email(
+			{
+				email: "refused-leave-member@test.com",
+				name: "refused leave member",
+				password: "password",
+			},
+			{ onSuccess: cookieSetter(memberHeaders) },
+		);
+		await auth.api.addMember({
+			body: {
+				organizationId,
+				userId: member.data!.user.id,
+				role: "member",
+			},
+		});
+
+		const leaveRes = await client.organization.leave(
+			{ organizationId },
+			{ headers: memberHeaders },
+		);
+		expect(leaveRes.error?.message).toBe("this member can't be removed");
+
+		// The membership is still there, so a second leave reaches the hook and
+		// is refused the same way instead of failing with MEMBER_NOT_FOUND.
+		const secondLeave = await client.organization.leave(
+			{ organizationId },
+			{ headers: memberHeaders },
+		);
+		expect(secondLeave.error?.message).toBe("this member can't be removed");
+	});
+});
