@@ -220,6 +220,7 @@ describe("secondary social-provider fetches refuse HTTP redirects", () => {
 		const provider = createProvider("github", {
 			...credentials,
 			...overrides,
+			userInfoEndpoint: `${EMULATOR_ORIGIN}/user`,
 		});
 		await expect(provider.getUserInfo(tokens)).rejects.toThrow(
 			/refuse redirects/,
