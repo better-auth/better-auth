@@ -912,7 +912,6 @@ export const kyselyAdapter = (
 				async delete({ model, modelKey = model, where }) {
 					const { and, or } = convertWhereClause(model, modelKey, where);
 					if (where.length === 0) {
-						await db.deleteFrom(model).execute();
 						return;
 					}
 					const applyWhere = (query: any) => {

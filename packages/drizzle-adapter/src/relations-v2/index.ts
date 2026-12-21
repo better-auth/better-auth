@@ -1033,7 +1033,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					const table = getSchema(model);
 					const clause = convertWhereClause(where, model, modelKey);
 					if (where.length === 0) {
-						await db.delete(table).where(...clause);
 						return;
 					}
 					const idField = getFieldName({ model: modelKey, field: "id" });

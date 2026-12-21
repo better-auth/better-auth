@@ -689,6 +689,9 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							`Model ${model} does not exist in the database. If you haven't generated the Prisma client, you need to run 'npx prisma generate'`,
 						);
 					}
+					if (where.length === 0) {
+						return;
+					}
 					// Prisma's delete() requires a WhereUniqueInput. For a
 					// non-unique predicate, pin the write to the first match
 					// so `delete` never removes extra rows.
