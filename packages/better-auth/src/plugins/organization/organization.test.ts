@@ -4306,7 +4306,7 @@ describe("organization leave runs the member removal hooks", async () => {
 		const organizationId = org.data!.id;
 
 		const memberHeaders = new Headers();
-		const member = await client.signUp.email(
+		const signUpRes = await client.signUp.email(
 			{
 				email: "leave-hooks-member@test.com",
 				name: "leaving member",
@@ -4314,7 +4314,7 @@ describe("organization leave runs the member removal hooks", async () => {
 			},
 			{ onSuccess: cookieSetter(memberHeaders) },
 		);
-		const userId = member.data!.user.id;
+		const userId = signUpRes.data!.user.id;
 		await auth.api.addMember({
 			body: { organizationId, userId, role: "member" },
 		});
@@ -4326,6 +4326,13 @@ describe("organization leave runs the member removal hooks", async () => {
 
 		expect(leaveRes.error).toBeNull();
 		expect(hooksCalled).toEqual([`before:${userId}`, `after:${userId}`]);
+
+		// The membership is gone, not just the hooks called.
+		const { members } = await auth.api.listMembers({
+			query: { organizationId },
+			headers,
+		});
+		expect(members.some((m) => m.userId === userId)).toBe(false);
 	});
 });
 
@@ -4366,7 +4373,7 @@ describe("organization leave respects a beforeRemoveMember hook that refuses", a
 		const organizationId = org.data!.id;
 
 		const memberHeaders = new Headers();
-		const member = await client.signUp.email(
+		const signUpRes = await client.signUp.email(
 			{
 				email: "refused-leave-member@test.com",
 				name: "refused leave member",
@@ -4377,7 +4384,7 @@ describe("organization leave respects a beforeRemoveMember hook that refuses", a
 		await auth.api.addMember({
 			body: {
 				organizationId,
-				userId: member.data!.user.id,
+				userId: signUpRes.data!.user.id,
 				role: "member",
 			},
 		});

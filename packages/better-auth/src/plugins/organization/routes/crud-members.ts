@@ -911,11 +911,21 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			}
 
 			// Leaving removes the membership, so it runs the same hooks as a
-			// removal by another member.
+			// removal by another member, with the user loaded the same way: the
+			// session user is stripped of fields marked `returned: false`.
+			const user = await ctx.context.internalAdapter.findUserById(
+				session.user.id,
+			);
+			if (!user) {
+				throw APIError.fromStatus("BAD_REQUEST", {
+					message: "User not found",
+				});
+			}
+
 			if (options?.organizationHooks?.beforeRemoveMember) {
 				await options.organizationHooks.beforeRemoveMember({
 					member,
-					user: session.user,
+					user,
 					organization,
 				});
 			}
@@ -932,7 +942,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			if (options?.organizationHooks?.afterRemoveMember) {
 				await options.organizationHooks.afterRemoveMember({
 					member,
-					user: session.user,
+					user,
 					organization,
 				});
 			}
