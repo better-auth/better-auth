@@ -55,17 +55,39 @@ import {
 } from "./routes";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
+function httpRoute(endpoint: Endpoint) {
+	if (!endpoint.path || endpoint.options?.metadata?.SERVER_ONLY) return;
+	const methods = [endpoint.options?.method].flat().sort();
+	return `${methods} ${endpoint.path}`;
+}
+
 function resolvePluginEndpoints(plugins: BetterAuthOptions["plugins"]) {
 	const endpoints = new Map<string, { pluginId: string; endpoint: Endpoint }>();
+	const overrides: {
+		key: string;
+		pluginId: string;
+		previousPluginId: string;
+	}[] = [];
+
 	for (const plugin of plugins ?? []) {
 		for (const [key, endpoint] of Object.entries(plugin.endpoints ?? {})) {
+			const previous = endpoints.get(key);
+			// Re-defining a key on the same route is how plugins replace a handler.
+			if (previous && httpRoute(previous.endpoint) !== httpRoute(endpoint)) {
+				overrides.push({
+					key,
+					pluginId: plugin.id,
+					previousPluginId: previous.pluginId,
+				});
+			}
 			endpoints.set(key, {
 				pluginId: plugin.id,
 				endpoint,
 			});
 		}
 	}
-	return { endpoints };
+
+	return { endpoints, overrides };
 }
 
 export function checkEndpointConflicts(
@@ -77,39 +99,38 @@ export function checkEndpointConflicts(
 		{ pluginId: string; endpointKey: string; methods: string[] }[]
 	>();
 
-	options.plugins?.forEach((plugin) => {
-		if (plugin.endpoints) {
-			for (const [key, endpoint] of Object.entries(plugin.endpoints)) {
-				if (
-					endpoint &&
-					"path" in endpoint &&
-					typeof endpoint.path === "string"
-				) {
-					const path = endpoint.path;
-					let methods: string[] = [];
-					if (endpoint.options && "method" in endpoint.options) {
-						if (Array.isArray(endpoint.options.method)) {
-							methods = endpoint.options.method;
-						} else if (typeof endpoint.options.method === "string") {
-							methods = [endpoint.options.method];
-						}
-					}
-					if (methods.length === 0) {
-						methods = ["*"];
-					}
+	const { endpoints, overrides } = resolvePluginEndpoints(options.plugins);
+	for (const { key, pluginId, previousPluginId } of overrides) {
+		logger.warn(
+			`Plugin "${pluginId}" replaces endpoint "${key}" from plugin "${previousPluginId}" with a different route.`,
+		);
+	}
 
-					if (!endpointRegistry.has(path)) {
-						endpointRegistry.set(path, []);
-					}
-					endpointRegistry.get(path)!.push({
-						pluginId: plugin.id,
-						endpointKey: key,
-						methods,
-					});
+	for (const [key, { pluginId, endpoint }] of endpoints) {
+		if (endpoint && "path" in endpoint && typeof endpoint.path === "string") {
+			const path = endpoint.path;
+			let methods: string[] = [];
+			if (endpoint.options && "method" in endpoint.options) {
+				if (Array.isArray(endpoint.options.method)) {
+					methods = endpoint.options.method;
+				} else if (typeof endpoint.options.method === "string") {
+					methods = [endpoint.options.method];
 				}
 			}
+			if (methods.length === 0) {
+				methods = ["*"];
+			}
+
+			if (!endpointRegistry.has(path)) {
+				endpointRegistry.set(path, []);
+			}
+			endpointRegistry.get(path)!.push({
+				pluginId,
+				endpointKey: key,
+				methods,
+			});
 		}
-	});
+	}
 
 	const conflicts: {
 		path: string;
