@@ -55,6 +55,19 @@ import {
 } from "./routes";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
+function resolvePluginEndpoints(plugins: BetterAuthOptions["plugins"]) {
+	const endpoints = new Map<string, { pluginId: string; endpoint: Endpoint }>();
+	for (const plugin of plugins ?? []) {
+		for (const [key, endpoint] of Object.entries(plugin.endpoints ?? {})) {
+			endpoints.set(key, {
+				pluginId: plugin.id,
+				endpoint,
+			});
+		}
+	}
+	return { endpoints };
+}
+
 export function checkEndpointConflicts(
 	options: BetterAuthOptions,
 	logger: InternalLogger,
@@ -175,13 +188,12 @@ export function getEndpoints<Option extends BetterAuthOptions>(
 	options: Option,
 ) {
 	const withSpan = createWithSpan(options);
-	const pluginEndpoints =
-		options.plugins?.reduce<Record<string, Endpoint>>((acc, plugin) => {
-			return {
-				...acc,
-				...plugin.endpoints,
-			};
-		}, {}) ?? {};
+	const pluginEndpoints = Object.fromEntries(
+		Array.from(
+			resolvePluginEndpoints(options.plugins).endpoints,
+			([key, { endpoint }]) => [key, endpoint],
+		),
+	);
 
 	type PluginEndpoint = UnionToIntersection<
 		Option["plugins"] extends Array<infer T>
