@@ -11,6 +11,7 @@ import { DEFAULT_SECRET } from "../../utils/constants";
 import { phoneNumber } from "../phone-number";
 import { username } from "../username";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
+import { createTotpCodes } from "./test-utils";
 import type { TwoFactorTable, UserWithTwoFactor } from "./types";
 
 /**
@@ -403,29 +404,6 @@ describe("two-factor security: chunked session_data is fully scrubbed on 2FA-req
 });
 
 /**
- * Returns codes for successive unused TOTP steps in the acceptance window,
- * since each step verifies only once.
- */
-function createTotpCodes(secret: string) {
-	let lastStep = Number.NEGATIVE_INFINITY;
-	return async () => {
-		// Near a step boundary, wait for the next step so the returned code
-		// cannot age out of the window before the request checks it.
-		const remaining = 30_000 - (Date.now() % 30_000);
-		if (remaining < 2_000) {
-			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
-		}
-		const current = Math.floor(Date.now() / 30_000);
-		const step = Math.max(current - 1, lastStep + 1);
-		if (step > current + 1) {
-			throw new Error("no unused TOTP step left in the window");
-		}
-		lastStep = step;
-		return createOTP(secret).hotp(step);
-	};
-}
-
-/**
  * The signed `two_factor` challenge is a single-use, time-bounded credential:
  * exactly one verification may complete it, and only within its expiry window.
  *
@@ -618,16 +596,20 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 	it("two concurrent verifications of the same challenge yield exactly one session", async () => {
 		const challengeHeaders = await startChallenge();
 		const sessionsBefore = await countSessions();
-		const code = await nextTotp();
+		// Distinct unused codes, so TOTP replay protection cannot reject the
+		// second request and hide a regression in the challenge gate.
+		const firstCode = await nextTotp();
+		const secondCode = await nextTotp();
+		expect(firstCode).not.toBe(secondCode);
 
 		const [first, second] = await Promise.all([
 			auth.api.verifyTOTP({
-				body: { code },
+				body: { code: firstCode },
 				headers: challengeHeaders,
 				asResponse: true,
 			}),
 			auth.api.verifyTOTP({
-				body: { code },
+				body: { code: secondCode },
 				headers: challengeHeaders,
 				asResponse: true,
 			}),

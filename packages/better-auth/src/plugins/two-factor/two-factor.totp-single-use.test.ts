@@ -1,37 +1,55 @@
-import { createHmac } from "node:crypto";
 import type { BetterAuthOptions } from "@better-auth/core";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { createOTP } from "@better-auth/utils/otp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../adapters/memory-adapter";
-import { symmetricDecrypt } from "../../crypto";
+import { symmetricDecrypt, symmetricEncrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
 import type { TwoFactorTable } from "./types";
 
-function createSecondaryStorage(): SecondaryStorage {
-	const values = new Map<string, string>();
-	return {
-		get: (key) => values.get(key) ?? null,
-		getAndDelete: (key) => {
-			const value = values.get(key) ?? null;
+function createSecondaryStorage() {
+	const values = new Map<string, { value: string; expiresAt: number | null }>();
+	/** The live entry for `key`, dropping it first when its TTL has passed. */
+	function live(key: string) {
+		const entry = values.get(key);
+		if (!entry) return undefined;
+		if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
 			values.delete(key);
+			return undefined;
+		}
+		return entry;
+	}
+	function expiry(ttl: number | undefined) {
+		return ttl ? Date.now() + ttl * 1000 : null;
+	}
+	const storage: SecondaryStorage = {
+		get: (key) => live(key)?.value ?? null,
+		getAndDelete: (key) => {
+			const entry = live(key);
+			values.delete(key);
+			return entry?.value ?? null;
+		},
+		increment: (key, ttl) => {
+			const entry = live(key);
+			const value = Number(entry?.value ?? 0) + 1;
+			// The TTL is only applied when the counter is created.
+			values.set(key, {
+				value: String(value),
+				expiresAt: entry ? entry.expiresAt : expiry(ttl),
+			});
 			return value;
 		},
-		increment: (key) => {
-			const value = Number(values.get(key) ?? 0) + 1;
-			values.set(key, String(value));
-			return value;
-		},
-		set: (key, value) => {
-			values.set(key, value);
+		set: (key, value, ttl) => {
+			values.set(key, { value, expiresAt: expiry(ttl) });
 		},
 		delete: (key) => {
 			values.delete(key);
 		},
 	};
+	return { storage, values };
 }
 
 async function setup(options: Partial<BetterAuthOptions> = {}) {
@@ -94,23 +112,43 @@ async function setup(options: Partial<BetterAuthOptions> = {}) {
 }
 
 /**
- * Finds the first step from `from` whose six-digit code equals the next
- * step's code. Synchronous HMAC keeps the one-in-a-million search fast.
+ * A fixed secret with a known pair of neighbouring steps that share a code,
+ * so the test does not search for one.
  */
-function findStepSharingNextCode(secret: string, from: number) {
-	const code = (step: number) => {
-		const counter = Buffer.alloc(8);
-		counter.writeBigUInt64BE(BigInt(step));
-		const mac = createHmac("sha1", secret).update(counter).digest();
-		const value = mac.readUInt32BE(mac[19]! & 15) & 0x7fffffff;
-		return String(value % 1_000_000).padStart(6, "0");
-	};
-	let previous = code(from);
-	for (let step = from; ; step++) {
-		const next = code(step + 1);
-		if (previous === next) return step;
-		previous = next;
-	}
+const SHARED_CODE_SECRET = "fixture-secret-0";
+const SHARED_CODE_STEP = 59_815_566;
+
+async function useSecret(
+	ctx: Awaited<ReturnType<typeof setup>>["ctx"],
+	secret: string,
+) {
+	const rows = await ctx.adapter.findMany<TwoFactorTable>({
+		model: "twoFactor",
+	});
+	expect(rows).toHaveLength(1);
+	await ctx.adapter.update({
+		model: "twoFactor",
+		where: [{ field: "id", value: rows[0]!.id }],
+		update: {
+			secret: await symmetricEncrypt({ key: DEFAULT_SECRET, data: secret }),
+		},
+	});
+}
+
+/** Removes the used-step row that enrollment wrote, so no marker exists yet. */
+async function clearUsedSteps(ctx: Awaited<ReturnType<typeof setup>>["ctx"]) {
+	await ctx.adapter.deleteMany({
+		model: "verification",
+		where: [
+			{ field: "identifier", operator: "starts_with", value: "totp-used:" },
+		],
+	});
+	const left = await ctx.adapter.findMany<{ identifier: string }>({
+		model: "verification",
+	});
+	expect(
+		left.filter((row) => row.identifier.startsWith("totp-used:")),
+	).toHaveLength(0);
 }
 
 function hasSessionCookie(response: Response) {
@@ -186,11 +224,10 @@ describe("TOTP codes verify only once", () => {
 	});
 
 	it("spends every step that shares the accepted code", async () => {
-		const { secret, verify, startChallenge } = await setup();
-		const step = findStepSharingNextCode(
-			secret,
-			Math.floor(Date.now() / 30_000) + 2,
-		);
+		const { ctx, verify, startChallenge } = await setup();
+		const secret = SHARED_CODE_SECRET;
+		const step = SHARED_CODE_STEP;
+		await useSecret(ctx, secret);
 		const code = await createOTP(secret).hotp(step);
 		expect(await createOTP(secret).hotp(step + 1)).toBe(code);
 
@@ -299,6 +336,46 @@ describe("TOTP codes verify only once", () => {
 			200, 401,
 		]);
 	});
+
+	it.for([
+		{
+			name: "serial ids",
+			options: () => ({
+				advanced: { database: { generateId: "serial" as const } },
+			}),
+		},
+		{
+			name: "custom ids",
+			options: () => ({
+				advanced: {
+					database: { generateId: () => crypto.randomUUID() },
+				},
+			}),
+		},
+	])(
+		"lets only one of two concurrent first verifications succeed with $name when no used-step row exists",
+		async ({ options }) => {
+			for (let round = 0; round < 5; round++) {
+				const { ctx, codeAt, verify, startChallenge } = await setup(options());
+				await clearUsedSteps(ctx);
+				const code = await codeAt(0);
+				const [first, second] = [
+					await startChallenge(),
+					await startChallenge(),
+				];
+
+				const responses = await Promise.all([
+					verify(code, first),
+					verify(code, second),
+				]);
+
+				expect(responses.map((response) => response.status).sort()).toEqual([
+					200, 401,
+				]);
+				expect(responses.filter(hasSessionCookie)).toHaveLength(1);
+			}
+		},
+	);
 
 	it.for([
 		{ name: "default ids", options: () => ({}) },
@@ -440,8 +517,135 @@ describe("TOTP codes verify only once", () => {
 			200, 401,
 		]);
 	});
+
+	it("stores the used-step row under an id of at most 36 characters", async () => {
+		const { ctx, codeAt, verify, sessionHeaders } = await setup();
+		expect((await verify(await codeAt(0), sessionHeaders)).status).toBe(200);
+		const rows = await ctx.adapter.findMany<{ id: string; identifier: string }>(
+			{
+				model: "verification",
+			},
+		);
+		const markers = rows.filter((row) =>
+			row.identifier.startsWith("totp-used:"),
+		);
+		expect(markers).toHaveLength(1);
+		expect(String(markers[0]!.id).length).toBeLessThanOrEqual(36);
+	});
+
+	it("drops steps past their retention window from the used-step row", async () => {
+		const { ctx, codeAt, verify, sessionHeaders } = await setup();
+		const markerSteps = async () => {
+			const rows = await ctx.adapter.findMany<{
+				identifier: string;
+				value: string;
+			}>({ model: "verification" });
+			const markers = rows.filter((row) =>
+				row.identifier.startsWith("totp-used:"),
+			);
+			expect(markers).toHaveLength(1);
+			return JSON.parse(markers[0]!.value) as number[];
+		};
+		const start = Math.floor(Date.now() / 30_000);
+		// Enrollment already spent the previous step.
+		expect((await verify(await codeAt(0), sessionHeaders)).status).toBe(200);
+		expect(await markerSteps()).toEqual([start - 1, start]);
+
+		// Keep verifying so the row itself never expires.
+		for (let offset = 1; offset <= 3; offset++) {
+			vi.setSystemTime(
+				new Date("2026-01-01T00:00:10.000Z").getTime() + offset * 30_000,
+			);
+			expect((await verify(await codeAt(0), sessionHeaders)).status).toBe(200);
+		}
+		// The enrollment step and the first step are now past their window.
+		expect(await markerSteps()).toEqual([start + 1, start + 2, start + 3]);
+	});
+
+	it("gives back claimed steps when a later step of the same code is already used in secondary storage", async () => {
+		const { storage } = createSecondaryStorage();
+		const { ctx, verify, startChallenge } = await setup({
+			secondaryStorage: storage,
+		});
+		await useSecret(ctx, SHARED_CODE_SECRET);
+		const step = SHARED_CODE_STEP;
+		const code = await createOTP(SHARED_CODE_SECRET).hotp(step);
+		const row = (
+			await ctx.adapter.findMany<TwoFactorTable>({ model: "twoFactor" })
+		)[0];
+		const prefix = `totp-used:${row!.id}`;
+
+		// During `step + 1` the code matches both `step` and `step + 1`.
+		vi.setSystemTime(new Date((step + 1) * 30_000 + 10_000));
+		await storage.set(`${prefix}:${step + 1}`, "1", 300);
+		await expectInvalidCode(await verify(code, await startChallenge()));
+		expect(await storage.get(`${prefix}:${step}`)).toBeNull();
+
+		// Once the later step is free again, the code still works.
+		await storage.delete(`${prefix}:${step + 1}`);
+		expect((await verify(code, await startChallenge())).status).toBe(200);
+	});
+
+	it("forgets secondary storage entries once their TTL has passed", async () => {
+		const { storage } = createSecondaryStorage();
+		await storage.set("a", "1", 10);
+		await storage.increment("b", 10);
+		vi.setSystemTime(Date.now() + 11_000);
+		expect(await storage.get("a")).toBeNull();
+		expect(await storage.getAndDelete("a")).toBeNull();
+		// An expired counter starts over at 1.
+		expect(await storage.increment("b", 10)).toBe(1);
+	});
+
+	it("lets only one of two concurrent first verifications succeed with serial ids when an insert is delayed", async () => {
+		const { ctx, codeAt, verify, startChallenge } = await setup({
+			advanced: { database: { generateId: "serial" } },
+		});
+		await clearUsedSteps(ctx);
+		const code = await codeAt(0);
+		const [first, second] = [await startChallenge(), await startChallenge()];
+
+		// Hold back the first used-step insert until the other request has
+		// inserted and finished. Its `createdAt` is still the earlier one.
+		const adapter = ctx.adapter;
+		const create = adapter.create.bind(adapter);
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let delayed = false;
+		const spy = vi.spyOn(adapter, "create").mockImplementation(async (data) => {
+			const identifier = (data.data as { identifier?: unknown }).identifier;
+			if (
+				data.model === "verification" &&
+				typeof identifier === "string" &&
+				identifier.startsWith("totp-used:") &&
+				!delayed
+			) {
+				delayed = true;
+				await held;
+			}
+			return create(data);
+		});
+		let responses: Response[];
+		try {
+			const slow = verify(code, first);
+			await vi.waitFor(() => expect(delayed).toBe(true));
+			const fast = await verify(code, second);
+			release();
+			responses = [await slow, fast];
+		} finally {
+			release();
+			spy.mockRestore();
+		}
+
+		expect(responses.map((response) => response.status).sort()).toEqual([
+			200, 401,
+		]);
+		expect(responses.filter(hasSessionCookie)).toHaveLength(1);
+	});
 });
 
 function secondaryOnly(): Partial<BetterAuthOptions> {
-	return { secondaryStorage: createSecondaryStorage() };
+	return { secondaryStorage: createSecondaryStorage().storage };
 }

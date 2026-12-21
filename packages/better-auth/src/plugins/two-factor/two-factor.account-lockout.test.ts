@@ -4,7 +4,6 @@ import type {
 } from "@better-auth/core";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { createAdapterFactory } from "@better-auth/core/db/adapter";
-import { createOTP } from "@better-auth/utils/otp";
 import { describe, expect, it } from "vitest";
 import { memoryAdapter } from "../../adapters/memory-adapter";
 import { symmetricDecrypt } from "../../crypto";
@@ -13,6 +12,7 @@ import { getTestInstance } from "../../test-utils/test-instance";
 import type { User } from "../../types";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
+import { createTotpCodes } from "./test-utils";
 import type { TwoFactorOptions, TwoFactorTable } from "./types";
 import { recordTwoFactorFailure } from "./verify-two-factor";
 
@@ -68,29 +68,6 @@ function createDbWithoutAtomicMethods() {
 				count: native.count,
 			}),
 		})(options);
-	};
-}
-
-/**
- * Returns codes for successive unused TOTP steps in the acceptance window,
- * since each step verifies only once.
- */
-function createTotpCodes(secret: string) {
-	let lastStep = Number.NEGATIVE_INFINITY;
-	return async () => {
-		// Near a step boundary, wait for the next step so the returned code
-		// cannot age out of the window before the request checks it.
-		const remaining = 30_000 - (Date.now() % 30_000);
-		if (remaining < 2_000) {
-			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
-		}
-		const current = Math.floor(Date.now() / 30_000);
-		const step = Math.max(current - 1, lastStep + 1);
-		if (step > current + 1) {
-			throw new Error("no unused TOTP step left in the window");
-		}
-		lastStep = step;
-		return createOTP(secret).hotp(step);
 	};
 }
 

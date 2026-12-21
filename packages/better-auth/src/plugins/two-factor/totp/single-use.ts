@@ -69,6 +69,19 @@ function byCreation(a: VerificationRow, b: VerificationRow) {
 }
 
 /**
+ * Picks the row that counts among rows sharing an identifier. Under
+ * "serial" the database assigns ids in insert order, while `createdAt` is
+ * taken before the insert and can be out of order when an insert is delayed,
+ * so serial rows are ordered by id. Otherwise every row carries the same
+ * derived id and rows are ordered by creation.
+ */
+function byClaimOrder(generateId: unknown) {
+	if (generateId !== "serial") return byCreation;
+	return (a: VerificationRow, b: VerificationRow) =>
+		Number(a.id) - Number(b.id) || byCreation(a, b);
+}
+
+/**
  * Records the time steps a TOTP code matched and returns `false` when any of
  * them was already recorded, so each code verifies at most once
  * (RFC 6238, section 5.2).
@@ -81,7 +94,7 @@ function byCreation(a: VerificationRow, b: VerificationRow) {
  * the value they read, so concurrent requests cannot both add steps. With
  * `generateId: "serial"` the database assigns the id, so a create is
  * settled after the insert: among rows sharing the identifier, only the
- * earliest one counts.
+ * first one counts, ordered by id under "serial" and by creation otherwise.
  */
 export async function claimTOTPSteps(
 	ctx: GenericEndpointContext,
@@ -96,6 +109,7 @@ export async function claimTOTPSteps(
 	const plainIdentifier = `totp-used:${data.twoFactorId}`;
 
 	if (secondaryStorage && !options.verification?.storeInDatabase) {
+		const claimedKeys: string[] = [];
 		for (const step of steps) {
 			const key = `${plainIdentifier}:${step}`;
 			const ttl = Math.max(
@@ -103,8 +117,14 @@ export async function claimTOTPSteps(
 				Math.ceil((stepExpiresAt(step, period) - Date.now()) / 1000),
 			);
 			if ((await secondaryStorage.increment(key, ttl)) !== 1) {
+				// Give back the steps this call claimed so a failed claim does
+				// not spend a step the code could still use.
+				for (const claimed of claimedKeys) {
+					await secondaryStorage.delete(claimed);
+				}
 				return false;
 			}
+			claimedKeys.push(key);
 		}
 		return steps.length > 0;
 	}
@@ -113,12 +133,13 @@ export async function claimTOTPSteps(
 		plainIdentifier,
 		getStorageOption(plainIdentifier, options.verification?.storeIdentifier),
 	);
+	// 24 bytes encode to 32 characters, within the `varchar(36)` id column.
 	const id = encodeDeterministicId(
 		new Uint8Array(
 			await createHash("SHA-256").digest(
 				new TextEncoder().encode("reserve:" + plainIdentifier),
 			),
-		),
+		).slice(0, 24),
 		options,
 		{ adapter: ctx.context.adapter, model: "verification" },
 	);
@@ -158,7 +179,10 @@ async function claimInDatabase(
 		model: "verification",
 		where: [...byIdentifier],
 	});
-	const live = rows.filter((row) => time(row.expiresAt) > now).sort(byCreation);
+	const order = byClaimOrder(
+		ctx.context.options.advanced?.database?.generateId,
+	);
+	const live = rows.filter((row) => time(row.expiresAt) > now).sort(order);
 	const expiresAt = new Date(
 		Math.max(...steps.map((step) => stepExpiresAt(step, period))),
 	);
@@ -207,7 +231,7 @@ async function claimInDatabase(
 		});
 		const current = after
 			.filter((row) => time(row.expiresAt) > Date.now())
-			.sort(byCreation);
+			.sort(order);
 		const earliest = current[0];
 		if (earliest && String(earliest.id) !== String(created.id)) {
 			await adapter.delete({
@@ -233,6 +257,10 @@ async function claimInDatabase(
 	if (steps.some((step) => used.has(step))) return false;
 
 	for (const step of steps) used.add(step);
+	// Steps past their retention window can no longer be replayed.
+	for (const step of used) {
+		if (stepExpiresAt(step, period) <= now) used.delete(step);
+	}
 	const nextValue = JSON.stringify([...used].sort((a, b) => a - b));
 	const nextExpiry = new Date(
 		Math.max(time(marker.expiresAt), expiresAt.getTime()),
