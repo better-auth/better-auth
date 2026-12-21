@@ -607,10 +607,19 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			organizationId: string | null,
 			ctx: GenericEndpointContext,
 		) => {
+			// The active team belongs to the active organization. Keep it when
+			// the organization does not change, and drop it when it does.
+			let clearTeam = false;
+			if (options?.teams?.enabled) {
+				const current = await context.internalAdapter.findSession(sessionToken);
+				const previous = current?.session.activeOrganizationId ?? null;
+				clearTeam = previous !== organizationId;
+			}
 			const session = await context.internalAdapter.updateSession(
 				sessionToken,
 				{
 					activeOrganizationId: organizationId,
+					...(clearTeam ? { activeTeamId: null } : {}),
 				},
 			);
 			return session as Session;
