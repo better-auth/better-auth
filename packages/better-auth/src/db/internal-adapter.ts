@@ -27,7 +27,7 @@ import { getIP } from "@better-auth/core/utils/ip";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { createHash } from "@better-auth/utils/hash";
 import type { Account, Session, User, Verification } from "../types";
-import { getDate } from "../utils/date";
+import { capSessionExpiresAt, getDate } from "../utils/date";
 import {
 	assertValidUserInfo,
 	assertValidUserInfoSource,
@@ -690,6 +690,11 @@ export const createInternalAdapter = (
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
+			data.expiresAt = capSessionExpiresAt(
+				options,
+				data.createdAt,
+				data.expiresAt,
+			);
 			const mirrorSessionToSecondaryStorage = async (sessionData: Session) => {
 				if (!secondaryStorage) return sessionData;
 				const currentList = await secondaryStorage.get(
