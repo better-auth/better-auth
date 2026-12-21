@@ -67,7 +67,8 @@ export const communityPlugins: CommunityPlugin[] = [
 	{
 		name: "@evensurface/better-auth-context-dev",
 		url: "https://github.com/evensurface/better-auth-context-dev",
-		description: "Context.dev OAuth plugin for Better Auth with sign-in, account linking, and access to web search, scraping, and other Context.dev features using the user's authorized workspace credits.",
+		description:
+			"Context.dev OAuth plugin for Better Auth with sign-in, account linking, and access to web search, scraping, and other Context.dev features using the user's authorized workspace credits.",
 		author: {
 			name: "Shivam Gupta",
 			github: "shivamrun",
