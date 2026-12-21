@@ -38,7 +38,9 @@ By default, Better Auth sends one verification link to the **new email address**
 
 #### Enable Email Changes
 
-Email changes are disabled by default. To enable them, set `user.changeEmail.enabled` to `true` and configure `emailVerification.sendVerificationEmail`. To verify only the new address, omit `user.changeEmail.sendChangeEmailConfirmation`.
+Email changes are disabled by default. Set `user.changeEmail.enabled` to `true` to enable them.
+
+For the default verification flow, configure `emailVerification.sendVerificationEmail` and omit `user.changeEmail.sendChangeEmailConfirmation`.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";
