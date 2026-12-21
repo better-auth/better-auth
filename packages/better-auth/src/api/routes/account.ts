@@ -25,6 +25,7 @@ import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
+import { refreshAccountTokens } from "../../oauth2/refresh-account-tokens";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
 	decryptOAuthToken,
@@ -722,33 +723,14 @@ async function getValidAccessToken(
 			accessTokenExpired &&
 			provider.refreshAccessToken
 		) {
-			const refreshToken = await decryptOAuthToken(
-				account.refreshToken,
-				ctx.context,
-			);
-			newTokens = await provider.refreshAccessToken(refreshToken, ctx);
-			const updatedData = {
-				accessToken: await setTokenUtil(newTokens?.accessToken, ctx.context),
-				accessTokenExpiresAt: newTokens?.accessTokenExpiresAt,
-				refreshToken: newTokens?.refreshToken
-					? await setTokenUtil(newTokens.refreshToken, ctx.context)
-					: account.refreshToken,
-				refreshTokenExpiresAt:
-					newTokens?.refreshTokenExpiresAt ?? account.refreshTokenExpiresAt,
-				idToken: newTokens?.idToken || account.idToken,
-			};
-			let updatedAccount: Partial<Account> | null = null;
-			if (account.id) {
-				updatedAccount = await ctx.context.internalAdapter.updateAccount(
-					account.id,
-					updatedData,
-				);
-			}
+			const refreshed = await refreshAccountTokens(ctx, {
+				account,
+				refreshToken: account.refreshToken,
+				refreshAccessToken: provider.refreshAccessToken,
+			});
+			newTokens = refreshed.tokens;
 			if (ctx.context.options.account?.storeAccountCookie) {
-				await setAccountCookie(ctx, {
-					...account,
-					...(updatedAccount ?? updatedData),
-				});
+				await setAccountCookie(ctx, refreshed.account);
 			}
 		}
 
@@ -917,58 +899,27 @@ export const refreshToken = createAuthEndpoint(
 		}
 
 		try {
-			const decryptedRefreshToken = await decryptOAuthToken(
-				refreshToken,
-				ctx.context,
-			);
-			const tokens: OAuth2Tokens = await provider.refreshAccessToken(
-				decryptedRefreshToken,
+			const { tokens, account: refreshedAccount } = await refreshAccountTokens(
 				ctx,
+				{
+					account,
+					refreshToken,
+					refreshAccessToken: provider.refreshAccessToken,
+				},
 			);
-
-			const resolvedRefreshToken = tokens.refreshToken
-				? await setTokenUtil(tokens.refreshToken, ctx.context)
-				: refreshToken;
-			const resolvedRefreshTokenExpiresAt =
-				tokens.refreshTokenExpiresAt ?? account.refreshTokenExpiresAt;
-			const updatedTokenData: Partial<Account> = {
-				accessToken: await setTokenUtil(tokens.accessToken, ctx.context),
-				refreshToken: resolvedRefreshToken,
-				accessTokenExpiresAt: tokens.accessTokenExpiresAt,
-				refreshTokenExpiresAt: resolvedRefreshTokenExpiresAt,
-				idToken: tokens.idToken || account.idToken,
-			};
-			let updatedAccount: Account | null = null;
-
-			if (account.id) {
-				/**
-				 * `scope` intentionally omitted. Refresh response may be narrower.
-				 *
-				 * @see {@link Account.scope}
-				 */
-				updatedAccount = await ctx.context.internalAdapter.updateAccount(
-					account.id,
-					updatedTokenData,
-				);
-			}
-
 			if (
 				accountCookie?.id === account.id &&
 				ctx.context.options.account?.storeAccountCookie
 			) {
-				const updateData = {
-					...accountCookie,
-					...(updatedAccount ?? updatedTokenData),
-				};
-				await setAccountCookie(ctx, updateData);
+				await setAccountCookie(ctx, refreshedAccount);
 			}
-			const responseScope = updatedAccount?.scope ?? account.scope;
 			return ctx.json({
 				accessToken: tokens.accessToken,
-				refreshToken: tokens.refreshToken ?? decryptedRefreshToken,
+				refreshToken: tokens.refreshToken,
 				accessTokenExpiresAt: tokens.accessTokenExpiresAt,
-				refreshTokenExpiresAt: resolvedRefreshTokenExpiresAt,
-				scope: responseScope,
+				refreshTokenExpiresAt:
+					tokens.refreshTokenExpiresAt ?? account.refreshTokenExpiresAt,
+				scope: refreshedAccount.scope ?? account.scope,
 				idToken: tokens.idToken || account.idToken,
 				providerId: account.providerId,
 				accountId: account.id,
