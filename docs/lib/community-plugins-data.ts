@@ -55,6 +55,27 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
+		name: "@evensurface/better-auth-referral",
+		url: "https://github.com/evensurface/better-auth-referral",
+		description: "A Better Auth plugin for adding user referrals to your app.",
+		author: {
+			name: "Shivam Gupta",
+			github: "shivamrun",
+			avatar: "https://github.com/shivamrun.png",
+		},
+	},
+	{
+		name: "@evensurface/better-auth-context-dev",
+		url: "https://github.com/evensurface/better-auth-context-dev",
+		description:
+			"Context.dev OAuth plugin for Better Auth with sign-in, account linking, and access to web search, scraping, and other Context.dev features using the user's authorized workspace credits.",
+		author: {
+			name: "Shivam Gupta",
+			github: "shivamrun",
+			avatar: "https://github.com/shivamrun.png",
+		},
+	},
+	{
 		name: "better-auth-attio-plugin",
 		url: "https://github.com/tobimori/better-auth-attio-plugin",
 		description: "Sync your products Better Auth users & workspaces with Attio",
@@ -333,16 +354,6 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "SulimanAbdulrazzaq",
 			github: "SulimanAbdulrazzaq",
 			avatar: "https://github.com/SulimanAbdulrazzaq.png",
-		},
-	},
-	{
-		name: "@marinedotsh/better-auth-referral",
-		url: "https://github.com/marinedotsh/better-auth-referral",
-		description: "A Better Auth plugin for adding user referrals to your app.",
-		author: {
-			name: "Shivam Gupta",
-			github: "shivamrun",
-			avatar: "https://github.com/shivamrun.png",
 		},
 	},
 	{
