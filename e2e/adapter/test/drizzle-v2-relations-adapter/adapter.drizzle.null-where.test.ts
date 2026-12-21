@@ -103,7 +103,8 @@ describe("drizzle relations-v2 adapter: null comparisons in where clauses", () =
 
 	/**
 	 * The device-authorization claim regression: an UPDATE keyed on a NULL
-	 * column must match the unclaimed rows instead of silently matching none.
+	 * column must match an unclaimed row instead of silently matching none.
+	 * `update` still mutates at most one matching row.
 	 */
 	it("update with `eq` null applies to IS NULL rows (device-auth claim path)", async () => {
 		await adapter.update({
@@ -116,10 +117,17 @@ describe("drizzle relations-v2 adapter: null comparisons in where clauses", () =
 			model: "user",
 			where: [{ field: "image", value: "claimed.png" }],
 		});
-		const claimedIds = claimed.map((r) => r.id).sort();
-		expect(claimedIds).toEqual(["u1", "u3"]);
+		expect(claimed).toHaveLength(1);
+		expect(["u1", "u3"]).toContain(claimed[0]?.id);
 
-		// The previously non-null row is untouched.
+		const remainingNull = await adapter.findMany<User>({
+			model: "user",
+			where: [{ field: "image", operator: "eq", value: null }],
+		});
+		expect(remainingNull).toHaveLength(1);
+		expect(remainingNull[0]?.id).not.toBe(claimed[0]?.id);
+		expect(["u1", "u3"]).toContain(remainingNull[0]?.id);
+
 		const untouched = await adapter.findOne<User>({
 			model: "user",
 			where: [{ field: "id", value: "u2" }],
