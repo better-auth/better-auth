@@ -283,7 +283,7 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 					organizationId,
 				});
 
-				if (!member || session.session?.activeTeamId === ctx.body.teamId) {
+				if (!member) {
 					throw APIError.from(
 						"FORBIDDEN",
 						ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_TEAM,
@@ -388,6 +388,25 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 					user: session?.user,
 					organization,
 				});
+			}
+
+			await ctx.context.adapter.updateMany({
+				model: "session",
+				where: [{ field: "activeTeamId", value: team.id }],
+				update: { activeTeamId: null },
+			});
+			if (session?.session.activeTeamId === team.id) {
+				const updatedSession = await adapter.setActiveTeam(
+					session.session.token,
+					null,
+					ctx,
+				);
+				if (updatedSession) {
+					await setSessionCookie(ctx, {
+						session: updatedSession,
+						user: session.user,
+					});
+				}
 			}
 
 			return ctx.json({ message: "Team removed successfully." });

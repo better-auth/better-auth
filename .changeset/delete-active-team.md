@@ -1,0 +1,5 @@
+---
+"better-auth": patch
+---
+
+An owner can delete the team that is currently active on their session. The delete was rejected with "You are not allowed to delete this team" even when the caller had permission. After the team is removed, sessions that pointed at it have `activeTeamId` cleared.
