@@ -706,4 +706,54 @@ describe("drizzle-adapter", () => {
 			expect(result).toBeNull();
 		});
 	});
+
+	describe("singular delete fail-closed paths", () => {
+		const adapterFactories = [
+			{
+				relations: "Relations v1",
+				createAdapter: drizzleAdapter,
+			},
+			{
+				relations: "Relations v2",
+				createAdapter: drizzleRelationsV2Adapter,
+			},
+		] as const;
+
+		it.for(adapterFactories)(
+			"does not delete when a $relations table has no id column",
+			async ({ createAdapter }) => {
+				const widget = pgTable("widget", { name: text("name") });
+				const del = vi.fn();
+				const db = {
+					_: { fullSchema: { widget } },
+					delete: del,
+				} as unknown as DB;
+				const adapter = createAdapter(db, {
+					provider: "pg",
+					schema: { widget },
+				})({
+					advanced: { database: { validateSchema: false } },
+					plugins: [
+						{
+							id: "widget-test",
+							schema: {
+								widget: {
+									fields: {
+										name: { type: "string" },
+									},
+								},
+							},
+						},
+					],
+				});
+
+				await adapter.delete({
+					model: "widget",
+					where: [{ field: "name", value: "x" }],
+				});
+
+				expect(del).not.toHaveBeenCalled();
+			},
+		);
+	});
 });

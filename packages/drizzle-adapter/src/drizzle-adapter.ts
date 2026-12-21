@@ -1164,7 +1164,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 					if (!idColumn) {
-						await db.delete(table).where(...clause);
 						return;
 					}
 					if (config.provider === "mysql") {
