@@ -3992,16 +3992,19 @@ describe("concurrent provider token refresh", async () => {
 
 	async function setup(
 		subject: string,
-		overrides: { database?: DatabaseSync } = {},
+		overrides: { database?: DatabaseSync; storeAccountCookie?: boolean } = {},
 	) {
+		const { storeAccountCookie = false, ...databaseOverride } = overrides;
 		const { auth, client, cookieSetter } = await getTestInstance({
 			...authOptions,
-			...overrides,
+			...databaseOverride,
+			account: { storeAccountCookie },
 		});
 		const idToken = await signGoogleIdToken(subject);
 		let liveRefreshToken = "refresh-0";
 		let rotations = 0;
 		let failNext = false;
+		let keepAccessToken = false;
 		const presented: string[] = [];
 		server.use(
 			http.post("https://oauth2.googleapis.com/token", async ({ request }) => {
@@ -4027,7 +4030,7 @@ describe("concurrent provider token refresh", async () => {
 				rotations += 1;
 				liveRefreshToken = `refresh-${rotations}`;
 				return HttpResponse.json({
-					access_token: `access-${rotations}`,
+					access_token: keepAccessToken ? "access-0" : `access-${rotations}`,
 					refresh_token: liveRefreshToken,
 					expires_in: 3600,
 				});
@@ -4072,6 +4075,9 @@ describe("concurrent provider token refresh", async () => {
 			getLiveRefreshToken: () => liveRefreshToken,
 			failNextRefresh: () => {
 				failNext = true;
+			},
+			keepAccessTokenOnRefresh: () => {
+				keepAccessToken = true;
 			},
 		};
 	}
@@ -4228,5 +4234,71 @@ describe("concurrent provider token refresh", async () => {
 		expect(accessTokensOf(results)).toEqual(["access-1", "access-1"]);
 		expect(presented).toEqual(["refresh-0"]);
 		expect(getLiveRefreshToken()).toBe("refresh-1");
+	});
+
+	it("concurrent calls spend the refresh token once when the provider rotates only the refresh token", async () => {
+		const {
+			auth,
+			headers,
+			accountId,
+			presented,
+			readStoredRefreshToken,
+			getLiveRefreshToken,
+			keepAccessTokenOnRefresh,
+		} = await setup("rotate-refresh-token-only");
+		keepAccessTokenOnRefresh();
+
+		const results = await Promise.allSettled(
+			Array.from({ length: 3 }, () =>
+				auth.api.getAccessToken({ headers, body: { accountId } }),
+			),
+		);
+
+		expect(results.map((r) => r.status)).toEqual([
+			"fulfilled",
+			"fulfilled",
+			"fulfilled",
+		]);
+		expect(presented).toEqual(["refresh-0"]);
+		expect(await readStoredRefreshToken()).toBe(getLiveRefreshToken());
+	});
+
+	it("callers waiting on a failed refresh take turns spending the refresh token", async () => {
+		const { auth, headers, accountId, presented, failNextRefresh } =
+			await setup("waiters-after-failed-refresh");
+		failNextRefresh();
+
+		const results = await Promise.allSettled(
+			Array.from({ length: 3 }, () =>
+				auth.api.getAccessToken({ headers, body: { accountId } }),
+			),
+		);
+
+		expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+		expect(accessTokensOf(results).filter(Boolean)).toEqual([
+			"access-1",
+			"access-1",
+		]);
+		expect(presented).toEqual(["refresh-0", "refresh-0"]);
+	});
+
+	it("refreshes instead of returning a stored access token that has expired since the account cookie was written", async () => {
+		const { auth, headers, accountId, presented } = await setup(
+			"stale-account-cookie",
+			{ storeAccountCookie: true },
+		);
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateAccount(accountId, {
+			accessToken: "access-from-another-device",
+			accessTokenExpiresAt: new Date(Date.now() - 60_000),
+		});
+
+		const result = await auth.api.getAccessToken({
+			headers,
+			body: { useAccountCookie: true },
+		});
+
+		expect(result.accessToken).toBe("access-1");
+		expect(presented).toEqual(["refresh-0"]);
 	});
 });
