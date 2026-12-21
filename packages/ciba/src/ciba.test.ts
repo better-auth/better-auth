@@ -2763,3 +2763,133 @@ describe("ciba on scalar list columns", async () => {
 		expect(claims).not.toHaveProperty("amr");
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12691
+ */
+describe("ciba ping deliveryFetch seam", () => {
+	it("inherits oauthProvider.deliveryFetch for ping callbacks without calling globalThis.fetch or preflight DNS", async () => {
+		const providerDeliveryFetch = vi.fn(
+			async () => new Response(null, { status: 204 }),
+		);
+		const globalFetchSpy = vi.spyOn(globalThis, "fetch");
+
+		try {
+			const instance = await getTestInstance({
+				baseURL,
+				plugins: [
+					jwt({ jwt: { issuer: baseURL } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						deliveryFetch: providerDeliveryFetch,
+					}),
+					ciba({
+						resultPage: "/ciba",
+						deliveryModes: ["poll", "ping"],
+						sendNotification,
+					}),
+				],
+			});
+			const { headers: adminHeaders } = await instance.signInWithTestUser();
+			const client = await instance.auth.api.adminCreateOAuthClient({
+				headers: adminHeaders,
+				body: {
+					client_name: "Ping Seam Client",
+					grant_types: [CIBA_GRANT_TYPE],
+					metadata: PING,
+				},
+			});
+			const res = await bcAuthorize(
+				{
+					scope: "openid",
+					login_hint: instance.testUser.email,
+					client_notification_token: "seam-notification-token",
+				},
+				client,
+				instance.customFetchImpl,
+			);
+			expect(res.status).toBe(200);
+			const { requestId, user } = lastNotification!;
+
+			lookupMock.mockClear();
+			globalFetchSpy.mockClear();
+
+			await instance.auth.api.completeCibaRequest({
+				body: { requestId, userId: user.id, decision: "approved" },
+			});
+
+			expect(providerDeliveryFetch).toHaveBeenCalledTimes(1);
+			const [calledUrl, calledInit] = providerDeliveryFetch.mock
+				.calls[0] as unknown as [string, RequestInit];
+			expect(calledUrl).toBe(PING.backchannel_client_notification_endpoint);
+			expect(calledInit.method).toBe("POST");
+			expect(calledInit.redirect).toBe("manual");
+			expect(calledInit.signal).toBeInstanceOf(AbortSignal);
+			expect(JSON.parse(calledInit.body as string)).toEqual({
+				auth_req_id: (res.body as { auth_req_id: string }).auth_req_id,
+			});
+			expect(lookupMock).not.toHaveBeenCalled();
+			expect(globalFetchSpy).not.toHaveBeenCalledWith(
+				PING.backchannel_client_notification_endpoint,
+				expect.anything(),
+			);
+		} finally {
+			globalFetchSpy.mockRestore();
+		}
+	});
+
+	it("allows ciba.deliveryFetch to override oauthProvider.deliveryFetch", async () => {
+		const providerDeliveryFetch = vi.fn(
+			async () => new Response(null, { status: 204 }),
+		);
+		const cibaDeliveryFetch = vi.fn(
+			async () => new Response(null, { status: 204 }),
+		);
+
+		const instance = await getTestInstance({
+			baseURL,
+			plugins: [
+				jwt({ jwt: { issuer: baseURL } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					deliveryFetch: providerDeliveryFetch,
+				}),
+				ciba({
+					resultPage: "/ciba",
+					deliveryModes: ["poll", "ping"],
+					deliveryFetch: cibaDeliveryFetch,
+					sendNotification,
+				}),
+			],
+		});
+		const { headers: adminHeaders } = await instance.signInWithTestUser();
+		const client = await instance.auth.api.adminCreateOAuthClient({
+			headers: adminHeaders,
+			body: {
+				client_name: "Ping Override Client",
+				grant_types: [CIBA_GRANT_TYPE],
+				metadata: PING,
+			},
+		});
+		const res = await bcAuthorize(
+			{
+				scope: "openid",
+				login_hint: instance.testUser.email,
+				client_notification_token: "override-notification-token",
+			},
+			client,
+			instance.customFetchImpl,
+		);
+		expect(res.status).toBe(200);
+		const { requestId, user } = lastNotification!;
+
+		await instance.auth.api.completeCibaRequest({
+			body: { requestId, userId: user.id, decision: "approved" },
+		});
+
+		expect(cibaDeliveryFetch).toHaveBeenCalledTimes(1);
+		expect(providerDeliveryFetch).not.toHaveBeenCalled();
+	});
+});

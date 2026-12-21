@@ -36,7 +36,12 @@ export {
 	toResourceList,
 	validateClientScopes,
 } from "./utils";
-export { getDeliveryTargetRejection } from "./utils/delivery-target";
+export {
+	type DeliverBackchannelPostOptions,
+	type DeliverBackchannelPostResult,
+	deliverBackchannelPost,
+	getDeliveryTargetRejection,
+} from "./utils/delivery-target";
 export {
 	isLocalCapacityRefusal,
 	isTransientAbort,

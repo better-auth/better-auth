@@ -19,7 +19,12 @@ import { compactVerify, createLocalJWKSet, decodeJwt } from "jose";
 import type { OAuthRedirectResult } from "./authorize";
 import { handleRedirect } from "./authorize";
 import { getAcceptedIssuers, getIssuer } from "./issuer";
-import type { OAuthOptions, SchemaClient, Scope } from "./types";
+import type {
+	BackchannelDeliveryFetch,
+	OAuthOptions,
+	SchemaClient,
+	Scope,
+} from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
@@ -28,7 +33,7 @@ import {
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
-import { getDeliveryTargetRejection } from "./utils/delivery-target";
+import { deliverBackchannelPost } from "./utils/delivery-target";
 
 const BACKCHANNEL_LOGOUT_EVENT_URI =
 	"http://schemas.openid.net/event/backchannel-logout";
@@ -42,6 +47,10 @@ const LOGOUT_TOKEN_LIFETIME_SECONDS = 120;
 // Spec §2.5: "the OP SHOULD NOT retransmit", so a single attempt within the
 // window is enough.
 const BACKCHANNEL_DISPATCH_TIMEOUT_MS = 5_000;
+
+// Cap concurrent back-channel logout deliveries per logout so a session with
+// many clients does not self-starve the 16-slot process-wide DNS lookup cap.
+const BACKCHANNEL_DISPATCH_CONCURRENCY = 8;
 
 // OIDC Front-Channel Logout 1.0 gives no normative timeout for the iframe
 // fan-out; 3 seconds keeps a hung RP iframe from stalling the user-facing
@@ -280,6 +289,7 @@ async function applySessionLogoutPlan(
 	ctx: GenericEndpointContext,
 	plan: SessionLogoutPlan,
 	isConfiguredOrigin: (url: string) => boolean,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ): Promise<void> {
 	const revokedAt = new Date();
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
@@ -311,7 +321,12 @@ async function applySessionLogoutPlan(
 	}
 
 	if (plan.backchannelTargets.length > 0) {
-		await deliverBackchannelLogoutTokens(ctx, plan, isConfiguredOrigin);
+		await deliverBackchannelLogoutTokens(
+			ctx,
+			plan,
+			isConfiguredOrigin,
+			deliveryFetch,
+		);
 	}
 }
 
@@ -327,14 +342,14 @@ async function applySessionLogoutPlan(
  * delivery target, fetch error, non-2xx response, signing error, subject
  * resolution error) is logged; none of them can reject the outer promise.
  *
- * Targets run in parallel without a concurrency limit. The fan-out is bounded
- * by the clients holding a token bound to this one session, and each target
- * adds at most one DNS lookup per logout. `dns.lookup` cannot be cancelled, so
- * the deadline stops the wait and not the lookup, but `fetch` resolves the same
- * name the same way, so the check does not add a kind of work the delivery
- * did not already do. A name that fails to resolve skips the POST, so it costs
- * one lookup. A target whose origin the operator configured in
- * `trustedOrigins` skips the lookup.
+ * Targets run with bounded concurrency (`BACKCHANNEL_DISPATCH_CONCURRENCY`)
+ * so a large fan-out does not self-starve the process-wide DNS lookup cap,
+ * while each target adds at most one DNS lookup per logout. `dns.lookup`
+ * cannot be cancelled, so the deadline stops the wait and not the lookup, but
+ * `fetch` resolves the same name the same way, so the check does not add a kind
+ * of work the delivery did not already do. A name that fails to resolve skips
+ * the POST, so it costs one lookup. A target whose origin the operator
+ * configured in `trustedOrigins` skips the lookup.
  *
  * `isConfiguredOrigin` must decide from the list resolved at initialization,
  * never from the sign-out request. A `trustedOrigins` callback and the base URL
@@ -345,6 +360,7 @@ async function deliverBackchannelLogoutTokens(
 	ctx: GenericEndpointContext,
 	plan: SessionLogoutPlan,
 	isConfiguredOrigin: (url: string) => boolean,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ): Promise<void> {
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
@@ -356,69 +372,80 @@ async function deliverBackchannelLogoutTokens(
 		? null
 		: await resolveSigningKey(ctx, jwtPluginOptions);
 
-	await Promise.allSettled(
-		plan.backchannelTargets.map(async ({ client, sub }) => {
-			try {
-				// One deadline covers the target check and the POST, so a slow name
-				// server cannot extend the per-RP ceiling.
-				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
-				// An origin the operator vouches for may resolve to a private address,
-				// as a split-horizon name does. Unlike SSO discovery, the host as
-				// written is still classified.
-				const rejection = await getDeliveryTargetRejection(
-					client.backchannelLogoutUri!,
-					signal,
-					{
+	const targets = plan.backchannelTargets;
+	let nextIndex = 0;
+	const workerCount = Math.min(
+		BACKCHANNEL_DISPATCH_CONCURRENCY,
+		targets.length,
+	);
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (nextIndex < targets.length) {
+				const target = targets[nextIndex++];
+				if (!target) break;
+				const { client, sub } = target;
+				try {
+					// One deadline covers the target check and the POST, so a slow name
+					// server cannot extend the per-RP ceiling.
+					const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
+					// An origin the operator vouches for may resolve to a private address,
+					// as a split-horizon name does. Unlike SSO discovery, the host as
+					// written is still classified.
+					const result = await deliverBackchannelPost({
+						url: client.backchannelLogoutUri!,
+						signal,
 						skipResolution: isConfiguredOrigin(client.backchannelLogoutUri!),
-					},
-				);
-				if (rejection) {
+						deliveryFetch,
+						buildRequest: async () => {
+							const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
+							const token = await signLogoutToken(
+								ctx,
+								jwtPluginOptions,
+								resolvedKey,
+								client.idTokenSignedResponseAlg === "HS256"
+									? undefined
+									: (client.idTokenSignedResponseAlg ?? undefined),
+								{
+									iss: plan.issuer,
+									aud: client.clientId,
+									sub,
+									sid: plan.sessionId,
+									iat,
+									exp,
+									jti,
+								},
+							);
+							return {
+								headers: {
+									"Content-Type": "application/x-www-form-urlencoded",
+									Accept: "application/json",
+								},
+								body: new URLSearchParams({ logout_token: token }),
+							};
+						},
+					});
+					if (result.status === "skipped") {
+						logger.warn(
+							`back-channel logout to client ${client.clientId} skipped: backchannel_logout_uri ${result.reason}`,
+						);
+						continue;
+					}
+					// Spec §2.8: RP MUST return 200; many frameworks normalize empty 200
+					// bodies to 204, which is commonly accepted.
+					if (
+						result.response.status !== 200 &&
+						result.response.status !== 204
+					) {
+						logger.warn(
+							`back-channel logout to client ${client.clientId} returned ${result.response.status}`,
+						);
+					}
+				} catch (error) {
 					logger.warn(
-						`back-channel logout to client ${client.clientId} skipped: backchannel_logout_uri ${rejection}`,
-					);
-					return;
-				}
-				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
-				const token = await signLogoutToken(
-					ctx,
-					jwtPluginOptions,
-					resolvedKey,
-					client.idTokenSignedResponseAlg === "HS256"
-						? undefined
-						: (client.idTokenSignedResponseAlg ?? undefined),
-					{
-						iss: plan.issuer,
-						aud: client.clientId,
-						sub,
-						sid: plan.sessionId,
-						iat,
-						exp,
-						jti,
-					},
-				);
-				const response = await fetch(client.backchannelLogoutUri!, {
-					method: "POST",
-					headers: {
-						"Content-Type": "application/x-www-form-urlencoded",
-						Accept: "application/json",
-					},
-					body: new URLSearchParams({ logout_token: token }),
-					signal,
-					// Not "error": Workers rejects it. The status check refuses 3xx and opaque redirects.
-					redirect: "manual",
-				});
-				// Spec §2.8: RP MUST return 200; many frameworks normalize empty 200
-				// bodies to 204, which is commonly accepted.
-				if (response.status !== 200 && response.status !== 204) {
-					logger.warn(
-						`back-channel logout to client ${client.clientId} returned ${response.status}`,
+						`back-channel logout to client ${client.clientId} failed`,
+						error,
 					);
 				}
-			} catch (error) {
-				logger.warn(
-					`back-channel logout to client ${client.clientId} failed`,
-					error,
-				);
 			}
 		}),
 	);
