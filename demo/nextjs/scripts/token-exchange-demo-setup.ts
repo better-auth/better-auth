@@ -18,6 +18,7 @@ const { getTokenExchangeDemoAPIURL } = await import(
 
 const baseURL = process.env.BETTER_AUTH_URL;
 if (!baseURL) throw new Error("BETTER_AUTH_URL is required");
+const mcpResource = `${baseURL}/api/mcp`;
 
 // adminCreateOAuthClient needs a session; the client is owned by a fresh
 // service user. shortcut: one new user per run, reuse one if runs pile up.
@@ -42,12 +43,20 @@ const client = await auth.api.adminCreateOAuthClient({
 		token_endpoint_auth_method: "client_secret_basic",
 		skip_consent: true,
 		scope: "openid profile email offline_access read:organization",
-		resources: [`${baseURL}/api/mcp`, getTokenExchangeDemoAPIURL()],
+		resources: [mcpResource, getTokenExchangeDemoAPIURL()],
 	},
 });
 if (!client.client_secret) {
 	throw new Error("The token exchange client was created without a secret");
 }
+
+// The MCP server exchanges tokens issued to MCP clients, so the MCP resource
+// must name it as one of its servers.
+await auth.api.adminUpdateOAuthResource({
+	headers: new Headers({ cookie }),
+	params: { identifier: mcpResource },
+	body: { serverClientIds: [client.client_id] },
+});
 
 process.stdout.write(
 	`${JSON.stringify({

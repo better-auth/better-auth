@@ -197,9 +197,10 @@ async function isActive(
  */
 async function createResourceServer(server: TestServer) {
 	const resourceServer = await server.createClient();
-	await server.auth.api.adminLinkClientResource({
-		params: { identifier: resource, client_id: resourceServer.client_id },
+	await server.auth.api.adminUpdateOAuthResource({
 		headers: server.headers,
+		params: { identifier: resource },
+		body: { serverClientIds: [resourceServer.client_id] },
 	});
 	return resourceServer;
 }

@@ -13,6 +13,7 @@ import {
 	getResourceCustomClaims,
 	invalidateResourceCache,
 	isAudienceClaimAllowed,
+	isClientResourceServerForAnyAudience,
 	lookupConfiguredResource,
 	RESOURCE_POLICY_VERSION,
 	resolveResourcePolicy,
@@ -833,5 +834,225 @@ describe("getResource + per-adapter cache", () => {
 
 		expect(fromFirst?.name).toBe("Instance One");
 		expect(fromSecond?.name).toBe("Instance Two");
+	});
+});
+
+describe("isClientResourceServerForAnyAudience", () => {
+	const identifier = "https://api.example.com/served";
+	const cachedResources = new Set([identifier]);
+
+	it("authorizes a configured resource with serverClientIds and no stored row, and rejects a string entry", async () => {
+		const designated = await bootWithResourcesOption({
+			resources: [{ identifier, serverClientIds: ["rs-client"] }],
+			cachedResources,
+		});
+		const other = await bootWithResourcesOption({
+			resources: [identifier],
+			cachedResources,
+		});
+		const designatedCtx = {
+			context: designated.ctx,
+		} as unknown as GenericEndpointContext;
+		const otherCtx = {
+			context: other.ctx,
+		} as unknown as GenericEndpointContext;
+
+		// Neither instance has a stored oauthResource row.
+		expect(
+			await designated.ctx.adapter.findOne({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			}),
+		).toBeNull();
+		expect(
+			await other.ctx.adapter.findOne({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			}),
+		).toBeNull();
+
+		// Populate the cache on the designating provider.
+		const cached = await getResource(
+			designatedCtx,
+			designated.opts,
+			identifier,
+		);
+		expect(cached?.serverClientIds).toEqual(["rs-client"]);
+
+		await expect(
+			isClientResourceServerForAnyAudience(
+				designatedCtx,
+				designated.opts,
+				"rs-client",
+				[identifier],
+			),
+		).resolves.toBe(true);
+		await expect(
+			isClientResourceServerForAnyAudience(otherCtx, other.opts, "rs-client", [
+				identifier,
+			]),
+		).resolves.toBe(false);
+	});
+
+	it("applies a removal from stored serverClientIds immediately while the resource is cached", async () => {
+		const instance = await bootWithResourcesOption({
+			resources: [identifier],
+			cachedResources,
+		});
+		const ctx = instance.ctx;
+		const endpointCtx = { context: ctx } as unknown as GenericEndpointContext;
+		const { headers } = await instance.signInWithTestUser();
+
+		await instance.auth.api.adminUpdateOAuthResource({
+			headers,
+			params: { identifier },
+			body: { serverClientIds: ["rs-client"] },
+		});
+
+		await getResource(endpointCtx, instance.opts, identifier);
+		await expect(
+			isClientResourceServerForAnyAudience(
+				endpointCtx,
+				instance.opts,
+				"rs-client",
+				[identifier],
+			),
+		).resolves.toBe(true);
+
+		// Change the row without invalidating the cache, as another process would.
+		await ctx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+			update: { serverClientIds: [] },
+		});
+		const stale = await getResource(endpointCtx, instance.opts, identifier);
+		expect(stale?.serverClientIds).toEqual(["rs-client"]);
+
+		await expect(
+			isClientResourceServerForAnyAudience(
+				endpointCtx,
+				instance.opts,
+				"rs-client",
+				[identifier],
+			),
+		).resolves.toBe(false);
+	});
+
+	it("overlays config-set serverClientIds over a different stored value", async () => {
+		const instance = await bootWithResourcesOption({
+			resources: [{ identifier, serverClientIds: ["config-rs"] }],
+		});
+		const ctx = instance.ctx;
+		const endpointCtx = { context: ctx } as unknown as GenericEndpointContext;
+
+		// Insert a stored row naming a different server client.
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Stored",
+				allowedScopes: [],
+				serverClientIds: ["stored-rs"],
+				disabled: false,
+				policyVersion: RESOURCE_POLICY_VERSION,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const combined = await getResource(endpointCtx, instance.opts, identifier);
+		expect(combined?.serverClientIds).toEqual(["config-rs"]);
+
+		await expect(
+			isClientResourceServerForAnyAudience(
+				endpointCtx,
+				instance.opts,
+				"config-rs",
+				[identifier],
+			),
+		).resolves.toBe(true);
+		await expect(
+			isClientResourceServerForAnyAudience(
+				endpointCtx,
+				instance.opts,
+				"stored-rs",
+				[identifier],
+			),
+		).resolves.toBe(false);
+	});
+
+	it("denies authorization for an invalid configured resource even with a stored row, and still grants for a removed configManaged row", async () => {
+		const invalidId = "https://api.example.com/invalid-rs";
+		const removedId = "https://api.example.com/removed-rs";
+		const configuredResources: Array<
+			string | { identifier: string; accessTokenFormat?: string }
+		> = [{ identifier: invalidId, accessTokenFormat: "bogus" }, removedId];
+		const instance = await bootWithResourcesOption({
+			resources: configuredResources as OAuthOptions<Scope[]>["resources"],
+		});
+		const ctx = instance.ctx;
+		const endpointCtx = { context: ctx } as unknown as GenericEndpointContext;
+		const { headers } = await instance.signInWithTestUser();
+
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: invalidId,
+				name: "Invalid",
+				allowedScopes: [],
+				serverClientIds: ["rs-client"],
+				disabled: false,
+				policyVersion: RESOURCE_POLICY_VERSION,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await instance.auth.api.adminUpdateOAuthResource({
+			headers,
+			params: { identifier: removedId },
+			body: { serverClientIds: ["rs-client"] },
+		});
+
+		// Remove `removedId` from config; its configManaged row now resolves disabled.
+		configuredResources.splice(1, 1);
+		const removedResource = await getResource(
+			endpointCtx,
+			instance.opts,
+			removedId,
+		);
+		expect(removedResource?.disabled).toBe(true);
+
+		await expect(
+			isClientResourceServerForAnyAudience(
+				endpointCtx,
+				instance.opts,
+				"rs-client",
+				[invalidId],
+			),
+		).resolves.toBe(false);
+		await expect(
+			isClientResourceServerForAnyAudience(
+				endpointCtx,
+				instance.opts,
+				"rs-client",
+				[removedId],
+			),
+		).resolves.toBe(true);
+	});
+
+	it("returns false without a query when there are no audiences", async () => {
+		const instance = await bootWithResourcesOption();
+		const ctx = instance.ctx;
+		const findMany = vi.spyOn(ctx.adapter, "findMany");
+		await expect(
+			isClientResourceServerForAnyAudience(
+				{ context: ctx } as unknown as GenericEndpointContext,
+				instance.opts,
+				"rs-client",
+				[],
+			),
+		).resolves.toBe(false);
+		expect(findMany).not.toHaveBeenCalled();
+		findMany.mockRestore();
 	});
 });
