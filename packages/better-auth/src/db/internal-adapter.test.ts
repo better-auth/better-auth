@@ -19,6 +19,7 @@ import {
 	onTestFinished,
 	vi,
 } from "vitest";
+import { prismaAdapter } from "../adapters/prisma-adapter";
 import { betterAuth } from "../auth/full";
 import { init } from "../context/init";
 import { getTestInstance } from "../test-utils/test-instance";
@@ -2101,9 +2102,6 @@ describe("internal adapter test", async () => {
 			expect(ttl).toBeLessThanOrEqual(300);
 		});
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([
 			{ mode: "database", secondary: false, storeInDatabase: false },
 			{ mode: "secondary storage", secondary: true, storeInDatabase: false },
@@ -2147,9 +2145,6 @@ describe("internal adapter test", async () => {
 			},
 		);
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([{ transaction: false }, { transaction: true }])(
 			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
 			async ({ transaction }) => {
@@ -3003,6 +2998,29 @@ describe("internal adapter test", async () => {
 			await expect(
 				adapter.reserveVerificationValue({
 					identifier: "reserve:secondary-only",
+					value: "jti-secondary",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toThrow(/requires database-backed verification storage/);
+		});
+
+		/**
+		 * Secondary-only verification is omitted from the adapter schema.
+		 * Encoding the reservation id looks that model up on adapters that
+		 * resolve it from the logical schema, so the refuse must run first
+		 * or the documented error is replaced.
+		 */
+		it("fails closed with the documented error when the adapter schema omits secondary-only verification", async () => {
+			const ctx = await init({
+				database: prismaAdapter({ $transaction: vi.fn() } as never, {
+					provider: "sqlite",
+				}),
+				secondaryStorage: createStringSecondaryStorage(new Map()),
+			});
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:schema-omits-verification",
 					value: "jti-secondary",
 					expiresAt: new Date(Date.now() + 60_000),
 				}),

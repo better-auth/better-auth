@@ -8,12 +8,12 @@
     "better-sqlite3": "^13.2.0",
     "drizzle-kit": "^0.31.10",
     "drizzle-orm": "^0.45.2",
-    "mongodb": "^7.1.0",
+    "mongodb": "^7.9.0",
     "mysql2": "^3.24.2",
     "pg": "^8.21.0",
     "postgres": "^3.4.8",
     "tarn": "^3.0.2",
-    "tedious": "^19.2.1"
+    "tedious": "^20.4.4"
   },
   "dependencies": {
     "deepmerge": "^4.3.1",
