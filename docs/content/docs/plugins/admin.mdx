@@ -126,7 +126,7 @@ Allows an admin to list all users in the database.
      */
     searchField?: "email" | "name" = "name"
     /**
-     * The operator to use for the search. Can be `contains`, `starts_with` or `ends_with`. 
+     * The operator to use for the search. Can be `contains`, `starts_with` or `ends_with`. Matches the value as written. 
      */
     searchOperator?: "contains" | "starts_with" | "ends_with" = "contains"
     /**
@@ -163,7 +163,7 @@ Allows an admin to list all users in the database.
 
 #### Query Filtering
 
-The `listUsers` function supports various filter operators including `eq`, `contains`, `starts_with`, and `ends_with`.
+The `listUsers` function supports filter operators including `eq`, `contains`, `starts_with`, and `ends_with`. `contains`, `starts_with`, and `ends_with` match the search or filter value as written.
 
 #### Pagination
 
@@ -453,7 +453,7 @@ By default, there are two roles:
 By default, there are two resources with the following permissions.
 
 **user**:
-`create` `list` `set-role` `ban` `impersonate` `impersonate-admins` `delete` `set-password` `set-email` `get` `update`
+`create` `list` `set-role` `ban` `impersonate` `impersonate-admins` `delete` `set-password` `set-email` `set-phone` `get` `update`
 
 **session**:
 `list` `revoke` `delete`
@@ -841,8 +841,20 @@ admin({
 
 The message to show when a banned user tries to sign in. Defaults to "You have been banned from this application. Please contact support if you believe this is an error."
 
+You can also pass a synchronous or asynchronous function that receives the banned user and returns the message.
+
 ```ts title="auth.ts"
 admin({
   bannedUserMessage: "Custom banned user message",
+});
+```
+
+```ts title="auth.ts"
+admin({
+  bannedUserMessage: (user) => {
+    return user.banReason
+      ? `You have been banned. Reason: ${user.banReason}`
+      : "You have been banned.";
+  },
 });
 ```

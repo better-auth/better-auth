@@ -1,5 +1,67 @@
 # @better-auth/test-utils
 
+## 1.7.31
+
+### Patch Changes
+
+- [#12935](https://github.com/better-auth/better-auth/pull/12935) [`78879e3`](https://github.com/better-auth/better-auth/commit/78879e39c23a93f0923ff1ebd6096425dbb6ab73) Thanks [@bhupendpatil](https://github.com/bhupendpatil)! - `contains`, `starts_with` and `ends_with` filters now match `%`, `_` and `\` literally in the Kysely adapter, the Drizzle adapter, and the Prisma adapter on PostgreSQL and MySQL, instead of treating them as SQL `LIKE` wildcards. For example, an admin user search for `a_b` no longer also matches `axb`. On MSSQL, the Kysely adapter also matches `[` literally.
+
+  The shared adapter test suite now asserts that these operators match LIKE wildcards literally. Prisma on SQLite cannot match them literally, because SQLite has no default LIKE escape character and Prisma cannot add an `ESCAPE` clause.
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+## 1.7.23
+
+## 1.7.22
+
+## 1.7.21
+
+### Patch Changes
+
+- [#12409](https://github.com/better-auth/better-auth/pull/12409) [`9362c0d`](https://github.com/better-auth/better-auth/commit/9362c0d42e7f65a1dbfd6318360cd97ea9dd9d5b) Thanks [@bytaesu](https://github.com/bytaesu)! - The adapter test for `findMany` with multiple operators now creates users from generated data, as the other adapter tests do.
+
+## 1.7.20
+
+## 1.7.19
+
+## 1.7.18
+
+## 1.7.17
+
+## 1.7.16
+
+## 1.7.15
+
+## 1.7.14
+
+## 1.7.13
+
+## 1.7.12
+
+## 1.7.11
+
+## 1.7.10
+
+## 1.7.9
+
+## 1.7.8
+
+## 1.7.7
+
+## 1.7.6
+
 ## 1.7.5
 
 ## 1.7.4

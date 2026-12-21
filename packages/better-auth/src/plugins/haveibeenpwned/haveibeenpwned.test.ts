@@ -1,5 +1,5 @@
 import { createHash } from "@better-auth/utils/hash";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { admin } from "../admin/admin";
 import { adminClient } from "../admin/client";
@@ -90,6 +90,21 @@ describe("have-i-been-pwned", async () => {
 		);
 		expect(result.error).toBeDefined();
 		expect(result.error?.status).toBe(400);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12872
+	 */
+	it("should hash a password outside a request without checking it", async () => {
+		const password = "123456789";
+		await mockBreached(password);
+		onTestFinished(() => {
+			vi.restoreAllMocks();
+		});
+
+		const hash = await ctx.password.hash(password);
+
+		await expect(ctx.password.verify({ hash, password })).resolves.toBe(true);
 	});
 
 	describe("when enabled is false", async () => {
@@ -380,24 +395,23 @@ describe("isPasswordCompromised", () => {
 		});
 	});
 
-	it.each([
-		"",
-		"   ",
-		"invalid",
-	])("should reject an invalid compromise count %#", async (compromiseCount) => {
-		const password = "password";
-		const hash = (
-			await createHash("SHA-1", "hex").digest(password)
-		).toUpperCase();
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			new Response(`${hash.slice(5)}:${compromiseCount}\n`, { status: 200 }),
-		);
+	it.each(["", "   ", "invalid"])(
+		"should reject an invalid compromise count %#",
+		async (compromiseCount) => {
+			const password = "password";
+			const hash = (
+				await createHash("SHA-1", "hex").digest(password)
+			).toUpperCase();
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(`${hash.slice(5)}:${compromiseCount}\n`, { status: 200 }),
+			);
 
-		await expect(isPasswordCompromised(password)).rejects.toMatchObject({
-			status: "INTERNAL_SERVER_ERROR",
-			body: {
-				message: "Failed to check password. Please try again later.",
-			},
-		});
-	});
+			await expect(isPasswordCompromised(password)).rejects.toMatchObject({
+				status: "INTERNAL_SERVER_ERROR",
+				body: {
+					message: "Failed to check password. Please try again later.",
+				},
+			});
+		},
+	);
 });

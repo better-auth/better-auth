@@ -329,6 +329,10 @@ export type Where = {
 	value: string | number | boolean | string[] | number[] | Date | null;
 	field: string;
 	/**
+	 * `"AND"` (the default) or `"OR"`. Every `AND` clause must match. If any
+	 * clause uses `"OR"`, at least one of those must also match. The list
+	 * cannot nest, so `(A AND B) OR C` cannot be expressed.
+	 *
 	 * @default AND
 	 */
 	connector?: ("AND" | "OR") | undefined;
@@ -358,6 +362,10 @@ export type JoinOption = {
  */
 export type JoinConfig = {
 	[model: string]: {
+		/**
+		 * The canonical Better Auth model key.
+		 */
+		modelKey?: string | undefined;
 		/**
 		 * The joining column names.
 		 */
@@ -453,6 +461,12 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 		where: Where[];
 		update: Record<string, any>;
 	}) => Promise<number>;
+	/**
+	 * Delete matching rows.
+	 *
+	 * Empty `where` clauses leave rows unchanged; use `deleteMany` for
+	 * intentional bulk deletes.
+	 */
 	delete: <_T>(data: { model: string; where: Where[] }) => Promise<void>;
 	deleteMany: (data: { model: string; where: Where[] }) => Promise<number>;
 	/**
@@ -505,6 +519,10 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 	/**
 	 * Execute multiple operations in a transaction.
 	 * If the adapter doesn't support transactions, operations will be executed sequentially.
+	 *
+	 * An adapter may run `callback` more than once, for example when MongoDB
+	 * aborts the transaction with a transient error, so work outside the
+	 * database belongs in `queueAfterTransactionHook`.
 	 */
 	transaction: <R>(
 		callback: (trx: DBTransactionAdapter<Options>) => Promise<R>,
@@ -526,33 +544,44 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 
 export type CleanedWhere = Required<Where>;
 
+export type ModelTarget = {
+	/**
+	 * The physical model or table name used by the database adapter.
+	 */
+	model: string;
+	/**
+	 * The canonical Better Auth model key.
+	 */
+	modelKey?: string | undefined;
+};
+
 export interface CustomAdapter {
 	create: <T extends Record<string, any>>({
 		data,
 		model,
 		select,
-	}: {
-		model: string;
+	}: ModelTarget & {
 		data: T;
 		select?: string[] | undefined;
 	}) => Promise<T>;
-	update: <T>(data: {
-		model: string;
-		where: CleanedWhere[];
-		update: T;
-	}) => Promise<T | null>;
-	updateMany: (data: {
-		model: string;
-		where: CleanedWhere[];
-		update: Record<string, any>;
-	}) => Promise<number>;
+	update: <T>(
+		data: ModelTarget & {
+			where: CleanedWhere[];
+			update: T;
+		},
+	) => Promise<T | null>;
+	updateMany: (
+		data: ModelTarget & {
+			where: CleanedWhere[];
+			update: Record<string, any>;
+		},
+	) => Promise<number>;
 	findOne: <T>({
 		model,
 		where,
 		select,
 		join,
-	}: {
-		model: string;
+	}: ModelTarget & {
 		where: CleanedWhere[];
 		select?: string[] | undefined;
 		join?: JoinConfig | undefined;
@@ -565,8 +594,7 @@ export interface CustomAdapter {
 		sortBy,
 		offset,
 		join,
-	}: {
-		model: string;
+	}: ModelTarget & {
 		where?: CleanedWhere[] | undefined;
 		limit: number;
 		select?: string[] | undefined;
@@ -577,15 +605,13 @@ export interface CustomAdapter {
 	delete: ({
 		model,
 		where,
-	}: {
-		model: string;
+	}: ModelTarget & {
 		where: CleanedWhere[];
 	}) => Promise<void>;
 	deleteMany: ({
 		model,
 		where,
-	}: {
-		model: string;
+	}: ModelTarget & {
 		where: CleanedWhere[];
 	}) => Promise<number>;
 	/**
@@ -596,10 +622,11 @@ export interface CustomAdapter {
 	 * strongest race-safety guarantee. Implementations must delete at most
 	 * one matching row.
 	 */
-	consumeOne?: <T>(data: {
-		model: string;
-		where: CleanedWhere[];
-	}) => Promise<T | null>;
+	consumeOne?: <T>(
+		data: ModelTarget & {
+			where: CleanedWhere[];
+		},
+	) => Promise<T | null>;
 	/**
 	 * Optional native atomic guarded counter mutation.
 	 *
@@ -612,17 +639,17 @@ export interface CustomAdapter {
 	 * RETURNING *`) gives one round trip and the strongest race-safety
 	 * guarantee.
 	 */
-	incrementOne?: <T>(data: {
-		model: string;
-		where: CleanedWhere[];
-		increment: Record<string, number>;
-		set?: Record<string, unknown> | undefined;
-	}) => Promise<T | null>;
+	incrementOne?: <T>(
+		data: ModelTarget & {
+			where: CleanedWhere[];
+			increment: Record<string, number>;
+			set?: Record<string, unknown> | undefined;
+		},
+	) => Promise<T | null>;
 	count: ({
 		model,
 		where,
-	}: {
-		model: string;
+	}: ModelTarget & {
 		where?: CleanedWhere[] | undefined;
 	}) => Promise<number>;
 	createSchema?:

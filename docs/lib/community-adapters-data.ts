@@ -264,4 +264,49 @@ export const communityAdapters: CommunityAdapter[] = [
 			avatar: "https://github.com/a77ay.png",
 		},
 	},
+	{
+		name: "better-auth-arcadedb",
+		url: "https://github.com/DevSnap/better-auth-arcadedb",
+		database: "ArcadeDB",
+		databaseUrl: "https://arcadedb.com/",
+		author: {
+			name: "DevSnap",
+			url: "https://github.com/DevSnap",
+			avatar: "https://github.com/DevSnap.png",
+		},
+	},
+	{
+		name: "@typesql/better-auth",
+		url: "https://github.com/ismailkarsli/TypeSQL/tree/main/packages/better-auth",
+		database: "TypeSQL",
+		databaseUrl: "https://typesql.karsli.net/",
+		author: {
+			name: "ismailkarsli",
+			url: "https://github.com/ismailkarsli",
+			avatar: "https://github.com/ismailkarsli.png",
+		},
+	},
+	{
+		name: "better-auth-elasticsearch",
+		url: "https://github.com/cemcevik/better-auth-elasticsearch",
+		database: "Elasticsearch",
+		databaseUrl: "https://www.elastic.co/elasticsearch",
+		author: {
+			name: "cemcevik",
+			url: "https://github.com/cemcevik",
+			avatar: "https://github.com/cemcevik.png",
+		},
+	},
+	{
+		name: "mongozod",
+		url: "https://mongozod.dev/docs/adapters/better-auth",
+		database: "MongoDB",
+		databaseUrl: "https://www.mongodb.com",
+		author: {
+			name: "Tobías D. Serdeiro",
+			url: "https://x.com/tserdeiro",
+			avatar:
+				"https://gravatar.com/avatar/031f50497b8573298c1f8f4177fe4f22a8e71fee624f2a1185efdf1268f89895",
+		},
+	},
 ];

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { docsVersions } from "./docs-versions";
 import { scopeMarkdownLinks } from "./markdown-links";
 
-const version16 = docsVersions[1];
+const version16 = docsVersions[2];
 
 describe("versioned Markdown links", () => {
 	it("scopes unversioned links without duplicating version prefixes", () => {
@@ -24,6 +24,17 @@ describe("versioned Markdown links", () => {
 			),
 		).toBe(
 			'[SCIM][scim]\n\n[scim]: /docs/1.6/plugins/scim\n\n<Card href="/docs/1.6/introduction" />',
+		);
+	});
+
+	it("scopes only the destination when the label and title repeat the URL", () => {
+		expect(
+			scopeMarkdownLinks(
+				'[/docs/plugins/scim](/docs/plugins/scim "See [setup](/docs/plugins/scim)")',
+				version16,
+			),
+		).toBe(
+			'[/docs/plugins/scim](/docs/1.6/plugins/scim "See [setup](/docs/plugins/scim)")',
 		);
 	});
 
