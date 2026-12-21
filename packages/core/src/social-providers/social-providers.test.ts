@@ -735,3 +735,36 @@ describe("getUserInfo timeout fallback", () => {
 		expect(result).toBeNull();
 	});
 });
+
+describe("provider timeout forwarding", () => {
+	it("forwards configured timeout in tiktok validateAuthorizationCode and refreshAccessToken", async () => {
+		mockedBetterFetch.mockImplementation((_url, opts) => {
+			return new Promise((_resolve, reject) => {
+				opts?.signal?.addEventListener("abort", () => {
+					reject(
+						opts.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+					);
+				});
+			}) as never;
+		});
+
+		const provider = tiktok({
+			clientKey: "tt-key",
+			clientSecret: "tt-secret",
+			timeout: 15,
+		});
+
+		await expect(
+			provider.validateAuthorizationCode({
+				code: "code",
+				codeVerifier: "verifier",
+				redirectURI: "https://app.example.com/callback",
+			}),
+		).rejects.toThrow();
+
+		await expect(
+			provider.refreshAccessToken("refresh-token"),
+		).rejects.toThrow();
+		mockedBetterFetch.mockReset();
+	});
+});
