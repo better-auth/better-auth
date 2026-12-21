@@ -317,6 +317,10 @@ Sends a PKCE challenge ([RFC 7636](https://datatracker.ietf.org/doc/html/rfc7636
 
 The stored value that sign-in reads. Registration ignores a value sent here. Instead, it stores `true` when the top-level `overrideUserInfo` or `defaultOverrideUserInfo` is `true`, and `false` otherwise. To change it later, set it here on update.
 
+`preferIdToken` <span className="opacity-70">`boolean`</span>
+
+Reads claims from the validated ID token and skips the UserInfo request when the token response includes an ID token. Falls back to UserInfo when it doesn't. See [Prefer the ID token](/docs/plugins/sso/oidc#prefer-the-id-token). Defaults to `false`.
+
 `mapping` <span className="opacity-70">`object`</span>
 
 Claim names to read. See [Mapping](/docs/plugins/sso/oidc#mapping).

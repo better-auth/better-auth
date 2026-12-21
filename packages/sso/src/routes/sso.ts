@@ -320,6 +320,12 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 														nullable: true,
 														description: "The JWKS endpoint URL",
 													},
+													preferIdToken: {
+														type: "boolean",
+														nullable: true,
+														description:
+															"Prefer the verified ID token over UserInfo when both are available",
+													},
 													mapping: {
 														type: "object",
 														nullable: true,
@@ -583,6 +589,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 						mapping: body.oidcConfig.mapping,
 						scopes: body.oidcConfig.scopes,
 						userInfoEndpoint: body.oidcConfig.userInfoEndpoint,
+						preferIdToken: body.oidcConfig.preferIdToken || false,
 						overrideUserInfo:
 							ctx.body.overrideUserInfo ||
 							options?.defaultOverrideUserInfo ||
@@ -609,6 +616,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 					mapping: body.oidcConfig.mapping,
 					scopes: body.oidcConfig.scopes,
 					userInfoEndpoint: hydratedOIDCConfig.userInfoEndpoint,
+					preferIdToken: body.oidcConfig.preferIdToken || false,
 					overrideUserInfo:
 						ctx.body.overrideUserInfo ||
 						options?.defaultOverrideUserInfo ||
@@ -1630,7 +1638,10 @@ async function handleOIDCCallback(
 		);
 	}
 
-	if (config.userInfoEndpoint) {
+	if (
+		config.userInfoEndpoint &&
+		!(config.preferIdToken && tokenResponse.idToken)
+	) {
 		const userInfoResponse = await fetchOIDCEndpoint<Record<string, unknown>>(
 			"userInfoEndpoint",
 			config.userInfoEndpoint,

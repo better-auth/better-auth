@@ -53,6 +53,23 @@ When the email claim is a list, Better Auth uses the first address. If your IdP 
   SSO users are created with `emailVerified: false`, and `mapping.emailVerified` is read only when the deprecated `trustEmailVerified` option is on. To match existing users by email, [verify the provider's domain](/docs/plugins/sso/domain-verification#enable-domain-verification) or use [`resolveUser`](/docs/plugins/sso/provisioning#resolve-sso-users).
 </Callout>
 
+### Prefer the ID token
+
+Some IdPs, such as Microsoft Entra ID, recommend reading claims from the ID token instead of calling UserInfo. To do that, set `preferIdToken: true`. When the token response includes an ID token, Better Auth validates it and maps claims from it without calling UserInfo, even when discovery stored a `userInfoEndpoint`. When the response has no ID token, Better Auth falls back to UserInfo. The ID token must contain the `mapping.email` claim (default `email`), because Better Auth does not fall back to UserInfo for it. Entra ID omits `email` from ID tokens unless you configure the optional claim, or you can set `mapping.email` to a claim that is present, such as `preferred_username`.
+
+```ts title="register-entra-provider.ts"
+await authClient.sso.register({
+	providerId: "entra",
+	issuer: "https://login.microsoftonline.com/{tenant}/v2.0",
+	domain: "example.com",
+	oidcConfig: {
+		clientId: "client-id",
+		clientSecret: "client-secret",
+		preferIdToken: true,
+	},
+});
+```
+
 ## OIDC discovery
 
 At registration, Better Auth fetches `{issuer}/.well-known/openid-configuration`, or `oidcConfig.discoveryEndpoint` when set ([OIDC Discovery §4](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig)). The document's `issuer` must match the provider's `issuer` ([§4.3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation)). When discovery runs at registration, a missing or malformed document fails registration instead of the first sign-in.
