@@ -166,7 +166,7 @@ export function checkEndpointConflicts(
 			}
 
 			if (hasConflict) {
-				const uniquePlugins = [...new Set(entries.map((e) => e.pluginId))];
+				const conflictingPlugins = new Set<string>();
 				const conflictingMethods: string[] = [];
 
 				for (const [method, plugins] of methodMap.entries()) {
@@ -176,12 +176,15 @@ export function checkEndpointConflicts(
 						(method !== "*" && methodMap.has("*"))
 					) {
 						conflictingMethods.push(method);
+						for (const pluginId of plugins) {
+							conflictingPlugins.add(pluginId);
+						}
 					}
 				}
 
 				conflicts.push({
 					path,
-					plugins: uniquePlugins,
+					plugins: [...conflictingPlugins],
 					conflictingMethods,
 				});
 			}

@@ -563,6 +563,29 @@ describe("checkEndpointConflicts", () => {
 		});
 	});
 
+	it("lists only plugins whose methods conflict", () => {
+		const plugins: BetterAuthPlugin[] = [
+			{
+				id: "first",
+				endpoints: { read: endpoint("/keys", { method: "GET" }, vi.fn()) },
+			},
+			{
+				id: "second",
+				endpoints: { list: endpoint("/keys", { method: "GET" }, vi.fn()) },
+			},
+			{
+				id: "writer",
+				endpoints: { write: endpoint("/keys", { method: "POST" }, vi.fn()) },
+			},
+		];
+
+		checkEndpointConflicts({ plugins }, mockLogger);
+
+		expect(mockLogger.error).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining('"/keys" [GET] used by plugins: first, second\n'),
+		);
+	});
+
 	it("should handle plugins with no endpoints", () => {
 		const plugin1: BetterAuthPlugin = {
 			id: "plugin1",
