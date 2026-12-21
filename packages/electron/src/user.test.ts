@@ -31,6 +31,27 @@ const PNG_HEADER = new Uint8Array([
 	0x49, 0x48, 0x44, 0x52,
 ]);
 
+async function readStreamBytes(
+	stream: ReadableStream<Uint8Array>,
+): Promise<Uint8Array> {
+	const reader = stream.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	while (true) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		chunks.push(value);
+		total += value.byteLength;
+	}
+	const combined = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return combined;
+}
+
 describe("fetchUserImage SSRF and redirect protections", () => {
 	beforeEach(() => {
 		mockNetFetch.mockReset();
@@ -69,6 +90,7 @@ describe("fetchUserImage SSRF and redirect protections", () => {
 			"http://localhost:3000/avatar.png",
 		);
 		expect(result?.mimeType).toBe("image/png");
+		expect(await readStreamBytes(result!.stream)).toEqual(PNG_HEADER);
 		expect(mockNetFetch).toHaveBeenCalledWith(
 			"http://localhost:3000/avatar.png",
 			expect.objectContaining({ redirect: "manual" }),
@@ -85,6 +107,16 @@ describe("fetchUserImage SSRF and redirect protections", () => {
 			"https://evil.example.com/avatar.png",
 			expect.objectContaining({ redirect: "manual" }),
 		);
+	});
+
+	it("rethrows non-redirect net.fetch failures", async () => {
+		mockNetFetch.mockRejectedValueOnce(
+			new TypeError("net::ERR_CONNECTION_REFUSED"),
+		);
+
+		await expect(
+			fetchUserImage(undefined, "https://cdn.example.com/avatar.png"),
+		).rejects.toThrow("ERR_CONNECTION_REFUSED");
 	});
 
 	it.each([301, 302, 303, 307, 308])(
@@ -129,6 +161,7 @@ describe("fetchUserImage SSRF and redirect protections", () => {
 			"https://cdn.example.com/avatar.png",
 		);
 		expect(result?.mimeType).toBe("image/png");
+		expect(await readStreamBytes(result!.stream)).toEqual(PNG_HEADER);
 		expect(mockNetFetch).toHaveBeenCalledWith(
 			"https://cdn.example.com/avatar.png",
 			expect.objectContaining({ redirect: "manual" }),

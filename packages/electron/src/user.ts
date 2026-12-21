@@ -70,8 +70,14 @@ export async function fetchUserImage(
 			headers: { accept },
 			redirect: "manual",
 		});
-	} catch {
-		return null;
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			/ERR_UNSAFE_REDIRECT|redirect/i.test(error.message)
+		) {
+			return null;
+		}
+		throw error;
 	}
 
 	if (
