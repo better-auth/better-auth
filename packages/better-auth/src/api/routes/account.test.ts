@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import type {
 	OAuth2Tokens,
@@ -31,6 +32,7 @@ import {
 	symmetricDecrypt,
 	symmetricEncodeJWT,
 } from "../../crypto";
+import { getMigrations } from "../../db/get-migration";
 import { genericOAuth } from "../../plugins/generic-oauth";
 import type { StateData } from "../../state";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -3950,5 +3952,281 @@ describe("provider getAccountFields", async () => {
 				expect(Object.keys(data).sort()).toEqual(tokenColumns);
 			},
 		);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11561
+ */
+describe("concurrent provider token refresh", async () => {
+	const authOptions = {
+		socialProviders: {
+			google: { clientId: "test", clientSecret: "test", enabled: true },
+		},
+		account: { storeAccountCookie: false },
+	};
+
+	const signGoogleIdToken = (subject: string) => {
+		const now = Math.floor(Date.now() / 1000);
+		return signJWT(
+			{
+				email: `${subject}@test.com`,
+				email_verified: true,
+				name: "First Last",
+				picture: "https://lh3.googleusercontent.com/a-/AOh14GjQ4Z7Vw",
+				exp: now + 3600,
+				sub: subject,
+				iat: now,
+				aud: "test",
+				azp: "test",
+				nbf: now,
+				iss: "test",
+				locale: "en",
+				jti: subject,
+				given_name: "First",
+				family_name: "Last",
+			} satisfies GoogleProfile,
+			DEFAULT_SECRET,
+		);
+	};
+
+	async function setup(
+		subject: string,
+		overrides: { database?: DatabaseSync } = {},
+	) {
+		const { auth, client, cookieSetter } = await getTestInstance({
+			...authOptions,
+			...overrides,
+		});
+		const idToken = await signGoogleIdToken(subject);
+		let liveRefreshToken = "refresh-0";
+		let rotations = 0;
+		let failNext = false;
+		const presented: string[] = [];
+		server.use(
+			http.post("https://oauth2.googleapis.com/token", async ({ request }) => {
+				const params = new URLSearchParams(await request.text());
+				if (params.get("grant_type") !== "refresh_token") {
+					return HttpResponse.json({
+						access_token: "access-0",
+						refresh_token: liveRefreshToken,
+						expires_in: 1,
+						id_token: idToken,
+					});
+				}
+				const presentedToken = params.get("refresh_token") ?? "";
+				presented.push(presentedToken);
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				if (failNext) {
+					failNext = false;
+					return HttpResponse.json({ error: "server_error" }, { status: 500 });
+				}
+				if (presentedToken !== liveRefreshToken) {
+					return HttpResponse.json({ error: "invalid_grant" }, { status: 400 });
+				}
+				rotations += 1;
+				liveRefreshToken = `refresh-${rotations}`;
+				return HttpResponse.json({
+					access_token: `access-${rotations}`,
+					refresh_token: liveRefreshToken,
+					expires_in: 3600,
+				});
+			}),
+		);
+
+		const headers = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/callback",
+			fetchOptions: { onSuccess: cookieSetter(headers) },
+		});
+		const state =
+			signInRes.data && "url" in signInRes.data && signInRes.data.url
+				? new URL(signInRes.data.url).searchParams.get("state") || ""
+				: "";
+		await client.$fetch("/callback/google", {
+			query: { state, code: "test" },
+			headers,
+			method: "GET",
+			onError(context) {
+				cookieSetter(headers)({ response: context.response });
+			},
+		});
+		const accounts = await auth.api.listUserAccounts({ headers });
+		const account = accounts.find((a) => a.providerId === "google");
+		assert(account, "google account should be linked");
+		const ctx = await auth.$context;
+		const readStoredRefreshToken = async () =>
+			(
+				await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [{ field: "id", value: account.id }],
+				})
+			)?.refreshToken;
+		return {
+			auth,
+			headers,
+			accountId: account.id,
+			presented,
+			readStoredRefreshToken,
+			getLiveRefreshToken: () => liveRefreshToken,
+			failNextRefresh: () => {
+				failNext = true;
+			},
+		};
+	}
+
+	const accessTokensOf = (
+		results: PromiseSettledResult<{ accessToken?: string | undefined }>[],
+	) =>
+		results.map((result) =>
+			result.status === "fulfilled" ? result.value.accessToken : undefined,
+		);
+
+	it("concurrent getAccessToken calls on an expired token all get a token and spend the refresh token once", async () => {
+		const {
+			auth,
+			headers,
+			accountId,
+			presented,
+			readStoredRefreshToken,
+			getLiveRefreshToken,
+		} = await setup("concurrent-get-access-token");
+
+		const results = await Promise.allSettled(
+			Array.from({ length: 3 }, () =>
+				auth.api.getAccessToken({ headers, body: { accountId } }),
+			),
+		);
+
+		expect(results.map((r) => r.status)).toEqual([
+			"fulfilled",
+			"fulfilled",
+			"fulfilled",
+		]);
+		expect(accessTokensOf(results)).toEqual([
+			"access-1",
+			"access-1",
+			"access-1",
+		]);
+		expect(presented).toEqual(["refresh-0"]);
+		expect(await readStoredRefreshToken()).toBe(getLiveRefreshToken());
+	});
+
+	it("concurrent refreshToken calls all succeed and spend the refresh token once", async () => {
+		const {
+			auth,
+			headers,
+			accountId,
+			presented,
+			readStoredRefreshToken,
+			getLiveRefreshToken,
+		} = await setup("concurrent-refresh-token");
+
+		const results = await Promise.allSettled(
+			Array.from({ length: 3 }, () =>
+				auth.api.refreshToken({ headers, body: { accountId } }),
+			),
+		);
+
+		expect(results.map((r) => r.status)).toEqual([
+			"fulfilled",
+			"fulfilled",
+			"fulfilled",
+		]);
+		expect(accessTokensOf(results)).toEqual([
+			"access-1",
+			"access-1",
+			"access-1",
+		]);
+		expect(presented).toEqual(["refresh-0"]);
+		expect(await readStoredRefreshToken()).toBe(getLiveRefreshToken());
+	});
+
+	it("concurrent getAccessToken calls through two auth instances on one database spend the refresh token once", async () => {
+		const database = new DatabaseSync(":memory:");
+		await (await getMigrations({ database })).runMigrations();
+		const {
+			auth,
+			headers,
+			accountId,
+			presented,
+			readStoredRefreshToken,
+			getLiveRefreshToken,
+		} = await setup("two-instances", { database });
+		const { auth: otherAuth } = await getTestInstance(
+			{ ...authOptions, database },
+			{ disableTestUser: true },
+		);
+
+		const results = await Promise.allSettled([
+			auth.api.getAccessToken({ headers, body: { accountId } }),
+			otherAuth.api.getAccessToken({ headers, body: { accountId } }),
+		]);
+
+		expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+		expect(accessTokensOf(results)).toEqual(["access-1", "access-1"]);
+		expect(presented).toEqual(["refresh-0"]);
+		expect(await readStoredRefreshToken()).toBe(getLiveRefreshToken());
+	});
+
+	it("a failed refresh leaves the refresh token spendable by the next call", async () => {
+		const {
+			auth,
+			headers,
+			accountId,
+			presented,
+			readStoredRefreshToken,
+			getLiveRefreshToken,
+			failNextRefresh,
+		} = await setup("failed-refresh");
+		const ctx = await auth.$context;
+		const verificationsBefore = await ctx.adapter.findMany({
+			model: "verification",
+		});
+
+		failNextRefresh();
+		await expect(
+			auth.api.getAccessToken({ headers, body: { accountId } }),
+		).rejects.toMatchObject({ body: { code: "FAILED_TO_GET_ACCESS_TOKEN" } });
+		expect(await ctx.adapter.findMany({ model: "verification" })).toEqual(
+			verificationsBefore,
+		);
+
+		const retried = await auth.api.getAccessToken({
+			headers,
+			body: { accountId },
+		});
+
+		expect(retried.accessToken).toBe("access-1");
+		expect(presented).toEqual(["refresh-0", "refresh-0"]);
+		expect(await readStoredRefreshToken()).toBe(getLiveRefreshToken());
+	});
+
+	it("a call that read the account before another call's refresh does not spend the rotated refresh token", async () => {
+		const { auth, headers, accountId, presented, getLiveRefreshToken } =
+			await setup("stale-snapshot-refresh");
+		const ctx = await auth.$context;
+		const reserve = ctx.internalAdapter.reserveVerificationValue;
+		let firstFinished: Promise<unknown> = Promise.resolve();
+		let reservations = 0;
+		ctx.internalAdapter.reserveVerificationValue = async (data) => {
+			reservations += 1;
+			if (reservations === 2) await firstFinished;
+			return reserve(data);
+		};
+
+		const calls = Array.from({ length: 2 }, () =>
+			auth.api.getAccessToken({ headers, body: { accountId } }),
+		);
+		firstFinished = Promise.race(calls.map((call) => call.catch(() => {})));
+		const results = await Promise.allSettled(calls);
+		ctx.internalAdapter.reserveVerificationValue = reserve;
+
+		expect(reservations).toBe(2);
+		expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+		expect(accessTokensOf(results)).toEqual(["access-1", "access-1"]);
+		expect(presented).toEqual(["refresh-0"]);
+		expect(getLiveRefreshToken()).toBe("refresh-1");
 	});
 });
