@@ -238,19 +238,82 @@ describe("instrumentation", () => {
 		expect(span.attributes["http.response.status_code"]).toBe(302);
 	});
 
-	it("still records error status for non-redirect APIErrors", async () => {
-		const apiError = Object.assign(new Error("Not Found"), {
+	/**
+	 * @see https://opentelemetry.io/docs/specs/semconv/http/http-spans/#status
+	 */
+	describe("refused requests (4xx APIErrors)", () => {
+		it.each([400, 401, 404, 429, 499])(
+			"leaves the status unset for %i (sync)",
+			async (statusCode) => {
+				const name = `test.apierror.${statusCode}.sync`;
+				const apiError = Object.assign(new Error("Refused"), {
+					name: "APIError",
+					statusCode,
+				});
+
+				expect(() =>
+					withSpan(name, {}, () => {
+						throw apiError;
+					}),
+				).toThrow(apiError);
+
+				const span = await waitForSpan((s) => s.name === name);
+				expect(span.status.code).toBe(0); // SpanStatusCode.UNSET
+				expect(span.attributes["http.response.status_code"]).toBe(statusCode);
+				expect(span.events).toEqual([]);
+			},
+		);
+
+		it("leaves the status unset for 401 (async)", async () => {
+			const apiError = Object.assign(new Error("Unauthorized"), {
+				name: "APIError",
+				statusCode: 401,
+			});
+
+			await expect(
+				withSpan("test.apierror.401.async", {}, async () => {
+					throw apiError;
+				}),
+			).rejects.toBe(apiError);
+
+			const span = await waitForSpan(
+				(s) => s.name === "test.apierror.401.async",
+			);
+			expect(span.status.code).toBe(0); // SpanStatusCode.UNSET
+			expect(span.attributes["http.response.status_code"]).toBe(401);
+			expect(span.events).toEqual([]);
+		});
+	});
+
+	it("still records error status for 5xx APIErrors", async () => {
+		const apiError = Object.assign(new Error("Internal Server Error"), {
 			name: "APIError",
-			statusCode: 404,
+			statusCode: 500,
 		});
 
 		expect(() =>
-			withSpan("test.apierror.404", {}, () => {
+			withSpan("test.apierror.500", {}, () => {
 				throw apiError;
 			}),
-		).toThrow();
+		).toThrow(apiError);
 
-		const span = await waitForSpan((s) => s.name === "test.apierror.404");
+		const span = await waitForSpan((s) => s.name === "test.apierror.500");
+		expect(span.status.code).toBe(2); // SpanStatusCode.ERROR
+		expect(span.events.map((e) => e.name)).toEqual(["exception"]);
+	});
+
+	it("still records error status for a non-APIError with a 4xx statusCode", async () => {
+		const upstreamError = Object.assign(new Error("Upstream refused"), {
+			statusCode: 401,
+		});
+
+		expect(() =>
+			withSpan("test.other.401", {}, () => {
+				throw upstreamError;
+			}),
+		).toThrow(upstreamError);
+
+		const span = await waitForSpan((s) => s.name === "test.other.401");
 		expect(span.status.code).toBe(2); // SpanStatusCode.ERROR
 	});
 

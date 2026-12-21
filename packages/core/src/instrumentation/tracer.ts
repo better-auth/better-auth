@@ -8,32 +8,41 @@ const INSTRUMENTATION_SCOPE = "better-auth";
 const INSTRUMENTATION_VERSION = import.meta.env?.BETTER_AUTH_VERSION ?? "1.0.0";
 
 /**
- * Better-auth uses `throw ctx.redirect(url)` for flow control (e.g. OAuth
- * callbacks). These are APIErrors with 3xx status codes and should not be
- * recorded as span errors.
+ * Returns the HTTP status code of an APIError, or `undefined` for any other
+ * thrown value.
  */
-function isRedirectError(err: unknown): boolean {
+function getAPIErrorStatusCode(err: unknown): number | undefined {
 	if (
 		err != null &&
 		typeof err === "object" &&
 		"name" in err &&
-		(err as { name: string }).name === "APIError" &&
-		"statusCode" in err
+		err.name === "APIError" &&
+		"statusCode" in err &&
+		typeof err.statusCode === "number"
 	) {
-		const status = (err as { statusCode: number }).statusCode;
-		return status >= 300 && status < 400;
+		return err.statusCode;
 	}
-	return false;
+	return undefined;
 }
 
+/**
+ * Better Auth throws APIErrors for flow control, so a thrown APIError is not
+ * always a failure:
+ *
+ * - 3xx: `throw ctx.redirect(url)` (e.g. OAuth callbacks).
+ * - 4xx: the request was refused (e.g. an expired token). The span status stays
+ *   unset, as OpenTelemetry requires for 4xx responses on server spans.
+ *
+ * @see https://opentelemetry.io/docs/specs/semconv/http/http-spans/#status
+ */
 function endSpanWithError(span: Span, err: unknown) {
 	const { SpanStatusCode } = getOpenTelemetryAPI();
-	if (isRedirectError(err)) {
-		span.setAttribute(
-			ATTR_HTTP_RESPONSE_STATUS_CODE,
-			(err as { statusCode: number }).statusCode,
-		);
-		span.setStatus({ code: SpanStatusCode.OK });
+	const statusCode = getAPIErrorStatusCode(err);
+	if (statusCode !== undefined && statusCode >= 300 && statusCode < 500) {
+		span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, statusCode);
+		if (statusCode < 400) {
+			span.setStatus({ code: SpanStatusCode.OK });
+		}
 	} else {
 		span.recordException(err as Error);
 		span.setStatus({

@@ -43,6 +43,13 @@ async function createTestInstance(options: BetterAuthOptions = {}) {
 				},
 				async () => ({ ok: true as const }),
 			),
+			unexpectedError: createAuthEndpoint(
+				"/unexpected-error",
+				{ method: "GET" },
+				async () => {
+					throw new Error("Unexpected failure");
+				},
+			),
 		},
 		middlewares: [
 			{
@@ -262,5 +269,47 @@ describe("endpoints instrumentation", () => {
 			(s) => s.name === "GET /route-with-params/:slug",
 		);
 		expect(span.attributes[ATTR_HTTP_ROUTE]).toBe("/route-with-params/:slug");
+	});
+
+	/**
+	 * @see https://opentelemetry.io/docs/specs/semconv/http/http-spans/#status
+	 */
+	describe("span status of failed requests", () => {
+		it.each([
+			{ reason: "no session", path: "/list-sessions", status: 401 },
+			{
+				reason: "an invalid body",
+				path: "/sign-in/email",
+				body: { email: 1 },
+				status: 400,
+			},
+		])(
+			"leaves the handler span unset for a request with $reason ($status)",
+			async ({ path, body, status }) => {
+				const instance = await createTestInstance();
+				const response = await instance.client.$fetch(path, {
+					method: body ? "POST" : "GET",
+					body,
+				});
+				expect(response.error?.status).toBe(status);
+
+				const span = await waitForSpan((s) => s.name === `handler ${path}`);
+				expect(span.status.code).toBe(0); // SpanStatusCode.UNSET
+				expect(span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]).toBe(status);
+				expect(span.events).toEqual([]);
+			},
+		);
+
+		it("marks the handler span as an error for an unexpected exception", async () => {
+			const instance = await createTestInstance();
+			const response = await instance.client.$fetch("/unexpected-error");
+			expect(response.error?.status).toBe(500);
+
+			const span = await waitForSpan(
+				(s) => s.name === "handler /unexpected-error",
+			);
+			expect(span.status.code).toBe(2); // SpanStatusCode.ERROR
+			expect(span.events.map((e) => e.name)).toEqual(["exception"]);
+		});
 	});
 });
