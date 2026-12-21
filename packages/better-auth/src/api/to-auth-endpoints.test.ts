@@ -1985,7 +1985,11 @@ describe("before hook APIError routed through after hooks", () => {
 					before: createAuthMiddleware(async (c) => {
 						if (c.path === "/get-session") {
 							c.setCookie("from_before", "1");
-							throw c.redirect("/login");
+							throw c.error(
+								"FORBIDDEN",
+								{ message: "blocked" },
+								new Headers({ "x-policy": "before" }),
+							);
 						}
 					}),
 					after: createAuthMiddleware(async (c) => {
@@ -1996,7 +2000,7 @@ describe("before hook APIError routed through after hooks", () => {
 						) {
 							return;
 						}
-						returned.headers.set("location", "/login?next=%2Fdashboard");
+						returned.headers.set("x-policy", "after");
 						returned.headers.append("set-cookie", "from_after=2");
 						throw returned;
 					}),
@@ -2006,8 +2010,9 @@ describe("before hook APIError routed through after hooks", () => {
 			const res = await auth.handler(
 				new Request("http://localhost:3000/api/auth/get-session"),
 			);
-			expect(res.status).toBe(302);
-			expect(res.headers.get("location")).toBe("/login?next=%2Fdashboard");
+			expect(res.status).toBe(403);
+			expect(await res.json()).toMatchObject({ message: "blocked" });
+			expect(res.headers.get("x-policy")).toBe("after");
 			expect(res.headers.getSetCookie()).toEqual([
 				"from_before=1",
 				"from_after=2",

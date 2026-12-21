@@ -614,7 +614,8 @@ export async function dispatchAuthEndpoint(
 				}
 				result.headers = after.headers ?? result.headers;
 				if (beforeError && isAPIError(result.response)) {
-					// An after hook may replace a before-hook error with another one.
+					// An after hook may replace a before-hook error with another one. A
+					// non-error value keeps the error's status, as for handler errors.
 					result.status = result.response.statusCode;
 				}
 
