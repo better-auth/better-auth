@@ -55,8 +55,12 @@ import {
 } from "./routes";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
+function isRoutable(endpoint: Endpoint) {
+	return !!endpoint.path && !endpoint.options?.metadata?.SERVER_ONLY;
+}
+
 function httpRoute(endpoint: Endpoint) {
-	if (!endpoint.path || endpoint.options?.metadata?.SERVER_ONLY) return;
+	if (!isRoutable(endpoint)) return;
 	const methods = [endpoint.options?.method].flat().sort();
 	return `${methods} ${endpoint.path}`;
 }
@@ -107,7 +111,7 @@ export function checkEndpointConflicts(
 	}
 
 	for (const [key, { pluginId, endpoint }] of endpoints) {
-		if (endpoint && "path" in endpoint && typeof endpoint.path === "string") {
+		if (isRoutable(endpoint)) {
 			const path = endpoint.path;
 			let methods: string[] = [];
 			if (endpoint.options && "method" in endpoint.options) {

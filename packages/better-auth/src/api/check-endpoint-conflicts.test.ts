@@ -534,6 +534,33 @@ describe("checkEndpointConflicts", () => {
 
 			expect(mockLogger.warn).not.toHaveBeenCalled();
 		});
+
+		it("does not report a conflict for a server-only endpoint on the same path", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{ id: "first", endpoints: { read: get("/old") } },
+				{
+					id: "second",
+					endpoints: {
+						read: createAuthEndpoint(
+							"/old",
+							{
+								method: "GET",
+								metadata: {
+									SERVER_ONLY: true,
+								},
+							},
+							vi.fn(),
+						),
+					},
+				},
+				{ id: "third", endpoints: { list: get("/old") } },
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).toHaveBeenCalledOnce();
+			expect(mockLogger.error).not.toHaveBeenCalled();
+		});
 	});
 
 	it("should handle plugins with no endpoints", () => {
