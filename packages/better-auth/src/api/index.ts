@@ -61,7 +61,7 @@ function isRoutable(endpoint: Endpoint) {
 
 function httpRoute(endpoint: Endpoint) {
 	if (!isRoutable(endpoint)) return;
-	const methods = [endpoint.options?.method].flat().sort();
+	const methods = [...new Set([endpoint.options?.method].flat())].sort();
 	return `${methods} ${endpoint.path}`;
 }
 

@@ -473,7 +473,7 @@ describe("checkEndpointConflicts", () => {
 			expect(mockLogger.error).not.toHaveBeenCalled();
 		});
 
-		it("ignores the order of methods when comparing routes", () => {
+		it("ignores the order and duplicates of methods when comparing routes", () => {
 			const plugins: BetterAuthPlugin[] = [
 				{
 					id: "first",
@@ -484,7 +484,11 @@ describe("checkEndpointConflicts", () => {
 				{
 					id: "second",
 					endpoints: {
-						keys: endpoint("/keys", { method: ["POST", "GET"] }, vi.fn()),
+						keys: endpoint(
+							"/keys",
+							{ method: ["POST", "GET", "GET"] },
+							vi.fn(),
+						),
 					},
 				},
 			];
