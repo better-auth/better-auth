@@ -417,6 +417,13 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 		 */
 		forceAllowId?: boolean | undefined;
 	}) => Promise<R>;
+	/**
+	 * Find at most one row matching the where clause.
+	 *
+	 * Returns that row, or `null` when none matched. If several rows match a
+	 * non-unique predicate, which one is returned is unspecified. Use
+	 * `findMany` when the caller needs every match.
+	 */
 	findOne: <T>(data: {
 		model: string;
 		where: Where[];
@@ -462,10 +469,12 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 		update: Record<string, any>;
 	}) => Promise<number>;
 	/**
-	 * Delete matching rows.
+	 * Delete at most one row matching the where clause.
 	 *
 	 * Empty `where` clauses leave rows unchanged; use `deleteMany` for
-	 * intentional bulk deletes.
+	 * intentional bulk deletes. If several rows match a non-unique predicate,
+	 * which one is deleted is unspecified. Use `consumeOne` for a race-safe
+	 * single-row delete that returns the row.
 	 */
 	delete: <_T>(data: { model: string; where: Where[] }) => Promise<void>;
 	deleteMany: (data: { model: string; where: Where[] }) => Promise<number>;

@@ -314,11 +314,15 @@ export function getWithHooks(
 
 		const shouldRunAdapterDelete =
 			!customDeleteFn || customDeleteFn.executeMainFn;
+		const id = entityToDelete?.id;
 		const deleted =
 			shouldRunAdapterDelete && entityToDelete
 				? await (await getCurrentAdapter(adapter)).delete({
 						model,
-						where,
+						where:
+							id !== undefined && id !== null
+								? [{ field: "id", value: id }]
+								: where,
 					})
 				: customDeleted;
 

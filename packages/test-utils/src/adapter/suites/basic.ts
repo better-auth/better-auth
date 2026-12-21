@@ -2353,6 +2353,110 @@ export const getNormalTestSuiteTests = (
 				expect(result).not.toBeNull();
 			}
 		},
+		/**
+		 * `findOne`, `update`, and `delete` are single-row even when `where` is
+		 * not unique. Order among matches is unspecified.
+		 */
+		"findOne - should return one row when multiple rows share a non-unique field":
+			async () => {
+				const identifier = `shared-findone-${crypto.randomUUID()}`;
+				const first = await adapter.create<Verification>({
+					model: "verification",
+					data: {
+						...(await generate("verification")),
+						identifier,
+						value: "first",
+					},
+					forceAllowId: true,
+				});
+				const second = await adapter.create<Verification>({
+					model: "verification",
+					data: {
+						...(await generate("verification")),
+						identifier,
+						value: "second",
+					},
+					forceAllowId: true,
+				});
+				const result = await adapter.findOne<Verification>({
+					model: "verification",
+					where: [{ field: "identifier", value: identifier }],
+				});
+				expect(result).not.toBeNull();
+				expect([first.id, second.id]).toContain(result!.id);
+				expect(result!.identifier).toBe(identifier);
+			},
+		"update - should mutate exactly one row when multiple rows share a non-unique field":
+			async () => {
+				const identifier = `shared-update-${crypto.randomUUID()}`;
+				const first = await adapter.create<Verification>({
+					model: "verification",
+					data: {
+						...(await generate("verification")),
+						identifier,
+						value: "first",
+					},
+					forceAllowId: true,
+				});
+				const second = await adapter.create<Verification>({
+					model: "verification",
+					data: {
+						...(await generate("verification")),
+						identifier,
+						value: "second",
+					},
+					forceAllowId: true,
+				});
+				const updated = await adapter.update<Verification>({
+					model: "verification",
+					where: [{ field: "identifier", value: identifier }],
+					update: { value: "updated-one" },
+				});
+				expect(updated).not.toBeNull();
+				expect(updated!.value).toBe("updated-one");
+				expect([first.id, second.id]).toContain(updated!.id);
+				const rows = await adapter.findMany<Verification>({
+					model: "verification",
+					where: [{ field: "identifier", value: identifier }],
+				});
+				expect(rows).toHaveLength(2);
+				const changed = rows.filter((row) => row.value === "updated-one");
+				const unchanged = rows.filter((row) => row.value !== "updated-one");
+				expect(changed).toHaveLength(1);
+				expect(unchanged).toHaveLength(1);
+				expect(changed[0]!.id).toBe(updated!.id);
+			},
+		"delete - should remove exactly one row when multiple rows share a non-unique field":
+			async () => {
+				const identifier = `shared-delete-${crypto.randomUUID()}`;
+				await adapter.create<Verification>({
+					model: "verification",
+					data: {
+						...(await generate("verification")),
+						identifier,
+						value: "first",
+					},
+					forceAllowId: true,
+				});
+				await adapter.create<Verification>({
+					model: "verification",
+					data: {
+						...(await generate("verification")),
+						identifier,
+						value: "second",
+					},
+					forceAllowId: true,
+				});
+				await adapter.delete({
+					model: "verification",
+					where: [{ field: "identifier", value: identifier }],
+				});
+				const remaining = await adapter.findMany<Verification>({
+					model: "verification",
+					where: [{ field: "identifier", value: identifier }],
+				});
+				expect(remaining).toHaveLength(1);
+			},
 		"deleteMany - should delete many models": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
 			await adapter.deleteMany({

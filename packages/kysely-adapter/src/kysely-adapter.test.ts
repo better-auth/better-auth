@@ -238,4 +238,113 @@ describe("kysely-adapter", () => {
 			expect(parameters).toEqual([[{ done: true }, 1, 2, 3, 4]]);
 		});
 	});
+
+	describe("findOne, update, and delete with a non-unique where", () => {
+		interface WidgetsTable {
+			id: string;
+			name: string;
+			status: string;
+		}
+
+		async function setup() {
+			const sqlite = new DatabaseSync(":memory:");
+			sqlite
+				.prepare(
+					"CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT, status TEXT)",
+				)
+				.run();
+			const executedSql: string[] = [];
+			const db = new Kysely<{ widgets: WidgetsTable }>({
+				dialect: new NodeSqliteDialect({ database: sqlite }),
+				log(event) {
+					if (event.level === "query") {
+						executedSql.push(event.query.sql);
+					}
+				},
+			});
+			const adapter = kyselyAdapter(db, { type: "sqlite" })({
+				plugins: [
+					{
+						id: "widgets-test",
+						schema: {
+							widgets: {
+								fields: {
+									name: { type: "string" },
+									status: { type: "string" },
+								},
+							},
+						},
+					},
+				],
+			});
+			await db
+				.insertInto("widgets")
+				.values([
+					{ id: "a", name: "shared", status: "open" },
+					{ id: "b", name: "shared", status: "open" },
+				])
+				.execute();
+			return { db, adapter, executedSql };
+		}
+
+		it("findOne limits the primary subquery to one row", async () => {
+			const { db, adapter, executedSql } = await setup();
+			try {
+				const result = await adapter.findOne<WidgetsTable>({
+					model: "widgets",
+					where: [{ field: "name", value: "shared" }],
+				});
+				expect(result).not.toBeNull();
+				expect(["a", "b"]).toContain(result!.id);
+				expect(
+					executedSql.some(
+						(sql) =>
+							sql.toLowerCase().includes("limit") ||
+							sql.toLowerCase().includes("top"),
+					),
+				).toBe(true);
+			} finally {
+				await db.destroy();
+			}
+		});
+
+		it("update mutates exactly one matching row", async () => {
+			const { db, adapter } = await setup();
+			try {
+				const result = await adapter.update<WidgetsTable>({
+					model: "widgets",
+					where: [{ field: "name", value: "shared" }],
+					update: { status: "claimed" },
+				});
+				expect(result?.status).toBe("claimed");
+				const rows = await db
+					.selectFrom("widgets")
+					.selectAll()
+					.where("name", "=", "shared")
+					.execute();
+				expect(rows.filter((row) => row.status === "claimed")).toHaveLength(1);
+				expect(rows.filter((row) => row.status === "open")).toHaveLength(1);
+			} finally {
+				await db.destroy();
+			}
+		});
+
+		it("delete removes exactly one matching row", async () => {
+			const { db, adapter } = await setup();
+			try {
+				await adapter.delete({
+					model: "widgets",
+					where: [{ field: "name", value: "shared" }],
+				});
+				const remaining = await db
+					.selectFrom("widgets")
+					.selectAll()
+					.where("name", "=", "shared")
+					.execute();
+				expect(remaining).toHaveLength(1);
+			} finally {
+				await db.destroy();
+			}
+		});
+	});
 });

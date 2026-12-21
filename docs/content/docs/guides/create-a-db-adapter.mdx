@@ -195,7 +195,7 @@ parameters:
 * `where`: The `where` clause to update the record by.
 * `update`: The data to update the record with.
 
-**Returns** `Promise<T | null>`: the updated row, or `null` if no row matched. With multiple `where` clauses, some adapters cannot return it.
+**Returns** `Promise<T | null>`: the updated row, or `null` if no row matched. Implementations must update at most one matching row. With multiple `where` clauses, some adapters cannot return it.
 
 ```ts title="Example"
 update: async ({ model, where, update }) => {
@@ -236,7 +236,7 @@ parameters:
 * `model`: The model/table name that the record will be deleted from.
 * `where`: The `where` clause to delete the record by.
 
-**Returns** `Promise<void>`: nothing.
+**Returns** `Promise<void>`: nothing. Implementations must delete at most one matching row.
 
 ```ts title="Example"
 delete: async ({ model, where }) => {
@@ -332,7 +332,7 @@ parameters:
 * `select`: The `select` clause to return.
 * `join`: Optional join configuration to fetch related records in a single query.
 
-**Returns** `Promise<T | null>`: the matching record, or `null` if none was found.
+**Returns** `Promise<T | null>`: the matching record, or `null` if none was found. Implementations must return at most one matching row.
 
 ```ts title="Example"
 findOne: async ({ model, where, select, join }) => {

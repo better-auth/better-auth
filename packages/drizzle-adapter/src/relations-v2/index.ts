@@ -805,7 +805,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 								: undefined,
 						)
 						.from(table)
-						.where(...clause);
+						.where(...clause)
+						.limit(1);
 
 					const res = await query;
 
@@ -963,19 +964,60 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					return res[0].count;
 				},
 				async update({ model, modelKey = model, where, update: values }) {
+					if (where.length === 0) {
+						return null;
+					}
 					const table = getSchema(model);
 					const clause = convertWhereClause(where, model, modelKey);
-					const builder = db
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					const idColumn = table[idField];
+					if (!idColumn) {
+						return null;
+					}
+
+					if (config.provider === "mysql") {
+						const updateInTransaction = async (tx: DB) => {
+							const rows = await tx
+								.select()
+								.from(table)
+								.where(...clause)
+								.for("update")
+								.limit(1);
+							const target = rows[0];
+							if (!target) return null;
+							const targetId = target[idField] ?? (target as any).id;
+							if (targetId === undefined || targetId === null) {
+								return null;
+							}
+							await tx
+								.update(table)
+								.set(values)
+								.where(and(...clause, eq(idColumn, targetId)))
+								.execute();
+							const updated = await tx
+								.select()
+								.from(table)
+								.where(eq(idColumn, targetId))
+								.limit(1)
+								.execute();
+							return (updated[0] as any) ?? null;
+						};
+						return inTransaction
+							? updateInTransaction(db)
+							: db.transaction(updateInTransaction);
+					}
+
+					const targetIds = db
+						.select({ id: idColumn })
+						.from(table)
+						.where(...clause)
+						.limit(1);
+					const updated = await db
 						.update(table)
 						.set(values)
-						.where(...clause);
-					return await withReturning(
-						model,
-						modelKey,
-						builder,
-						values as any,
-						where,
-					);
+						.where(and(...clause, inArray(idColumn, targetIds)))
+						.returning();
+					return (updated[0] as any) ?? null;
 				},
 				async updateMany({ model, modelKey = model, where, update: values }) {
 					const table = getSchema(model);
@@ -990,8 +1032,45 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				async delete({ model, modelKey = model, where }) {
 					const table = getSchema(model);
 					const clause = convertWhereClause(where, model, modelKey);
-					const builder = db.delete(table).where(...clause);
-					return await builder;
+					if (where.length === 0) {
+						await db.delete(table).where(...clause);
+						return;
+					}
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					const idColumn = table[idField];
+					if (!idColumn) {
+						await db.delete(table).where(...clause);
+						return;
+					}
+					if (config.provider === "mysql") {
+						const deleteInTransaction = async (tx: DB) => {
+							const rows = await tx
+								.select()
+								.from(table)
+								.where(...clause)
+								.for("update")
+								.limit(1);
+							const target = rows[0];
+							if (!target) return;
+							const targetId = target[idField] ?? (target as any).id;
+							if (targetId === undefined || targetId === null) return;
+							await tx
+								.delete(table)
+								.where(and(...clause, eq(idColumn, targetId)))
+								.execute();
+						};
+						return inTransaction
+							? deleteInTransaction(db)
+							: db.transaction(deleteInTransaction);
+					}
+					const targetIds = db
+						.select({ id: idColumn })
+						.from(table)
+						.where(...clause)
+						.limit(1);
+					await db
+						.delete(table)
+						.where(and(...clause, inArray(idColumn, targetIds)));
 				},
 				async deleteMany({ model, modelKey = model, where }) {
 					const table = getSchema(model);

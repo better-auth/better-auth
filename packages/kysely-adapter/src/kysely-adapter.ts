@@ -647,6 +647,9 @@ export const kyselyAdapter = (
 							} else {
 								b = b.selectAll();
 							}
+							// Limit the primary subquery so joins cannot duplicate
+							// extra primary rows. SQL Server has no `LIMIT`.
+							b = config?.type === "mssql" ? b.top(1) : b.limit(1);
 							return b.as("primary");
 						})
 						.selectAll("primary");
@@ -804,23 +807,70 @@ export const kyselyAdapter = (
 						return null;
 					}
 					const { and, or } = convertWhereClause(model, modelKey, where);
-
-					let query = db
-						.updateTable(model)
-						.set(encodeJSONArrays(modelKey, values as Record<string, unknown>));
-					if (and) {
-						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
-					}
-					if (or) {
-						query = query.where((eb) => eb.or(or.map((expr) => expr(eb))));
-					}
-					return await withReturning(
-						values as Record<string, unknown>,
-						query,
-						model,
+					const applyWhere = (query: any) => {
+						if (and) {
+							query = query.where((eb: any) =>
+								eb.and(and.map((expr) => expr(eb))),
+							);
+						}
+						if (or) {
+							query = query.where((eb: any) =>
+								eb.or(or.map((expr) => expr(eb))),
+							);
+						}
+						return query;
+					};
+					const assignments = encodeJSONArrays(
 						modelKey,
-						where,
+						values as Record<string, unknown>,
 					);
+					const idField = getFieldName({ model: modelKey, field: "id" });
+
+					if (config?.type === "mysql") {
+						const updateInTransaction = async (trx: any) => {
+							const target = await applyWhere(
+								trx.selectFrom(model).select(`${model}.${idField}`).forUpdate(),
+							)
+								.limit(1)
+								.executeTakeFirst();
+							if (!target) return null;
+							const targetId = target[idField] ?? target.id;
+							if (targetId === undefined || targetId === null) return null;
+							const updated = await applyWhere(
+								trx.updateTable(model).set(assignments),
+							)
+								.where(`${model}.${idField}`, "=", targetId)
+								.executeTakeFirst();
+							if (Number(updated.numUpdatedRows) === 0) return null;
+							return (
+								(await trx
+									.selectFrom(model)
+									.selectAll()
+									.where(`${model}.${idField}`, "=", targetId)
+									.limit(1)
+									.executeTakeFirst()) ?? null
+							);
+						};
+						return inTransaction
+							? updateInTransaction(db)
+							: db.transaction().execute(updateInTransaction);
+					}
+
+					const selectIds = applyWhere(
+						db.selectFrom(model).select(`${model}.${idField}`),
+					);
+					const targetIds =
+						config?.type === "mssql" ? selectIds.top(1) : selectIds.limit(1);
+					const updateQuery = applyWhere(
+						db.updateTable(model).set(assignments),
+					).where(`${model}.${idField}`, "in", targetIds);
+					if (config?.type === "mssql") {
+						return (
+							(await updateQuery.outputAll("inserted").executeTakeFirst()) ??
+							null
+						);
+					}
+					return (await updateQuery.returningAll().executeTakeFirst()) ?? null;
 				},
 				async updateMany({ model, modelKey = model, where, update: values }) {
 					const { and, or } = convertWhereClause(model, modelKey, where);
@@ -861,15 +911,50 @@ export const kyselyAdapter = (
 				},
 				async delete({ model, modelKey = model, where }) {
 					const { and, or } = convertWhereClause(model, modelKey, where);
-					let query = db.deleteFrom(model);
-					if (and) {
-						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
+					if (where.length === 0) {
+						await db.deleteFrom(model).execute();
+						return;
 					}
-
-					if (or) {
-						query = query.where((eb) => eb.or(or.map((expr) => expr(eb))));
+					const applyWhere = (query: any) => {
+						if (and) {
+							query = query.where((eb: any) =>
+								eb.and(and.map((expr) => expr(eb))),
+							);
+						}
+						if (or) {
+							query = query.where((eb: any) =>
+								eb.or(or.map((expr) => expr(eb))),
+							);
+						}
+						return query;
+					};
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					if (config?.type === "mysql") {
+						const deleteInTransaction = async (trx: any) => {
+							const row = await applyWhere(
+								trx.selectFrom(model).select(`${model}.${idField}`).forUpdate(),
+							)
+								.limit(1)
+								.executeTakeFirst();
+							if (!row) return;
+							const targetId = row[idField] ?? row.id;
+							if (targetId === undefined || targetId === null) return;
+							await applyWhere(trx.deleteFrom(model))
+								.where(`${model}.${idField}`, "=", targetId)
+								.execute();
+						};
+						return inTransaction
+							? deleteInTransaction(db)
+							: db.transaction().execute(deleteInTransaction);
 					}
-					await query.execute();
+					const selectIds = applyWhere(
+						db.selectFrom(model).select(`${model}.${idField}`),
+					);
+					const targetIds =
+						config?.type === "mssql" ? selectIds.top(1) : selectIds.limit(1);
+					await applyWhere(
+						db.deleteFrom(model).where(`${model}.${idField}`, "in", targetIds),
+					).execute();
 				},
 				async deleteMany({ model, modelKey = model, where }) {
 					const { and, or } = convertWhereClause(model, modelKey, where);

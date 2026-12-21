@@ -736,3 +736,59 @@ describe("memory adapter mixed AND/OR where clauses", () => {
 		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2", "4"]);
 	});
 });
+
+describe("memory adapter singular update and delete", () => {
+	it("update mutates only the first matching row", async () => {
+		const { adapter } = setup();
+		await adapter.create({
+			model: "widget",
+			data: { id: "1", name: "shared", tag: "a" },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "widget",
+			data: { id: "2", name: "shared", tag: "b" },
+			forceAllowId: true,
+		});
+
+		const updated = await adapter.update<{ id: string; tag: string }>({
+			model: "widget",
+			where: [{ field: "name", value: "shared" }],
+			update: { tag: "claimed" },
+		});
+
+		expect(updated?.tag).toBe("claimed");
+		const rows = await adapter.findMany<{ id: string; tag: string }>({
+			model: "widget",
+			where: [{ field: "name", value: "shared" }],
+		});
+		expect(rows.filter((row) => row.tag === "claimed")).toHaveLength(1);
+		expect(rows.filter((row) => row.tag !== "claimed")).toHaveLength(1);
+		expect(rows.find((row) => row.tag === "claimed")?.id).toBe(updated?.id);
+	});
+
+	it("delete removes only the first matching row", async () => {
+		const { adapter } = setup();
+		await adapter.create({
+			model: "widget",
+			data: { id: "1", name: "shared" },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "widget",
+			data: { id: "2", name: "shared" },
+			forceAllowId: true,
+		});
+
+		await adapter.delete({
+			model: "widget",
+			where: [{ field: "name", value: "shared" }],
+		});
+
+		const remaining = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [{ field: "name", value: "shared" }],
+		});
+		expect(remaining).toHaveLength(1);
+	});
+});
