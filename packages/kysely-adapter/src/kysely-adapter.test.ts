@@ -347,4 +347,118 @@ describe("kysely-adapter", () => {
 			}
 		});
 	});
+
+	describe("mysql update query shape", () => {
+		function setupMysqlUpdate(options?: {
+			lockedRow?: { id: string } | null;
+			numUpdatedRows?: number;
+			returnedRow?: { id: string; value: string } | null;
+		}) {
+			const lockQuery = {
+				select: vi.fn(() => lockQuery),
+				forUpdate: vi.fn(() => lockQuery),
+				where: vi.fn(() => lockQuery),
+				limit: vi.fn(() => lockQuery),
+				executeTakeFirst: vi
+					.fn()
+					.mockResolvedValue(
+						options && "lockedRow" in options
+							? options.lockedRow
+							: { id: "verification-1" },
+					),
+			};
+			const updateQuery = {
+				set: vi.fn(() => updateQuery),
+				where: vi.fn(() => updateQuery),
+				executeTakeFirst: vi.fn().mockResolvedValue({
+					numUpdatedRows: BigInt(options?.numUpdatedRows ?? 1),
+				}),
+			};
+			const reselectQuery = {
+				selectAll: vi.fn(() => reselectQuery),
+				where: vi.fn(() => reselectQuery),
+				limit: vi.fn(() => reselectQuery),
+				executeTakeFirst: vi
+					.fn()
+					.mockResolvedValue(
+						options && "returnedRow" in options
+							? options.returnedRow
+							: { id: "verification-1", value: "updated" },
+					),
+			};
+			let selectCount = 0;
+			const trx = {
+				selectFrom: vi.fn(() => {
+					selectCount += 1;
+					return selectCount === 1 ? lockQuery : reselectQuery;
+				}),
+				updateTable: vi.fn(() => updateQuery),
+			};
+			const db = {
+				transaction: vi.fn(() => ({
+					execute: (cb: (transaction: typeof trx) => unknown) => cb(trx),
+				})),
+			};
+			const adapter = kyselyAdapter(db as never, { type: "mysql" })({});
+			return { adapter, trx, lockQuery, updateQuery, reselectQuery };
+		}
+
+		it("locks one row with forUpdate and pins the write to that id", async () => {
+			const { adapter, trx, lockQuery, updateQuery, reselectQuery } =
+				setupMysqlUpdate();
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [{ field: "identifier", value: "same-identifier" }],
+				update: { value: "updated" },
+			});
+
+			expect(result).toEqual({ id: "verification-1", value: "updated" });
+			expect(lockQuery.forUpdate).toHaveBeenCalledTimes(1);
+			expect(lockQuery.limit).toHaveBeenCalledWith(1);
+			expect(trx.updateTable).toHaveBeenCalledTimes(1);
+			expect(updateQuery.where).toHaveBeenCalledWith(
+				"verification.id",
+				"=",
+				"verification-1",
+			);
+			expect(reselectQuery.where).toHaveBeenCalledWith(
+				"verification.id",
+				"=",
+				"verification-1",
+			);
+			expect(reselectQuery.limit).toHaveBeenCalledWith(1);
+		});
+
+		it("returns null when the lock select matches no row", async () => {
+			const { adapter, trx } = setupMysqlUpdate({ lockedRow: null });
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [{ field: "identifier", value: "missing" }],
+				update: { value: "updated" },
+			});
+
+			expect(result).toBeNull();
+			expect(trx.updateTable).not.toHaveBeenCalled();
+		});
+
+		it("returns null when the guarded update matches zero rows", async () => {
+			const { adapter, reselectQuery } = setupMysqlUpdate({
+				numUpdatedRows: 0,
+			});
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [
+					{ field: "id", value: "verification-1" },
+					{ field: "value", operator: "eq", value: null },
+				],
+				update: { value: "updated" },
+			});
+
+			expect(result).toBeNull();
+			expect(reselectQuery.executeTakeFirst).not.toHaveBeenCalled();
+		});
+	});
 });
