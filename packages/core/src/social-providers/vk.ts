@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export interface VkProfile {
 	user: {

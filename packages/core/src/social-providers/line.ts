@@ -137,11 +137,14 @@ export const line = (options: LineOptions) => {
 			}
 			// Fallback to UserInfo endpoint
 			if (!profile) {
-				const { data } = await fetchRefusingRedirects<LineUserInfo>(userInfoEndpoint, {
-					headers: {
-						authorization: `Bearer ${token.accessToken}`,
+				const { data } = await fetchRefusingRedirects<LineUserInfo>(
+					userInfoEndpoint,
+					{
+						headers: {
+							authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				});
+				);
 				profile = data || null;
 			}
 			if (!profile) return null;

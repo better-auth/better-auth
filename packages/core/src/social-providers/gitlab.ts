@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export interface GitlabProfile extends Record<string, any> {
 	id: number;
@@ -132,10 +132,11 @@ export const gitlab = (options: GitlabOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<GitlabProfile>(
-				options.userInfoEndpoint ?? userinfoEndpoint,
-				{ headers: { authorization: `Bearer ${token.accessToken}` } },
-			);
+			const { data: profile, error } =
+				await fetchRefusingRedirects<GitlabProfile>(
+					options.userInfoEndpoint ?? userinfoEndpoint,
+					{ headers: { authorization: `Bearer ${token.accessToken}` } },
+				);
 			if (error || profile.state !== "active" || profile.locked) {
 				return null;
 			}

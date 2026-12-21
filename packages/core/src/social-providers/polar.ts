@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 /**
  * Claims returned by Polar's OAuth userinfo endpoint for a user or organization.
@@ -74,14 +74,15 @@ export const polar = (options: PolarOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<PolarProfile>(
-				options.userInfoEndpoint ?? "https://api.polar.sh/v1/oauth2/userinfo",
-				{
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<PolarProfile>(
+					options.userInfoEndpoint ?? "https://api.polar.sh/v1/oauth2/userinfo",
+					{
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 			if (error) {
 				return null;
 			}

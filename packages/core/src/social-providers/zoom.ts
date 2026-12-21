@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export type LoginType =
 	| 0 /** Facebook OAuth */
@@ -200,14 +200,12 @@ export const zoom = (userOptions: ZoomOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<ZoomProfile>(
-				userInfoEndpoint,
-				{
+			const { data: profile, error } =
+				await fetchRefusingRedirects<ZoomProfile>(userInfoEndpoint, {
 					headers: {
 						authorization: `Bearer ${token.accessToken}`,
 					},
-				},
-			);
+				});
 
 			if (error) {
 				return null;

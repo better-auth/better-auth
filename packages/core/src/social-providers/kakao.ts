@@ -1,11 +1,11 @@
 import { createRemoteJWKSet, decodeJwt } from "jose";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 interface Partner {
 	/** Partner-specific ID (consent required: kakaotalk_message) */
@@ -226,14 +226,15 @@ export const kakao = (options: KakaoOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<KakaoProfile>(
-				options.userInfoEndpoint ?? "https://kapi.kakao.com/v2/user/me",
-				{
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<KakaoProfile>(
+					options.userInfoEndpoint ?? "https://kapi.kakao.com/v2/user/me",
+					{
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 			if (error || !profile) {
 				return null;
 			}

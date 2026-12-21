@@ -19,9 +19,18 @@ function isRedirectResponse(response: Response): boolean {
 	);
 }
 
+function sanitizeEndpointForError(endpoint: string): string {
+	try {
+		const parsed = new URL(endpoint);
+		return `${parsed.origin}${parsed.pathname}`;
+	} catch {
+		return endpoint.split(/[?#]/, 1)[0] ?? endpoint;
+	}
+}
+
 function redirectRefused(endpoint: string): BetterAuthError {
 	return new BetterAuthError(
-		`The OAuth endpoint "${endpoint}" returned an HTTP redirect. Server-side OAuth fetches refuse redirects to prevent SSRF; configure the final endpoint URL.`,
+		`The OAuth endpoint "${sanitizeEndpointForError(endpoint)}" returned an HTTP redirect. Server-side OAuth fetches refuse redirects to prevent SSRF; configure the final endpoint URL.`,
 	);
 }
 

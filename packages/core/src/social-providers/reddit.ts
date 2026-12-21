@@ -3,12 +3,12 @@ import type {
 	ProviderOptions,
 	TokenEndpointAuth,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { createPlaceholderEmail } from "../utils/email";
 
 export interface RedditProfile {
@@ -84,15 +84,16 @@ export const reddit = (options: RedditOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data: profile, error } = await fetchRefusingRedirects<RedditProfile>(
-				options.userInfoEndpoint ?? "https://oauth.reddit.com/api/v1/me",
-				{
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
-						"User-Agent": "better-auth",
+			const { data: profile, error } =
+				await fetchRefusingRedirects<RedditProfile>(
+					options.userInfoEndpoint ?? "https://oauth.reddit.com/api/v1/me",
+					{
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+							"User-Agent": "better-auth",
+						},
 					},
-				},
-			);
+				);
 
 			if (error) {
 				return null;

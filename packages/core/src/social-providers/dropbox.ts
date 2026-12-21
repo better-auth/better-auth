@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 interface DropboxTeamSharingPolicies {
 	shared_folder_member_policy: {
@@ -152,16 +152,17 @@ export const dropbox = (options: DropboxOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<DropboxProfile>(
-				options.userInfoEndpoint ??
-					"https://api.dropboxapi.com/2/users/get_current_account",
-				{
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<DropboxProfile>(
+					options.userInfoEndpoint ??
+						"https://api.dropboxapi.com/2/users/get_current_account",
+					{
+						method: "POST",
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 
 			if (error) {
 				return null;

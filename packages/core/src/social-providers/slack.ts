@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export interface SlackProfile extends Record<string, unknown> {
 	ok: boolean;
@@ -90,15 +90,13 @@ export const slack = (options: SlackOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<SlackProfile>(
-				userInfoEndpoint,
-				{
+			const { data: profile, error } =
+				await fetchRefusingRedirects<SlackProfile>(userInfoEndpoint, {
 					method: "POST",
 					headers: {
 						authorization: `Bearer ${token.accessToken}`,
 					},
-				},
-			);
+				});
 
 			if (error || !profile || !profile.ok) {
 				return null;

@@ -1,10 +1,10 @@
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { createPlaceholderEmail } from "../utils/email";
 import { appendQueryParams } from "../utils/url";
 
@@ -190,20 +190,21 @@ export const twitter = (options: TwitterOption) => {
 				return null;
 			}
 
-			const { data: emailData, error: emailError } = await fetchRefusingRedirects<{
-				data: { confirmed_email: string };
-			}>(
-				appendQueryParams(
-					userInfoEndpoint,
-					new URLSearchParams({ "user.fields": "confirmed_email" }),
-				),
-				{
-					method: "GET",
-					headers: {
-						Authorization: `Bearer ${token.accessToken}`,
+			const { data: emailData, error: emailError } =
+				await fetchRefusingRedirects<{
+					data: { confirmed_email: string };
+				}>(
+					appendQueryParams(
+						userInfoEndpoint,
+						new URLSearchParams({ "user.fields": "confirmed_email" }),
+					),
+					{
+						method: "GET",
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+						},
 					},
-				},
-			);
+				);
 			let emailVerified = false;
 			if (!emailError && emailData?.data?.confirmed_email) {
 				profile.data.email = emailData.data.confirmed_email;

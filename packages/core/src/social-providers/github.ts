@@ -158,15 +158,13 @@ export const github = (options: GithubOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await fetchRefusingRedirects<GithubProfile>(
-				userInfoEndpoint,
-				{
+			const { data: profile, error } =
+				await fetchRefusingRedirects<GithubProfile>(userInfoEndpoint, {
 					headers: {
 						"User-Agent": "better-auth",
 						authorization: `Bearer ${token.accessToken}`,
 					},
-				},
-			);
+				});
 			if (error) {
 				return null;
 			}

@@ -6,12 +6,12 @@ import type {
 	ProviderOptions,
 	TokenEndpointAuth,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { appendQueryParams } from "../utils/url";
 
 export interface PayPalProfile {

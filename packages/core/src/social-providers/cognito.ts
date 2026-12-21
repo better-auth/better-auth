@@ -225,14 +225,12 @@ export const cognito = (options: CognitoOptions) => {
 
 			if (token.accessToken) {
 				try {
-					const { data: userInfo } = await fetchRefusingRedirects<CognitoProfile>(
-						userInfoEndpoint,
-						{
+					const { data: userInfo } =
+						await fetchRefusingRedirects<CognitoProfile>(userInfoEndpoint, {
 							headers: {
 								Authorization: `Bearer ${token.accessToken}`,
 							},
-						},
-					);
+						});
 
 					if (userInfo) {
 						const userMap = await options.mapProfileToUser?.(userInfo);

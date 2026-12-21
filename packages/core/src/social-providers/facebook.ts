@@ -33,8 +33,7 @@ export interface FacebookLimitedLoginProfile {
 }
 
 export type FacebookProfile =
-	| FacebookGraphProfile
-	| FacebookLimitedLoginProfile;
+	FacebookGraphProfile | FacebookLimitedLoginProfile;
 
 interface FacebookDebugTokenData {
 	app_id?: string;
@@ -256,18 +255,19 @@ export const facebook = (options: FacebookOptions) => {
 				"picture",
 				...(options?.fields || []),
 			];
-			const { data: profile, error } = await fetchRefusingRedirects<FacebookGraphProfile>(
-				appendQueryParams(
-					userInfoEndpoint,
-					new URLSearchParams({ fields: fields.join(",") }),
-				),
-				{
-					auth: {
-						type: "Bearer",
-						token: accessToken,
+			const { data: profile, error } =
+				await fetchRefusingRedirects<FacebookGraphProfile>(
+					appendQueryParams(
+						userInfoEndpoint,
+						new URLSearchParams({ fields: fields.join(",") }),
+					),
+					{
+						auth: {
+							type: "Bearer",
+							token: accessToken,
+						},
 					},
-				},
-			);
+				);
 			if (error) {
 				return null;
 			}

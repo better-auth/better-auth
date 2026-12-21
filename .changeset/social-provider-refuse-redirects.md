@@ -1,5 +1,5 @@
 ---
-"@better-auth/core": patch
+"@better-auth/core": minor
 ---
 
 Refuse HTTP redirects on all social-provider profile, UserInfo, email, and profile-photo requests by switching them from `betterFetch` to `fetchRefusingRedirects` (matching the existing token, refresh, and JWKS redirect refusal policy).
