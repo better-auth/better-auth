@@ -271,6 +271,10 @@ export interface InternalAdapter<
 
 	findVerificationValue(identifier: string): Promise<Verification | null>;
 
+	/**
+	 * Delete every verification row for `identifier`. Identifier is not unique;
+	 * leftover rows must not remain after cleanup or re-issue.
+	 */
 	deleteVerificationByIdentifier(identifier: string): Promise<void>;
 
 	/**
