@@ -30,7 +30,7 @@ See the [Group endpoint reference](/docs/plugins/scim/reference#groups) for the 
 
 ## Map Groups to custom roles
 
-Configure `projection.roles` to translate a Group into application roles. Then implement `projection.reconcileUser` to apply the complete SCIM-managed access state.
+Configure `projection.roles` to translate a Group into application roles. Then implement `projection.reconcileUser` or `projection.reconcileUserBatch` to apply the complete SCIM-managed access state. At least one reconcile callback is required. `projection: { roles }` without a reconcile hook is invalid.
 
 ```ts title="auth.ts"
 const rolesByExternalGroupId = new Map([
@@ -73,13 +73,14 @@ scim({
 
 The callbacks have separate responsibilities:
 
-| Callback        | Responsibility                                                                               |
-| --------------- | -------------------------------------------------------------------------------------------- |
-| `roles.map`     | Returns candidate role identifiers for one Group source.                                     |
-| `roles.exists`  | Confirms that each candidate role exists in the provisioning domain.                         |
-| `reconcileUser` | Applies the complete desired SCIM state for one Better Auth User in one provisioning domain. |
+| Callback             | Responsibility                                                                                                    |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `roles.map`          | Returns candidate role identifiers for one Group source.                                                          |
+| `roles.exists`       | Confirms that each candidate role exists in the provisioning domain.                                              |
+| `reconcileUser`      | Applies the complete desired SCIM state for one Better Auth User in one provisioning domain.                      |
+| `reconcileUserBatch` | Optional. Applies the same complete state for every user in one bounded work chunk, including chunks of length 1. |
 
-All three callbacks receive a transaction-bound database context. Use it for role-catalog reads and application access writes that must commit with the SCIM change.
+These callbacks receive a transaction-bound database context. Use it for role-catalog reads and application access writes that must commit with the SCIM change.
 
 Prefer the immutable SCIM `id` in `roles.map`. Use `externalId` only when the directory guarantees that it remains stable. The callback may return several role identifiers. Empty values and roles rejected by `roles.exists` grant nothing.
 
@@ -87,7 +88,19 @@ Prefer the immutable SCIM `id` in `roles.map`. Use `externalId` only when the di
   Do not turn `displayName` directly into an application role. A directory administrator can rename a Group. Use an explicit allowlist if your mapping reads the display name.
 </Callout>
 
-`projection.reconcileUser` receives the following state:
+Implement either reconcile callback. When both are configured, only `reconcileUserBatch` runs, including for a single User create or PATCH. Writes that exist only on `reconcileUser` do not run. Each element is the same complete desired state as `reconcileUser`, not a delta. Throwing from either callback aborts the chunk and rolls back the SCIM transaction. There is no per-user success or failure array.
+
+Keep `projection.reconcileUser` when your application writes one user at a time. The plugin already calls it once per affected user on a Group change. Use `projection.reconcileUserBatch` only when your writer can apply a work chunk in one go. If you set the batch hook, it becomes the only reconcile callback, including for a single User create or PATCH. Keep `roles`. Batching only collapses the reconcile write: `roles.map` still runs per Group membership, and `roles.exists` still runs while building each user's grants.
+
+One SCIM request can invoke the batch hook several times. Each call is one bounded work chunk of affected users, not every member of the Group and not the provisioning domain. Apply every element as the complete desired state for that user. Leave users omitted from this call unchanged. Do not remove SCIM-owned access because a user was absent from the array.
+
+```ts
+async reconcileUserBatch(states, { database }) {
+  await replaceSCIMManagedRoles(database, states);
+},
+```
+
+Each reconcile callback receives the following state for a user:
 
 | Field                  | Meaning                                                                  |
 | ---------------------- | ------------------------------------------------------------------------ |
@@ -97,7 +110,7 @@ Prefer the immutable SCIM `id` in `roles.map`. Use `externalId` only when the di
 | `sources`              | Every linked source in the domain, with its connection and active state. |
 | `grants`               | Validated role grants with the Group source that produced each grant.    |
 
-Make the reconciler idempotent and write through the supplied `database` transaction. Replace only access owned by SCIM so manual assignments and roles from other systems remain intact. Throwing from the callback rolls back the SCIM request.
+Make the reconciler idempotent and write through the supplied `database` transaction. Replace only access owned by SCIM for each state so manual assignments and roles from other systems remain intact. Empty `grants` still appear so the application can remove SCIM-owned access. Throwing from the callback rolls back the SCIM request.
 
 Without `projection`, Groups and memberships remain available through SCIM but grant no application access.
 
@@ -111,9 +124,9 @@ await auth.api.reconcileSCIMProjection({
 });
 ```
 
-`reconcileSCIMProjection` has no HTTP route. It invokes `projection.reconcileUser` with the complete desired state for every linked user in the domain.
+`reconcileSCIMProjection` has no HTTP route. It invokes the configured projection reconcile hook with the complete desired state for every linked user in the domain, paged into work chunks. Each chunk uses the same hook selection and omitted-user contract as a live SCIM request. Replay commits each chunk in its own transaction, so a later failure leaves earlier chunks applied. Keep the hook idempotent.
 
-Keep `projection.reconcileUser` configured until the replay finishes. To remove all mapped roles, remove `projection.roles` or make `map` return no roles, run the replay, and then remove the remaining projection configuration.
+Keep a projection reconcile hook configured until the replay finishes. To remove all mapped roles, remove `projection.roles` or make `map` return no roles, run the replay, and then remove the remaining projection configuration.
 
 ## Rotate a credential
 
@@ -160,7 +173,7 @@ if (result.status === "reconciling") {
 }
 ```
 
-The method is available only through the trusted server API. It reconciles affected users after retiring the connection. If the result is `reconciling`, call the method again at or after the `Date` in `retryAfter`. Continue until it returns `complete`, then remove the connection from configuration.
+The method is available only through the trusted server API. It reconciles affected users in work chunks after retiring the connection. Each chunk uses the same identity and projection hook selection as a live request. If the result is `reconciling`, call the method again at or after the `Date` in `retryAfter`. Continue until it returns `complete`, then remove the connection from configuration.
 
 Keep identity and projection callbacks idempotent because a failed operation may be retried. Decommissioning retains the connection's SCIM Users, Groups, and memberships.
 
