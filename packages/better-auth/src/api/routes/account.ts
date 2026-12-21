@@ -25,7 +25,10 @@ import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
-import { refreshAccountTokens } from "../../oauth2/refresh-account-tokens";
+import {
+	isAccessTokenExpiring,
+	refreshAccountTokens,
+} from "../../oauth2/refresh-account-tokens";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
 	decryptOAuthToken,
@@ -715,12 +718,9 @@ async function getValidAccessToken(
 
 	try {
 		let newTokens: OAuth2Tokens | null = null;
-		const accessTokenExpired =
-			account.accessTokenExpiresAt &&
-			new Date(account.accessTokenExpiresAt).getTime() - Date.now() < 5_000;
 		if (
 			account.refreshToken &&
-			accessTokenExpired &&
+			isAccessTokenExpiring(account) &&
 			provider.refreshAccessToken
 		) {
 			const refreshed = await refreshAccountTokens(ctx, {
