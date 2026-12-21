@@ -17,6 +17,29 @@ import type { TwoFactorTable } from "./types";
  * for the full challenge TTL.
  */
 
+/**
+ * Returns codes for successive unused TOTP steps in the acceptance window,
+ * since each step verifies only once.
+ */
+function createTotpCodes(secret: string) {
+	let lastStep = Number.NEGATIVE_INFINITY;
+	return async () => {
+		// Near a step boundary, wait for the next step so the returned code
+		// cannot age out of the window before the request checks it.
+		const remaining = 30_000 - (Date.now() % 30_000);
+		if (remaining < 2_000) {
+			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
+		}
+		const current = Math.floor(Date.now() / 30_000);
+		const step = Math.max(current - 1, lastStep + 1);
+		if (step > current + 1) {
+			throw new Error("no unused TOTP step left in the window");
+		}
+		lastStep = step;
+		return createOTP(secret).hotp(step);
+	};
+}
+
 async function setupTwoFactorChallenge() {
 	const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
 		secret: DEFAULT_SECRET,
@@ -43,8 +66,9 @@ async function setupTwoFactorChallenge() {
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
+	const nextTotp = createTotpCodes(secret);
 	await auth.api.verifyTOTP({
-		body: { code: await createOTP(secret).totp() },
+		body: { code: await nextTotp() },
 		headers,
 	});
 
@@ -62,13 +86,14 @@ async function setupTwoFactorChallenge() {
 		db,
 		userId,
 		secret,
+		nextTotp,
 		backupCodes: enrollment.backupCodes,
 		startChallenge,
 	};
 }
 
 describe("two-factor security: TOTP enforces a per-challenge attempt cap", async () => {
-	const { auth, db, userId, secret, startChallenge } =
+	const { auth, db, userId, nextTotp, startChallenge } =
 		await setupTwoFactorChallenge();
 
 	function verifyTotp(challengeHeaders: Headers, code: string) {
@@ -90,10 +115,7 @@ describe("two-factor security: TOTP enforces a per-challenge attempt cap", async
 		}
 
 		// Budget spent: even the correct code is locked out.
-		const locked = await verifyTotp(
-			challengeHeaders,
-			await createOTP(secret).totp(),
-		);
+		const locked = await verifyTotp(challengeHeaders, await nextTotp());
 		expect(locked.status).toBe(400);
 		const lockedJson = (await locked.json()) as { message: string };
 		expect(lockedJson.message).toBe(
@@ -157,10 +179,7 @@ describe("two-factor security: TOTP enforces a per-challenge attempt cap", async
 			where: [{ field: "userId", value: userId }],
 			update: { secret: validSecret },
 		});
-		const ok = await verifyTotp(
-			challengeHeaders,
-			await createOTP(secret).totp(),
-		);
+		const ok = await verifyTotp(challengeHeaders, await nextTotp());
 		expect(ok.status).toBe(200);
 	});
 });
