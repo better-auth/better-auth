@@ -542,10 +542,12 @@ export const memoryAdapter = (
 							return null;
 						}
 						const res = convertWhereClause(where, model, modelKey);
-						res.forEach((record) => {
-							Object.assign(record, update);
-						});
-						return res[0] || null;
+						const record = res[0];
+						if (!record) {
+							return null;
+						}
+						Object.assign(record, update);
+						return record;
 					},
 					delete: async ({ model, modelKey = model, where }) => {
 						// A singular mutation with an empty predicate is a no-op. Match-all
@@ -556,7 +558,11 @@ export const memoryAdapter = (
 						}
 						const table = activeDb[model]!;
 						const res = convertWhereClause(where, model, modelKey);
-						activeDb[model] = table.filter((record) => !res.includes(record));
+						const target = res[0];
+						if (!target) {
+							return;
+						}
+						activeDb[model] = table.filter((record) => record !== target);
 					},
 					deleteMany: async ({ model, modelKey = model, where }) => {
 						const table = activeDb[model]!;

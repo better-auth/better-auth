@@ -285,6 +285,7 @@ export function getWithHooks(
 			limit: 1,
 		});
 		const entityToDelete = entities[0] || null;
+		const id = entityToDelete?.id;
 
 		if (entityToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -318,7 +319,10 @@ export function getWithHooks(
 			shouldRunAdapterDelete && entityToDelete
 				? await (await getCurrentAdapter(adapter)).delete({
 						model,
-						where,
+						where:
+							id !== undefined && id !== null
+								? [{ field: "id", value: id }]
+								: where,
 					})
 				: customDeleted;
 

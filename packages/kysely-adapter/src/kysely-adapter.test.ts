@@ -238,4 +238,227 @@ describe("kysely-adapter", () => {
 			expect(parameters).toEqual([[{ done: true }, 1, 2, 3, 4]]);
 		});
 	});
+
+	describe("findOne, update, and delete with a non-unique where", () => {
+		interface WidgetsTable {
+			id: string;
+			name: string;
+			status: string;
+		}
+
+		async function setup() {
+			const sqlite = new DatabaseSync(":memory:");
+			sqlite
+				.prepare(
+					"CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT, status TEXT)",
+				)
+				.run();
+			const executedSql: string[] = [];
+			const db = new Kysely<{ widgets: WidgetsTable }>({
+				dialect: new NodeSqliteDialect({ database: sqlite }),
+				log(event) {
+					if (event.level === "query") {
+						executedSql.push(event.query.sql);
+					}
+				},
+			});
+			const adapter = kyselyAdapter(db, { type: "sqlite" })({
+				plugins: [
+					{
+						id: "widgets-test",
+						schema: {
+							widgets: {
+								fields: {
+									name: { type: "string" },
+									status: { type: "string" },
+								},
+							},
+						},
+					},
+				],
+			});
+			await db
+				.insertInto("widgets")
+				.values([
+					{ id: "a", name: "shared", status: "open" },
+					{ id: "b", name: "shared", status: "open" },
+				])
+				.execute();
+			return { db, adapter, executedSql };
+		}
+
+		it("findOne limits the primary subquery to one row", async () => {
+			const { db, adapter, executedSql } = await setup();
+			try {
+				const result = await adapter.findOne<WidgetsTable>({
+					model: "widgets",
+					where: [{ field: "name", value: "shared" }],
+				});
+				expect(result).not.toBeNull();
+				expect(["a", "b"]).toContain(result!.id);
+				expect(
+					executedSql.some(
+						(sql) =>
+							sql.toLowerCase().includes("limit") ||
+							sql.toLowerCase().includes("top"),
+					),
+				).toBe(true);
+			} finally {
+				await db.destroy();
+			}
+		});
+
+		it("update mutates exactly one matching row", async () => {
+			const { db, adapter } = await setup();
+			try {
+				const result = await adapter.update<WidgetsTable>({
+					model: "widgets",
+					where: [{ field: "name", value: "shared" }],
+					update: { status: "claimed" },
+				});
+				expect(result?.status).toBe("claimed");
+				const rows = await db
+					.selectFrom("widgets")
+					.selectAll()
+					.where("name", "=", "shared")
+					.execute();
+				expect(rows.filter((row) => row.status === "claimed")).toHaveLength(1);
+				expect(rows.filter((row) => row.status === "open")).toHaveLength(1);
+			} finally {
+				await db.destroy();
+			}
+		});
+
+		it("delete removes exactly one matching row", async () => {
+			const { db, adapter } = await setup();
+			try {
+				await adapter.delete({
+					model: "widgets",
+					where: [{ field: "name", value: "shared" }],
+				});
+				const remaining = await db
+					.selectFrom("widgets")
+					.selectAll()
+					.where("name", "=", "shared")
+					.execute();
+				expect(remaining).toHaveLength(1);
+			} finally {
+				await db.destroy();
+			}
+		});
+	});
+
+	describe("mysql update query shape", () => {
+		function setupMysqlUpdate(options?: {
+			lockedRow?: { id: string } | null;
+			numUpdatedRows?: number;
+			returnedRow?: { id: string; value: string } | null;
+		}) {
+			const lockQuery = {
+				select: vi.fn(() => lockQuery),
+				forUpdate: vi.fn(() => lockQuery),
+				where: vi.fn(() => lockQuery),
+				limit: vi.fn(() => lockQuery),
+				executeTakeFirst: vi
+					.fn()
+					.mockResolvedValue(
+						options && "lockedRow" in options
+							? options.lockedRow
+							: { id: "verification-1" },
+					),
+			};
+			const updateQuery = {
+				set: vi.fn(() => updateQuery),
+				where: vi.fn(() => updateQuery),
+				executeTakeFirst: vi.fn().mockResolvedValue({
+					numUpdatedRows: BigInt(options?.numUpdatedRows ?? 1),
+				}),
+			};
+			const reselectQuery = {
+				selectAll: vi.fn(() => reselectQuery),
+				where: vi.fn(() => reselectQuery),
+				limit: vi.fn(() => reselectQuery),
+				executeTakeFirst: vi
+					.fn()
+					.mockResolvedValue(
+						options && "returnedRow" in options
+							? options.returnedRow
+							: { id: "verification-1", value: "updated" },
+					),
+			};
+			let selectCount = 0;
+			const trx = {
+				selectFrom: vi.fn(() => {
+					selectCount += 1;
+					return selectCount === 1 ? lockQuery : reselectQuery;
+				}),
+				updateTable: vi.fn(() => updateQuery),
+			};
+			const db = {
+				transaction: vi.fn(() => ({
+					execute: (cb: (transaction: typeof trx) => unknown) => cb(trx),
+				})),
+			};
+			const adapter = kyselyAdapter(db as never, { type: "mysql" })({});
+			return { adapter, trx, lockQuery, updateQuery, reselectQuery };
+		}
+
+		it("locks one row with forUpdate and pins the write to that id", async () => {
+			const { adapter, trx, lockQuery, updateQuery, reselectQuery } =
+				setupMysqlUpdate();
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [{ field: "identifier", value: "same-identifier" }],
+				update: { value: "updated" },
+			});
+
+			expect(result).toEqual({ id: "verification-1", value: "updated" });
+			expect(lockQuery.forUpdate).toHaveBeenCalledTimes(1);
+			expect(lockQuery.limit).toHaveBeenCalledWith(1);
+			expect(trx.updateTable).toHaveBeenCalledTimes(1);
+			expect(updateQuery.where).toHaveBeenCalledWith(
+				"verification.id",
+				"=",
+				"verification-1",
+			);
+			expect(reselectQuery.where).toHaveBeenCalledWith(
+				"verification.id",
+				"=",
+				"verification-1",
+			);
+			expect(reselectQuery.limit).toHaveBeenCalledWith(1);
+		});
+
+		it("returns null when the lock select matches no row", async () => {
+			const { adapter, trx } = setupMysqlUpdate({ lockedRow: null });
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [{ field: "identifier", value: "missing" }],
+				update: { value: "updated" },
+			});
+
+			expect(result).toBeNull();
+			expect(trx.updateTable).not.toHaveBeenCalled();
+		});
+
+		it("returns null when the guarded update matches zero rows", async () => {
+			const { adapter, reselectQuery } = setupMysqlUpdate({
+				numUpdatedRows: 0,
+			});
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [
+					{ field: "id", value: "verification-1" },
+					{ field: "value", operator: "eq", value: null },
+				],
+				update: { value: "updated" },
+			});
+
+			expect(result).toBeNull();
+			expect(reselectQuery.executeTakeFirst).not.toHaveBeenCalled();
+		});
+	});
 });

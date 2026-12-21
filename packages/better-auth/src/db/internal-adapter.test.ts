@@ -3176,3 +3176,52 @@ describe("internal adapter test", async () => {
 		});
 	});
 });
+
+describe("deleteWithHooks id pin", () => {
+	it("deletes the looked-up row when delete.before mutates entity.id", async () => {
+		const { auth } = await getTestInstance({
+			databaseHooks: {
+				account: {
+					delete: {
+						before: async (account) => {
+							account.id = "not-the-found-row";
+						},
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Hook Pin User",
+				email: "hook-pin@example.com",
+			},
+			{ method: "test" },
+		);
+		const doomed = await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "doomed-provider",
+			accountId: "doomed-account",
+		});
+		const kept = await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "kept-provider",
+			accountId: "kept-account",
+		});
+
+		await ctx.internalAdapter.deleteAccount(doomed.id);
+
+		expect(
+			await ctx.adapter.findOne({
+				model: "account",
+				where: [{ field: "id", value: doomed.id }],
+			}),
+		).toBeNull();
+		expect(
+			await ctx.adapter.findOne({
+				model: "account",
+				where: [{ field: "id", value: kept.id }],
+			}),
+		).not.toBeNull();
+	});
+});

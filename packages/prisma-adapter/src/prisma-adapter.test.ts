@@ -687,6 +687,43 @@ describe("prisma-adapter", () => {
 		expect(del).toHaveBeenCalledTimes(1);
 	});
 
+	it("delete pins a non-unique predicate to the first matching id", async () => {
+		const findFirst = vi.fn().mockResolvedValue({
+			id: "verification-id",
+			identifier: "shared-identifier",
+		});
+		const deleteMany = vi.fn().mockResolvedValue({ count: 1 });
+		const del = vi.fn();
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(),
+			verification: {
+				findFirst,
+				deleteMany,
+				delete: del,
+			},
+		});
+
+		await adapter.delete({
+			model: "verification",
+			where: [{ field: "identifier", value: "shared-identifier" }],
+		});
+
+		expect(del).not.toHaveBeenCalled();
+		expect(findFirst).toHaveBeenCalledWith({
+			where: {
+				identifier: { equals: "shared-identifier" },
+			},
+		});
+		expect(deleteMany).toHaveBeenCalledWith({
+			where: {
+				AND: [
+					{ identifier: { equals: "shared-identifier" } },
+					{ id: "verification-id" },
+				],
+			},
+		});
+	});
+
 	it("incrementOne keyed on the primary key updates that one row in a single round trip", async () => {
 		const update = vi
 			.fn()

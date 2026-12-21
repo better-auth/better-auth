@@ -1094,7 +1094,10 @@ describe("delete user when a database statement fails", () => {
 		for (const spy of spies.splice(0)) spy.mockRestore();
 	});
 
-	async function deleteUserWithFailingStatement(failing: string | null) {
+	async function deleteUserWithFailingStatement(
+		failing: string | null,
+		options?: { skipMatches?: number },
+	) {
 		const { auth, client, db, signInWithTestUser } = await getTestInstance({
 			user: { deleteUser: { enabled: true } },
 		});
@@ -1109,10 +1112,16 @@ describe("delete user when a database statement fails", () => {
 		const sqlite = database as DatabaseSync;
 		const prepare = sqlite.prepare.bind(sqlite);
 		let failed = false;
+		let seen = 0;
+		const skipMatches = options?.skipMatches ?? 0;
 		const spy = vi
 			.spyOn(sqlite, "prepare")
 			.mockImplementation((sql: string) => {
 				if (!failed && sql === failing) {
+					if (seen < skipMatches) {
+						seen++;
+						return prepare(sql);
+					}
 					failed = true;
 					throw new Error("database statement timed out");
 				}
@@ -1140,8 +1149,12 @@ describe("delete user when a database statement fails", () => {
 	}
 
 	it("fails and deletes nothing when the user lookup fails", async () => {
+		// Session resolution now uses the same limited `findOne` SQL as
+		// `deleteWithHooks`'s lookup. Skip that first match so the fault
+		// lands on the delete-path read, not a 401 from get-session.
 		const result = await deleteUserWithFailingStatement(
 			'select "primary".* from (select * from "user" where "user"."id" = ? limit ?) as "primary"',
+			{ skipMatches: 1 },
 		);
 
 		expect(result.failed).toBe(true);

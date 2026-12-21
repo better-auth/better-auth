@@ -689,8 +689,12 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							`Model ${model} does not exist in the database. If you haven't generated the Prisma client, you need to run 'npx prisma generate'`,
 						);
 					}
-					// Prisma's delete() requires a WhereUniqueInput (unique/primary key field).
-					// When deleting by non-unique fields (e.g. identifier), fall back to deleteMany.
+					if (where.length === 0) {
+						return;
+					}
+					// Prisma's delete() requires a WhereUniqueInput. For a
+					// non-unique predicate, pin the write to the first match
+					// so `delete` never removes extra rows.
 					const hasIdField = where?.some((w) => w.field === "id");
 					if (!hasIdField) {
 						const whereClause = convertWhereClause({
@@ -698,8 +702,17 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							where,
 							action: "deleteMany",
 						});
-						await db[model].deleteMany({
+						const matched = await db[model].findFirst({
 							where: whereClause,
+						});
+						if (!matched) {
+							return;
+						}
+						const idField = getFieldName({ model: modelKey, field: "id" });
+						await db[model].deleteMany({
+							where: {
+								AND: [whereClause, { [idField]: matched[idField] }],
+							},
 						});
 						return;
 					}
