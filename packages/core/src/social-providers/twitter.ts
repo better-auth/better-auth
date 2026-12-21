@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -173,7 +173,7 @@ export const twitter = (options: TwitterOption) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error: profileError } =
-				await betterFetch<TwitterProfile>(
+				await fetchRefusingRedirects<TwitterProfile>(
 					appendQueryParams(
 						userInfoEndpoint,
 						new URLSearchParams({ "user.fields": "profile_image_url" }),
@@ -190,7 +190,7 @@ export const twitter = (options: TwitterOption) => {
 				return null;
 			}
 
-			const { data: emailData, error: emailError } = await betterFetch<{
+			const { data: emailData, error: emailError } = await fetchRefusingRedirects<{
 				data: { confirmed_email: string };
 			}>(
 				appendQueryParams(

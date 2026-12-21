@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -80,7 +80,7 @@ export const notion = (options: NotionOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<{
+			const { data: profile, error } = await fetchRefusingRedirects<{
 				bot: {
 					owner: {
 						user: NotionProfile;

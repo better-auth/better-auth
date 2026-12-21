@@ -1,9 +1,9 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type {
 	OAuthProvider,
 	ProviderOptions,
 	TokenEndpointAuth,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	RESERVED_AUTHORIZATION_PARAMS_SET,
 	refreshAccessToken,
@@ -209,7 +209,7 @@ export const tiktok = (options: TiktokOptions) => {
 				"display_name",
 				"username",
 			];
-			const { data: profile, error } = await betterFetch<TiktokProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<TiktokProfile>(
 				appendQueryParams(
 					options.userInfoEndpoint ??
 						"https://open.tiktokapis.com/v2/user/info/",

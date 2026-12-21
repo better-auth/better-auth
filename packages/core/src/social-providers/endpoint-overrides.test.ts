@@ -55,15 +55,18 @@ function createProvider(
 }
 
 const requested: string[] = [];
+const fetchRedirects: (RequestRedirect | undefined)[] = [];
 let signingKeys: JWK[] = [];
 
 beforeEach(() => {
 	requested.length = 0;
+	fetchRedirects.length = 0;
 	vi.stubGlobal(
 		"fetch",
 		vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const { url } = new Request(input, init);
 			requested.push(url);
+			fetchRedirects.push(init?.redirect);
 			if (url === overrides.jwksEndpoint) {
 				return Response.json({ keys: signingKeys });
 			}
@@ -151,7 +154,44 @@ describe("social provider endpoint overrides", () => {
 					.getUserInfo(tokens)
 					.catch(() => undefined);
 				expect(requested.some((url) => url.includes("/userinfo"))).toBe(true);
+				expect(fetchRedirects.every((r) => r === "manual")).toBe(true);
 				expect(strayRequests(name)).toEqual([]);
+			},
+		);
+
+		it.skipIf(profileFromIdToken.has(name))(
+			"refuses HTTP redirects on the user info endpoint",
+			async () => {
+				const redirectFetch = vi.fn(
+					async (_input: RequestInfo | URL, _init?: RequestInit) =>
+						new Response("", {
+							status: 302,
+							headers: { location: "http://internal.example/metadata" },
+						}),
+				);
+				vi.stubGlobal("fetch", redirectFetch);
+				const outcome = await build()
+					.getUserInfo(tokens)
+					.then(
+						(value) => ({ ok: true as const, value }),
+						(error: unknown) => ({ ok: false as const, error }),
+					);
+				expect(redirectFetch).toHaveBeenCalled();
+				expect(
+					redirectFetch.mock.calls.every(
+						([, init]) => init?.redirect === "manual",
+					),
+				).toBe(true);
+				expect(
+					redirectFetch.mock.calls.some(([input]) =>
+						String(input).includes("internal.example"),
+					),
+				).toBe(false);
+				if (outcome.ok) {
+					expect(outcome.value).toBeNull();
+				} else {
+					expect(String(outcome.error)).toMatch(/refuse redirects/);
+				}
 			},
 		);
 

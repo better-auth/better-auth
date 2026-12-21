@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { createRemoteJWKSet, decodeJwt } from "jose";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
@@ -257,7 +256,7 @@ export const facebook = (options: FacebookOptions) => {
 				"picture",
 				...(options?.fields || []),
 			];
-			const { data: profile, error } = await betterFetch<FacebookGraphProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<FacebookGraphProfile>(
 				appendQueryParams(
 					userInfoEndpoint,
 					new URLSearchParams({ fields: fields.join(",") }),

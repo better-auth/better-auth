@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -87,7 +87,7 @@ export const railway = (options: RailwayOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<RailwayProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<RailwayProfile>(
 				options.userInfoEndpoint ?? userinfoEndpoint,
 				{ headers: { authorization: `Bearer ${token.accessToken}` } },
 			);

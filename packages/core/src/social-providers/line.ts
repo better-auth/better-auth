@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { decodeJwt } from "jose";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
@@ -138,7 +137,7 @@ export const line = (options: LineOptions) => {
 			}
 			// Fallback to UserInfo endpoint
 			if (!profile) {
-				const { data } = await betterFetch<LineUserInfo>(userInfoEndpoint, {
+				const { data } = await fetchRefusingRedirects<LineUserInfo>(userInfoEndpoint, {
 					headers: {
 						authorization: `Bearer ${token.accessToken}`,
 					},

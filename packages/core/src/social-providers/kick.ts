@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -84,7 +84,7 @@ export const kick = (options: KickOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data, error } = await betterFetch<{
+			const { data, error } = await fetchRefusingRedirects<{
 				data: KickProfile[];
 			}>(options.userInfoEndpoint ?? "https://api.kick.com/public/v1/users", {
 				method: "GET",

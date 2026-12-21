@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -95,7 +95,7 @@ export const vk = (options: VkOption) => {
 				access_token: data.accessToken,
 				client_id: options.clientId,
 			}).toString();
-			const { data: profile, error } = await betterFetch<VkProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<VkProfile>(
 				userInfoEndpoint,
 				{
 					method: "POST",

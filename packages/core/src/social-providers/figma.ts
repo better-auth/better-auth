@@ -1,7 +1,7 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -89,7 +89,7 @@ export const figma = (options: FigmaOptions) => {
 			}
 
 			try {
-				const { data: profile } = await betterFetch<FigmaProfile>(
+				const { data: profile } = await fetchRefusingRedirects<FigmaProfile>(
 					options.userInfoEndpoint ?? "https://api.figma.com/v1/me",
 					{
 						headers: {

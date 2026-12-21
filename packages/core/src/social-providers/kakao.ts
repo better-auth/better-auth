@@ -1,6 +1,6 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { createRemoteJWKSet, decodeJwt } from "jose";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -226,7 +226,7 @@ export const kakao = (options: KakaoOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<KakaoProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<KakaoProfile>(
 				options.userInfoEndpoint ?? "https://kapi.kakao.com/v2/user/me",
 				{
 					headers: {

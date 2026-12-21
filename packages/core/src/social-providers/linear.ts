@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -83,7 +83,7 @@ export const linear = (options: LinearOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data: profile, error } = await betterFetch<LinearProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<LinearProfile>(
 				options.userInfoEndpoint ?? "https://api.linear.app/graphql",
 				{
 					method: "POST",

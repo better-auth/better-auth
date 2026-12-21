@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -200,7 +200,7 @@ export const zoom = (userOptions: ZoomOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<ZoomProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<ZoomProfile>(
 				userInfoEndpoint,
 				{
 					headers: {

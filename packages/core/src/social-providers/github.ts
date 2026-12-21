@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { logger } from "../env";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
@@ -159,7 +158,7 @@ export const github = (options: GithubOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<GithubProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<GithubProfile>(
 				userInfoEndpoint,
 				{
 					headers: {
@@ -173,7 +172,7 @@ export const github = (options: GithubOptions) => {
 			}
 			const emails = emailEndpoint
 				? (
-						await betterFetch<
+						await fetchRefusingRedirects<
 							{
 								email: string;
 								primary: boolean;

@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -105,7 +105,7 @@ export const huggingface = (options: HuggingFaceOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<HuggingFaceProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<HuggingFaceProfile>(
 				options.userInfoEndpoint ?? "https://huggingface.co/oauth/userinfo",
 				{
 					method: "GET",

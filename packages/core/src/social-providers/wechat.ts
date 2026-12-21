@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuth2Tokens, OAuthProvider, ProviderOptions } from "../oauth2";
 import { RESERVED_AUTHORIZATION_PARAMS_SET } from "../oauth2";
 import { withQueryParams } from "../oauth2/create-authorization-url";
@@ -208,7 +207,7 @@ export const wechat = (options: WeChatOptions) => {
 				lang: "zh_CN",
 			});
 
-			const { data: profile, error } = await betterFetch<
+			const { data: profile, error } = await fetchRefusingRedirects<
 				WeChatProfile & { errcode?: number; errmsg?: string }
 			>(
 				appendQueryParams(

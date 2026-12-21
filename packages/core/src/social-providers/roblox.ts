@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -84,7 +84,7 @@ export const roblox = (options: RobloxOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<RobloxProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<RobloxProfile>(
 				options.userInfoEndpoint ?? "https://apis.roblox.com/oauth/v1/userinfo",
 				{
 					headers: {

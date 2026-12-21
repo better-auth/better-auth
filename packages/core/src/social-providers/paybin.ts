@@ -1,8 +1,8 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { decodeJwt } from "jose";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -106,7 +106,7 @@ export const paybin = (options: PaybinOptions) => {
 			if (!token.accessToken) {
 				return null;
 			}
-			const { data: user } = await betterFetch<PaybinProfile>(
+			const { data: user } = await fetchRefusingRedirects<PaybinProfile>(
 				userInfoEndpoint,
 				{
 					headers: { Authorization: `Bearer ${token.accessToken}` },

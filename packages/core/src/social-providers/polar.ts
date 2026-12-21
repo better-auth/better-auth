@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -74,7 +74,7 @@ export const polar = (options: PolarOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<PolarProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<PolarProfile>(
 				options.userInfoEndpoint ?? "https://api.polar.sh/v1/oauth2/userinfo",
 				{
 					headers: {

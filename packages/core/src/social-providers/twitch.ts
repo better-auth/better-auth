@@ -1,6 +1,6 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { decodeJwt } from "jose";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -103,7 +103,7 @@ export const twitch = (options: TwitchOptions) => {
 			if (!token.accessToken) {
 				return null;
 			}
-			const { data } = await betterFetch<{ data: TwitchUser[] }>(
+			const { data } = await fetchRefusingRedirects<{ data: TwitchUser[] }>(
 				options.userInfoEndpoint ?? "https://api.twitch.tv/helix/users",
 				{
 					headers: {

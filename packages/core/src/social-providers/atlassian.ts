@@ -1,7 +1,7 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -106,7 +106,7 @@ export const atlassian = (options: AtlassianOptions) => {
 			}
 
 			try {
-				const { data: profile } = await betterFetch<{
+				const { data: profile } = await fetchRefusingRedirects<{
 					account_id: string;
 					name: string;
 					email?: string | undefined;

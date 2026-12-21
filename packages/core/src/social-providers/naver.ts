@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -84,7 +84,7 @@ export const naver = (options: NaverOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<NaverProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<NaverProfile>(
 				options.userInfoEndpoint ?? "https://openapi.naver.com/v1/nid/me",
 				{
 					headers: {

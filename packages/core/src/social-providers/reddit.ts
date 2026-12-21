@@ -1,9 +1,9 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type {
 	OAuthProvider,
 	ProviderOptions,
 	TokenEndpointAuth,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -84,7 +84,7 @@ export const reddit = (options: RedditOptions) => {
 				return options.getUserInfo(token);
 			}
 
-			const { data: profile, error } = await betterFetch<RedditProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<RedditProfile>(
 				options.userInfoEndpoint ?? "https://oauth.reddit.com/api/v1/me",
 				{
 					headers: {

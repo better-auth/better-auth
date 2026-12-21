@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -152,7 +152,7 @@ export const dropbox = (options: DropboxOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<DropboxProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<DropboxProfile>(
 				options.userInfoEndpoint ??
 					"https://api.dropboxapi.com/2/users/get_current_account",
 				{

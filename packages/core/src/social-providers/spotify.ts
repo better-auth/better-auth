@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -79,7 +79,7 @@ export const spotify = (options: SpotifyOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<SpotifyProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<SpotifyProfile>(
 				options.userInfoEndpoint ?? "https://api.spotify.com/v1/me",
 				{
 					method: "GET",

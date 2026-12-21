@@ -1,7 +1,7 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -129,7 +129,7 @@ export const salesforce = (options: SalesforceOptions) => {
 			}
 
 			try {
-				const { data: user } = await betterFetch<SalesforceProfile>(
+				const { data: user } = await fetchRefusingRedirects<SalesforceProfile>(
 					options.userInfoEndpoint ?? userInfoEndpoint,
 					{
 						headers: {

@@ -1,4 +1,3 @@
-import { betterFetch } from "@better-fetch/fetch";
 import { decodeJwt, importJWK } from "jose";
 import { logger } from "../env";
 import { APIError, BetterAuthError } from "../error";
@@ -226,7 +225,7 @@ export const cognito = (options: CognitoOptions) => {
 
 			if (token.accessToken) {
 				try {
-					const { data: userInfo } = await betterFetch<CognitoProfile>(
+					const { data: userInfo } = await fetchRefusingRedirects<CognitoProfile>(
 						userInfoEndpoint,
 						{
 							headers: {

@@ -1,5 +1,5 @@
-import { betterFetch } from "@better-fetch/fetch";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
@@ -78,7 +78,7 @@ export const linkedin = (options: LinkedInOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<LinkedInProfile>(
+			const { data: profile, error } = await fetchRefusingRedirects<LinkedInProfile>(
 				options.userInfoEndpoint ?? "https://api.linkedin.com/v2/userinfo",
 				{
 					method: "GET",
