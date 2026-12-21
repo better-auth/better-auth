@@ -1,6 +1,6 @@
 import type { User } from "@better-auth/core/db";
 import { isDevelopment } from "@better-auth/core/env";
-import { isPublicRoutableHost } from "@better-auth/core/utils/host";
+import { isLoopbackHost, isPublicRoutableHost } from "@better-auth/core/utils/host";
 import { base64 } from "@better-auth/utils/base64";
 import electron from "electron";
 import type { ElectronClientOptions } from "./client";
@@ -48,7 +48,10 @@ export async function fetchUserImage(
 		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
 			return null;
 		}
-		if (!isDevelopment() && !isPublicRoutableHost(parsed.hostname)) return null;
+		const isAllowedHost =
+			isPublicRoutableHost(parsed.hostname) ||
+			(isDevelopment() && isLoopbackHost(parsed.hostname));
+		if (!isAllowedHost) return null;
 		resolvedUrl = parsed.href;
 	} catch {
 		return null;
@@ -60,12 +63,30 @@ export async function fetchUserImage(
 		customValidator: validateImage = detectImageType,
 	} = options?.userImageProxy ?? {};
 
-	const response = await net.fetch(resolvedUrl, {
-		method: "GET",
-		headers: { accept },
-	});
+	let response: Response;
+	try {
+		response = await net.fetch(resolvedUrl, {
+			method: "GET",
+			headers: { accept },
+			redirect: "manual",
+		});
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			/ERR_UNSAFE_REDIRECT|redirect/i.test(error.message)
+		) {
+			return null;
+		}
+		throw error;
+	}
 
-	if (!response.ok) return null;
+	if (
+		response.type === "opaqueredirect" ||
+		(response.status >= 300 && response.status < 400) ||
+		!response.ok
+	) {
+		return null;
+	}
 
 	const contentType = response.headers.get("content-type");
 	if (
