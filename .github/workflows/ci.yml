@@ -182,6 +182,10 @@ jobs:
         if: matrix.node-version == '26.x'
         run: pnpm --filter @better-auth/release-tooling test
 
+      - name: Test docs
+        if: matrix.node-version == '26.x'
+        run: pnpm exec vitest run --project docs
+
       - name: Rebuild native bindings for matrix node
         run: pnpm -r rebuild better-sqlite3
 

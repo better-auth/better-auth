@@ -52,6 +52,7 @@ it("keeps step and tab labels around nested install commands", async () => {
 	);
 	expect(markdown).toContain("### Set up the schema");
 	expect(markdown).toContain("### migrate");
+	expect(markdown).not.toMatch(/<\/?(?:Tabs?\b|CodeBlockTab)/);
 	expect(markdown).toMatch(/^```bash\nnpx auth migrate\n```$/m);
 });
 
@@ -59,7 +60,9 @@ it("leaves unrelated tabs intact", async () => {
 	const markdown = await renderMarkdown(
 		'<Tabs>\n  <Tab value="React">\n    Example\n  </Tab>\n</Tabs>',
 	);
-	expect(markdown).toContain('<Tab value="React">');
+	expect(markdown).toMatch(
+		/<Tabs>\s*<Tab value="React">\s*Example\s*<\/Tab>\s*<\/Tabs>/,
+	);
 });
 
 it.each([
