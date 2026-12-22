@@ -32,6 +32,7 @@ type JSONObject = Record<string, unknown>;
 
 type MergeTarget = {
 	paths: object;
+	webhooks?: object;
 	components: object;
 	tags: { name: string }[];
 };
@@ -47,26 +48,118 @@ const HTTP_METHODS = [
 	"trace",
 ];
 
-const COMPONENT_REF = /^(#\/components\/[^/]+\/[^/]+)(.*)$/;
+const COMPONENT_REF = /^(#\/components\/[^/]+\/)([^/]+)(.*)$/;
 
-function rewriteRefs(value: unknown, refs: Map<string, string>): unknown {
-	if (Array.isArray(value)) {
-		return value.map((item) => rewriteRefs(item, refs));
-	}
-	if (value && typeof value === "object") {
-		return Object.fromEntries(
-			Object.entries(value).map(([key, entry]) => [
-				key,
-				rewriteRefs(entry, refs),
+/**
+ * Fields whose value is a map, so its keys are names chosen by the author and
+ * not OpenAPI keywords.
+ */
+const MAP_FIELDS = new Set([
+	"$defs",
+	"callbacks",
+	"content",
+	"definitions",
+	"dependentSchemas",
+	"encoding",
+	"examples",
+	"headers",
+	"links",
+	"patternProperties",
+	"properties",
+	"responses",
+	"variables",
+]);
+
+const LITERAL_FIELDS = new Set([
+	"const",
+	"default",
+	"enum",
+	"example",
+	"value",
+]);
+
+/**
+ * New names of the components that were renamed, by their original reference.
+ */
+type RenamedComponents = Map<string, string>;
+
+function renameRef(ref: string, renamed: RenamedComponents) {
+	return ref.replace(
+		COMPONENT_REF,
+		(_, prefix: string, name: string, rest: string) =>
+			`${prefix}${renamed.get(`${prefix}${name}`) ?? name}${rest}`,
+	);
+}
+
+function renameSecuritySchemes(
+	security: JSONObject[],
+	renamed: RenamedComponents,
+) {
+	return security.map((requirement) =>
+		Object.fromEntries(
+			Object.entries(requirement).map(([name, scopes]) => [
+				renamed.get(`#/components/securitySchemes/${name}`) ?? name,
+				scopes,
 			]),
-		);
+		),
+	);
+}
+
+function renameDiscriminator(
+	discriminator: JSONObject,
+	renamed: RenamedComponents,
+) {
+	if (!discriminator.mapping) return discriminator;
+	return {
+		...discriminator,
+		// Values can be a reference or the plain name of a schema.
+		mapping: Object.fromEntries(
+			Object.entries(discriminator.mapping as Record<string, string>).map(
+				([key, value]) => [
+					key,
+					renamed.get(`#/components/schemas/${value}`) ??
+						renameRef(value, renamed),
+				],
+			),
+		),
+	};
+}
+
+function renameComponents(
+	value: unknown,
+	renamed: RenamedComponents,
+	isMap = false,
+): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => renameComponents(item, renamed));
 	}
-	if (typeof value === "string") {
-		const [, ref, rest] = COMPONENT_REF.exec(value) ?? [];
-		const renamed = ref && refs.get(ref);
-		return renamed ? `${renamed}${rest}` : value;
+	if (!value || typeof value !== "object") {
+		return value;
 	}
-	return value;
+	return Object.fromEntries(
+		Object.entries(value).map(([key, entry]) => {
+			if (isMap) {
+				return [key, renameComponents(entry, renamed)];
+			}
+			if (key === "$ref" && typeof entry === "string") {
+				return [key, renameRef(entry, renamed)];
+			}
+			if (key === "discriminator") {
+				return [key, renameDiscriminator(entry, renamed)];
+			}
+			if (key === "security" && Array.isArray(entry)) {
+				return [key, renameSecuritySchemes(entry, renamed)];
+			}
+			// `examples` is a list of literals in schemas and a map everywhere else.
+			if (
+				LITERAL_FIELDS.has(key) ||
+				(key === "examples" && Array.isArray(entry))
+			) {
+				return [key, entry];
+			}
+			return [key, renameComponents(entry, renamed, MAP_FIELDS.has(key))];
+		}),
+	);
 }
 
 function getUniqueName(name: string, isTaken: (name: string) => boolean) {
@@ -81,55 +174,54 @@ function getUniqueName(name: string, isTaken: (name: string) => boolean) {
 
 /**
  * Add the components of a document to the target, renaming the ones whose name
- * is already used. Returns the renamed references.
+ * is already used.
  */
 function mergeComponents(
 	target: Record<string, JSONObject>,
 	source: Record<string, JSONObject>,
 ) {
-	const refs = new Map<string, string>();
-	const names = new Map<string, string>();
+	const renamed: RenamedComponents = new Map();
 	for (const [kind, entries] of Object.entries(source)) {
-		const existing = target[kind] ?? {};
+		const existingNames = new Set(Object.keys(target[kind] ?? {}));
+		const usedNames = new Set([...existingNames, ...Object.keys(entries)]);
 		for (const name of Object.keys(entries)) {
-			const uniqueName = getUniqueName(
-				name,
-				(candidate) =>
-					candidate in existing || (candidate !== name && candidate in entries),
+			if (!existingNames.has(name)) continue;
+			const uniqueName = getUniqueName(name, (candidate) =>
+				usedNames.has(candidate),
 			);
-			const ref = `#/components/${kind}/${uniqueName}`;
-			names.set(`#/components/${kind}/${name}`, uniqueName);
-			if (uniqueName !== name) {
-				refs.set(`#/components/${kind}/${name}`, ref);
-			}
+			usedNames.add(uniqueName);
+			renamed.set(`#/components/${kind}/${name}`, uniqueName);
 		}
 	}
 	for (const [kind, entries] of Object.entries(source)) {
-		const merged = { ...target[kind] };
-		for (const [name, entry] of Object.entries(entries)) {
-			merged[names.get(`#/components/${kind}/${name}`)!] = rewriteRefs(
-				entry,
-				refs,
-			);
-		}
-		target[kind] = merged;
+		target[kind] = {
+			...target[kind],
+			...Object.fromEntries(
+				Object.entries(entries).map(([name, entry]) => [
+					renamed.get(`#/components/${kind}/${name}`) ?? name,
+					renameComponents(entry, renamed),
+				]),
+			),
+		};
 	}
-	return refs;
+	return renamed;
 }
 
-function renameSecuritySchemes(
-	security: JSONObject[],
-	refs: Map<string, string>,
-) {
-	return security.map((requirement) =>
-		Object.fromEntries(
-			Object.entries(requirement).map(([name, scopes]) => [
-				refs.get(`#/components/securitySchemes/${name}`)?.split("/").pop() ??
-					name,
-				scopes,
-			]),
-		),
-	);
+/**
+ * Inline a path item defined in `components.pathItems`, since its operations
+ * need the defaults of the document as well.
+ */
+function resolvePathItem(
+	pathItem: JSONObject,
+	components: Record<string, JSONObject>,
+): JSONObject {
+	const { $ref, ...rest } = pathItem;
+	const name =
+		typeof $ref === "string" && $ref.startsWith("#/components/pathItems/")
+			? $ref.slice("#/components/pathItems/".length)
+			: undefined;
+	const component = name && components.pathItems?.[name];
+	return component ? { ...component, ...rest } : pathItem;
 }
 
 /**
@@ -145,47 +237,72 @@ export async function mergeDocuments(
 		method: string,
 	) => string | undefined,
 ) {
-	const paths = target.paths as Record<string, JSONObject>;
-	const components = target.components as Record<string, JSONObject>;
-
 	for (const source of [sources].flat()) {
 		const document = typeof source === "function" ? await source() : source;
-		const refs = mergeComponents(
+		const components = (document.components ?? {}) as Record<
+			string,
+			JSONObject
+		>;
+		const renamed = mergeComponents(
+			target.components as Record<string, JSONObject>,
 			components,
-			(document.components ?? {}) as Record<string, JSONObject>,
 		);
+		const security = renameSecuritySchemes(
+			(document.security ?? []) as JSONObject[],
+			renamed,
+		);
+
+		const mergePathItems = (
+			existing: Record<string, JSONObject>,
+			pathItems: object,
+			defaults?: JSONObject,
+		) => {
+			for (const [path, value] of Object.entries(pathItems)) {
+				if (path in existing) {
+					ctx.logger.warn(
+						`"${path}" from the OpenAPI document "${document.info.title}" is already defined and will be skipped.`,
+					);
+					continue;
+				}
+				const pathItem = renameComponents(
+					resolvePathItem(value, components),
+					renamed,
+				) as JSONObject;
+				for (const method of HTTP_METHODS) {
+					const operation = pathItem[method] as JSONObject | undefined;
+					if (!operation) continue;
+					const tags = operation.tags as string[] | undefined;
+					pathItem[method] = {
+						...operation,
+						tags: tags?.length ? tags : [document.info.title],
+						operationId: getOperationId(
+							operation.operationId as string | undefined,
+							method,
+						),
+						security: operation.security ?? security,
+					};
+				}
+				existing[path] = { ...defaults, ...pathItem };
+			}
+		};
+
 		// The top-level server and security of the generated document only apply to
 		// Better Auth endpoints, so they need to be overridden on each path.
-		const servers = document.servers?.length
-			? document.servers
-			: [{ url: getOrigin(ctx.baseURL) ?? "/" }];
-
-		for (const [path, value] of Object.entries(document.paths ?? {})) {
-			if (path in paths) {
-				ctx.logger.warn(
-					`The path "${path}" from the OpenAPI document "${document.info.title}" is already defined and will be skipped.`,
-				);
-				continue;
-			}
-			const pathItem = rewriteRefs(value, refs) as JSONObject;
-			for (const method of HTTP_METHODS) {
-				const operation = pathItem[method] as JSONObject | undefined;
-				if (!operation) continue;
-				const tags = operation.tags as string[] | undefined;
-				pathItem[method] = {
-					...operation,
-					tags: tags?.length ? tags : [document.info.title],
-					operationId: getOperationId(
-						operation.operationId as string | undefined,
-						method,
-					),
-					security: renameSecuritySchemes(
-						(operation.security ?? document.security ?? []) as JSONObject[],
-						refs,
-					),
-				};
-			}
-			paths[path] = { servers, ...pathItem };
+		mergePathItems(
+			target.paths as Record<string, JSONObject>,
+			document.paths ?? {},
+			{
+				servers: document.servers?.length
+					? document.servers
+					: [{ url: getOrigin(ctx.baseURL) ?? "/" }],
+			},
+		);
+		if (document.webhooks) {
+			target.webhooks ??= {};
+			mergePathItems(
+				target.webhooks as Record<string, JSONObject>,
+				document.webhooks,
+			);
 		}
 
 		for (const tag of document.tags ?? []) {

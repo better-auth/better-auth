@@ -1379,6 +1379,174 @@ describe("open-api options", async () => {
 		});
 	});
 
+	it("should give every renamed component its own name", async () => {
+		const createDocument = (names: string[]) => ({
+			openapi: "3.1.0",
+			info: { title: "Store API" },
+			components: {
+				schemas: Object.fromEntries(
+					names.map((name) => [name, { type: "object", title: name }]),
+				),
+			},
+		});
+		const existing = Array.from({ length: 20 }, (_, i) => `User${i + 2}`);
+		const { schemas } = await getSchema({
+			documents: [createDocument(existing), createDocument(["User", "User2"])],
+		});
+		expect(schemas.User22).toHaveProperty("title", "User");
+		expect(schemas.User23).toHaveProperty("title", "User2");
+	});
+
+	it("should only rewrite references when renaming components", async () => {
+		const ref = "#/components/schemas/User";
+		const { schemas, paths } = await getSchema({
+			documents: {
+				...document,
+				paths: {
+					"/api/users": {
+						get: {
+							description: ref,
+							responses: {
+								default: {
+									description: "OK",
+									content: {
+										"application/json": {
+											schema: { $ref: ref },
+											examples: { user: { value: { $ref: ref } } },
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				components: {
+					schemas: {
+						User: { type: "object" },
+						Link: {
+							type: "object",
+							properties: {
+								default: { $ref: ref },
+								target: { type: "string", enum: [ref], default: ref },
+							},
+							example: { $ref: ref },
+						},
+					},
+				},
+			},
+		});
+		expect(schemas.Link).toEqual({
+			type: "object",
+			properties: {
+				default: { $ref: `${ref}2` },
+				target: { type: "string", enum: [ref], default: ref },
+			},
+			example: { $ref: ref },
+		});
+		expect(paths["/api/users"]?.get).toMatchObject({
+			description: ref,
+			responses: {
+				default: {
+					content: {
+						"application/json": {
+							schema: { $ref: `${ref}2` },
+							examples: { user: { value: { $ref: ref } } },
+						},
+					},
+				},
+			},
+		});
+	});
+
+	it("should rename schemas in discriminator mappings", async () => {
+		const { schemas } = await getSchema({
+			documents: {
+				...document,
+				components: {
+					schemas: {
+						User: { type: "object" },
+						Customer: {
+							oneOf: [{ $ref: "#/components/schemas/User" }],
+							discriminator: {
+								propertyName: "type",
+								mapping: {
+									name: "User",
+									ref: "#/components/schemas/User",
+									other: "Guest",
+								},
+							},
+						},
+					},
+				},
+			},
+		});
+		expect(schemas.Customer).toHaveProperty("discriminator.mapping", {
+			name: "User2",
+			ref: "#/components/schemas/User2",
+			other: "Guest",
+		});
+	});
+
+	it("should apply document defaults to referenced path items", async () => {
+		const { paths } = await getSchema({
+			documents: {
+				...document,
+				paths: {
+					"/api/shared": { $ref: "#/components/pathItems/Shared" },
+				},
+				components: {
+					...document.components,
+					pathItems: {
+						Shared: {
+							get: { responses: {} },
+							post: { security: [{ bearerAuth: ["write"] }], responses: {} },
+						},
+					},
+				},
+			},
+		});
+		expect(paths["/api/shared"]).toMatchObject({
+			servers: [{ url: baseURL }],
+			get: { tags: ["Store API"], security: [{ bearerAuth2: [] }] },
+			post: { security: [{ bearerAuth2: ["write"] }] },
+		});
+		expect(paths["/api/shared"]).not.toHaveProperty("$ref");
+	});
+
+	it("should include the webhooks of a document", async () => {
+		const schema = await getSchema({
+			documents: {
+				...document,
+				webhooks: {
+					orderCreated: {
+						post: {
+							requestBody: {
+								content: {
+									"application/json": {
+										schema: { $ref: "#/components/schemas/User" },
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		});
+		expect(schema).toHaveProperty("webhooks.orderCreated.post", {
+			tags: ["Store API"],
+			operationId: undefined,
+			security: [{ bearerAuth2: [] }],
+			requestBody: {
+				content: {
+					"application/json": {
+						schema: { $ref: "#/components/schemas/User2" },
+					},
+				},
+			},
+		});
+		expect(await getSchema({})).not.toHaveProperty("webhooks");
+	});
+
 	it("should not modify the provided document", async () => {
 		const original = structuredClone(document);
 		await getSchema({ documents: document });
