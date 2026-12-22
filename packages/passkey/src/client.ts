@@ -26,6 +26,7 @@ import type { passkey } from ".";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import type { Passkey } from "./types";
 import { PACKAGE_VERSION } from "./version";
+import { mapRegistrationError } from "./webauthn-error";
 
 type AddPasskeyResponse = Passkey & {
 	session?: Session;
@@ -250,29 +251,19 @@ export const getPasskeyActions = (
 			}
 			return verified;
 		} catch (e) {
+			const code = mapRegistrationError(e);
+			if (code) {
+				return {
+					data: null,
+					error: {
+						code,
+						message: PASSKEY_ERROR_CODES[code].message,
+						status: 400,
+						statusText: "BAD_REQUEST",
+					},
+				};
+			}
 			if (e instanceof WebAuthnError) {
-				if (e.code === "ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED") {
-					return {
-						data: null,
-						error: {
-							code: e.code,
-							message: PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED.message,
-							status: 400,
-							statusText: "BAD_REQUEST",
-						},
-					};
-				}
-				if (e.code === "ERROR_CEREMONY_ABORTED") {
-					return {
-						data: null,
-						error: {
-							code: e.code,
-							message: PASSKEY_ERROR_CODES.REGISTRATION_CANCELLED.message,
-							status: 400,
-							statusText: "BAD_REQUEST",
-						},
-					};
-				}
 				return {
 					data: null,
 					error: {
