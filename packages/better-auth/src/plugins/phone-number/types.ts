@@ -1,6 +1,7 @@
 import type { Awaitable, GenericEndpointContext } from "@better-auth/core";
 import type { User } from "../../types";
 import type { InferOptionSchema } from "../../types/plugins";
+import type { OTPSendRateLimit } from "../../utils/otp-send-rate-limit";
 import type { schema } from "./schema";
 
 export interface UserWithPhoneNumber extends User {
@@ -14,6 +15,14 @@ export interface PhoneNumberOptions {
 	 * @default 6
 	 */
 	otpLength?: number | undefined;
+	/**
+	 * Limit how often a code can be requested for the same phone number, whatever IP
+	 * the requests come from. Applies on top of the IP-based rate limit, and only
+	 * when rate limiting is enabled.
+	 *
+	 * @default undefined (no per-number limit)
+	 */
+	sendRateLimit?: OTPSendRateLimit | undefined;
 	/**
 	 * Required callback to deliver the phone verification OTP.
 	 *

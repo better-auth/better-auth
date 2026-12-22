@@ -438,6 +438,24 @@ export const auth = betterAuth({
 })
 ```
 
+* `sendRateLimit`: Limits how many codes can be requested for the same email address within a time window, in seconds. Not set by default. It applies on top of the IP-based rate limit, so changing IP address doesn't get around it. Requests over the limit return a 429 error with code `TOO_MANY_OTP_REQUESTS` and an `X-Retry-After` header, and the last code sent stays valid. It uses your [rate limit storage](/docs/concepts/rate-limit) and only applies when rate limiting is enabled.
+
+```ts title="auth.ts"
+emailOTP({
+    sendRateLimit: { // [!code highlight]
+        window: 300, // [!code highlight]
+        max: 3, // [!code highlight]
+    }, // [!code highlight]
+    async sendVerificationOTP({ email, otp, type }) {
+        // send the OTP
+    },
+})
+```
+
+<Callout type="warn">
+  Anyone who knows an email address can use up its limit, which stops its owner from requesting a code until the window ends. Keep the window short.
+</Callout>
+
 * `storeOTP`: The method used to transform the OTP before it is stored by Better Auth's verification layer, whether `encrypted`, `hashed` or `plain` text. Default is `plain` text.
 
 <Callout>

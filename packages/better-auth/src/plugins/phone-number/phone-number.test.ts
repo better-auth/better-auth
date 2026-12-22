@@ -3374,3 +3374,49 @@ describe("phone number OTP issuance vetoed by a verification hook", () => {
 		expect(sendOTP).not.toHaveBeenCalled();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11162
+ */
+describe("phone number send rate limit", async () => {
+	const sent: string[] = [];
+	const { auth } = await getTestInstance({
+		rateLimit: {
+			enabled: true,
+			customRules: { "/*": { window: 1, max: 1000 } },
+		},
+		plugins: [
+			phoneNumber({
+				async sendOTP({ phoneNumber }) {
+					sent.push(phoneNumber);
+				},
+				sendRateLimit: { window: 300, max: 2 },
+			}),
+		],
+	});
+	let ip = 0;
+	const send = (path: string, phoneNumber: string) =>
+		auth.handler(
+			new Request(`http://localhost:3000/api/auth/phone-number/${path}`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-forwarded-for": `203.0.113.${++ip}`,
+				},
+				body: JSON.stringify({ phoneNumber }),
+			}),
+		);
+
+	it("limits codes per number across client IPs and endpoints", async () => {
+		const number = "+251911000001";
+		expect((await send("send-otp", number)).status).toBe(200);
+		expect((await send("request-password-reset", number)).status).toBe(200);
+		const limited = await send("send-otp", number);
+		expect(limited.status).toBe(429);
+		expect(await limited.json()).toMatchObject({
+			code: "TOO_MANY_OTP_REQUESTS",
+		});
+		expect(sent).toEqual([number]);
+		expect((await send("send-otp", "+251911000002")).status).toBe(200);
+	});
+});

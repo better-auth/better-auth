@@ -14,6 +14,7 @@ import { symmetricDecrypt } from "../../crypto";
 import { revokeUnprovenAccountAccess } from "../../db/revoke-unproven-account-access";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
 import { restoreVerification } from "../../db/verification";
+import { assertOTPSendAllowed } from "../../utils/otp-send-rate-limit";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -133,6 +134,12 @@ export const sendVerificationOTP = (opts: RequiredEmailOTPOptions) =>
 					message: "Invalid OTP type",
 				});
 			}
+			await assertOTPSendAllowed(ctx, {
+				limit: opts.sendRateLimit,
+				plugin: "email-otp",
+				recipient: email,
+				error: ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+			});
 			const identifier = toOTPIdentifier(ctx.body.type, email);
 			const otp = await resolveOTP(ctx, opts, email, ctx.body.type);
 
@@ -751,6 +758,12 @@ export const requestPasswordResetEmailOTP = (opts: RequiredEmailOTPOptions) =>
 			if (!isValidEmail.success) {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 			}
+			await assertOTPSendAllowed(ctx, {
+				limit: opts.sendRateLimit,
+				plugin: "email-otp",
+				recipient: email,
+				error: ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+			});
 			const identifier = toOTPIdentifier("forget-password", email);
 			const otp = await resolveOTP(ctx, opts, email, "forget-password");
 			const user = await ctx.context.internalAdapter.findUserByEmail(email);
@@ -854,6 +867,12 @@ export const forgetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) => {
 			if (!isValidEmail.success) {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 			}
+			await assertOTPSendAllowed(ctx, {
+				limit: opts.sendRateLimit,
+				plugin: "email-otp",
+				recipient: email,
+				error: ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+			});
 			const identifier = toOTPIdentifier("forget-password", email);
 			const otp = await resolveOTP(ctx, opts, email, "forget-password");
 			const user = await ctx.context.internalAdapter.findUserByEmail(email);
@@ -1068,6 +1087,13 @@ export const requestEmailChangeEmailOTP = (opts: RequiredEmailOTPOptions) =>
 					message: "Email is the same",
 				});
 			}
+
+			await assertOTPSendAllowed(ctx, {
+				limit: opts.sendRateLimit,
+				plugin: "email-otp",
+				recipient: newEmail,
+				error: ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+			});
 
 			if (opts.changeEmail?.verifyCurrentEmail) {
 				if (!ctx.body.otp) {

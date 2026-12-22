@@ -17,6 +17,7 @@ import {
 } from "../../db/verification";
 import { HIDE_METADATA } from "../../utils";
 import { getDate } from "../../utils/date";
+import { assertOTPSendAllowed } from "../../utils/otp-send-rate-limit";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -238,6 +239,12 @@ export const signInPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 						PHONE_NUMBER_ERROR_CODES.SEND_OTP_NOT_IMPLEMENTED,
 					);
 				}
+				await assertOTPSendAllowed(ctx, {
+					limit: opts.sendRateLimit,
+					plugin: "phone-number",
+					recipient: phoneNumber,
+					error: PHONE_NUMBER_ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+				});
 				const otp = await issuePhoneNumberOTP(
 					ctx,
 					opts,
@@ -381,6 +388,12 @@ export const sendPhoneNumberOTP = (opts: RequiredPhoneNumberOptions) =>
 				}
 			}
 
+			await assertOTPSendAllowed(ctx, {
+				limit: opts.sendRateLimit,
+				plugin: "phone-number",
+				recipient: ctx.body.phoneNumber,
+				error: PHONE_NUMBER_ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+			});
 			const code = await issuePhoneNumberOTP(
 				ctx,
 				opts,
@@ -875,6 +888,12 @@ export const requestPasswordResetPhoneNumber = (
 			},
 		},
 		async (ctx) => {
+			await assertOTPSendAllowed(ctx, {
+				limit: opts.sendRateLimit,
+				plugin: "phone-number",
+				recipient: ctx.body.phoneNumber,
+				error: PHONE_NUMBER_ERROR_CODES.TOO_MANY_OTP_REQUESTS,
+			});
 			const user = await ctx.context.adapter.findOne<UserWithPhoneNumber>({
 				model: "user",
 				where: [

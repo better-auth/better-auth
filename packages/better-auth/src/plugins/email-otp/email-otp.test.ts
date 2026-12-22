@@ -3803,3 +3803,142 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		expect(sendVerificationOTP).not.toHaveBeenCalled();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11162
+ */
+describe("email OTP send rate limit", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	const setup = async (
+		storage: "memory" | "database",
+		options?: Partial<Parameters<typeof emailOTP>[0]>,
+		enabled = true,
+	) => {
+		const sent: string[] = [];
+		const instance = await getTestInstance({
+			rateLimit: {
+				enabled,
+				storage,
+				customRules: { "/*": { window: 1, max: 1000 } },
+			},
+			plugins: [
+				emailOTP({
+					async sendVerificationOTP({ email }) {
+						sent.push(email);
+					},
+					sendRateLimit: { window: 300, max: 2 },
+					...options,
+				}),
+			],
+		});
+		let ip = 0;
+		const send = (
+			email: string,
+			path = "/email-otp/send-verification-otp",
+			body: Record<string, unknown> = { email, type: "sign-in" },
+		) =>
+			instance.auth.handler(
+				new Request(`http://localhost:3000/api/auth${path}`, {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-forwarded-for": `203.0.113.${++ip}`,
+					},
+					body: JSON.stringify(body),
+				}),
+			);
+		return { ...instance, sent, send };
+	};
+
+	it.for(["memory", "database"] as const)(
+		"limits codes per email across client IPs with %s storage",
+		async (storage) => {
+			vi.useFakeTimers();
+			const { send, sent } = await setup(storage);
+			const email = `victim-${storage}@example.com`;
+
+			expect((await send(email)).status).toBe(200);
+			expect((await send(email.toUpperCase())).status).toBe(200);
+			const limited = await send(email);
+			expect(limited.status).toBe(429);
+			expect(limited.headers.get("X-Retry-After")).toBe("300");
+			expect(await limited.json()).toMatchObject({
+				code: "TOO_MANY_OTP_REQUESTS",
+			});
+			expect(sent).toHaveLength(2);
+
+			expect((await send(`other-${storage}@example.com`)).status).toBe(200);
+
+			await vi.advanceTimersByTimeAsync(301_000);
+			expect((await send(email)).status).toBe(200);
+		},
+	);
+
+	it("keeps the last code valid when a request is refused", async () => {
+		let otp = "";
+		const { send, client } = await setup("memory", {
+			sendRateLimit: { window: 300, max: 1 },
+			async sendVerificationOTP(data) {
+				otp = data.otp;
+			},
+		});
+		const email = "keep-code@example.com";
+		await send(email);
+		expect((await send(email)).status).toBe(429);
+
+		const res = await client.$fetch("/sign-in/email-otp", {
+			method: "POST",
+			body: { email, otp },
+		});
+		expect(res.error).toBeNull();
+	});
+
+	it("shares the limit with password reset and does not reveal accounts", async () => {
+		const { send, testUser } = await setup("memory");
+		const responses = async (email: string) => {
+			const result: { status: number; body: unknown }[] = [];
+			for (const path of [
+				"/email-otp/request-password-reset",
+				"/forget-password/email-otp",
+				"/email-otp/request-password-reset",
+			]) {
+				const response = await send(email, path, { email });
+				result.push({ status: response.status, body: await response.json() });
+			}
+			return result;
+		};
+		const known = await responses(testUser.email);
+		expect(known.map(({ status }) => status)).toEqual([200, 200, 429]);
+		expect(await responses("nobody@example.com")).toEqual(known);
+	});
+
+	it("counts codes sent on sign-up without changing the sign-up response", async () => {
+		const { send, sent, client } = await setup("memory", {
+			sendRateLimit: { window: 300, max: 1 },
+			sendVerificationOnSignUp: true,
+		});
+		const signUp = (email: string) =>
+			client.signUp.email({ email, password: "password1234", name: "New" });
+
+		expect((await signUp("first@example.com")).error).toBeNull();
+		expect(sent).toEqual(["first@example.com"]);
+		expect((await send("first@example.com")).status).toBe(429);
+
+		expect((await send("second@example.com")).status).toBe(200);
+		expect((await signUp("second@example.com")).error).toBeNull();
+		expect(sent).toEqual(["first@example.com", "second@example.com"]);
+	});
+
+	it("does not limit by email when unset or when rate limiting is off", async () => {
+		const unset = await setup("memory", { sendRateLimit: undefined });
+		const disabled = await setup("memory", {}, false);
+		for (const { send } of [unset, disabled]) {
+			for (let i = 0; i < 4; i++) {
+				expect((await send("free@example.com")).status).toBe(200);
+			}
+		}
+	});
+});

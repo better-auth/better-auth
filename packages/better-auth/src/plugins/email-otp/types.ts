@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { OTPSendRateLimit } from "../../utils/otp-send-rate-limit";
 
 type WithRequired<T, K extends keyof T> = T & { [P in K]-?: T[P] };
 
@@ -130,4 +131,12 @@ export interface EmailOTPOptions {
 		window: number;
 		max: number;
 	};
+	/**
+	 * Limit how often a code can be requested for the same email, whatever IP
+	 * the requests come from. Applies on top of the IP-based rate limit, and only
+	 * when rate limiting is enabled.
+	 *
+	 * @default undefined (no per-email limit)
+	 */
+	sendRateLimit?: OTPSendRateLimit | undefined;
 }
