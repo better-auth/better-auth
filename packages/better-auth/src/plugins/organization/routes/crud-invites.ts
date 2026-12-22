@@ -863,10 +863,28 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				}
 
 				if (updatedSession) {
-					await setSessionCookie(ctx, {
-						session: updatedSession,
-						user: session.user,
-					});
+					const dontRememberMe = Boolean(
+						await ctx.getSignedCookie(
+							ctx.context.authCookies.dontRememberToken.name,
+							ctx.context.secret,
+						),
+					);
+					const remainingSeconds = Math.max(
+						0,
+						Math.floor(
+							(new Date(updatedSession.expiresAt).getTime() - Date.now()) /
+								1000,
+						),
+					);
+					await setSessionCookie(
+						ctx,
+						{
+							session: updatedSession,
+							user: session.user,
+						},
+						dontRememberMe,
+						dontRememberMe ? undefined : { maxAge: remainingSeconds },
+					);
 				}
 
 				return createdMember;
