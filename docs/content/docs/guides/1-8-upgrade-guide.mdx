@@ -99,6 +99,12 @@ A session created from an API key with `enableSessionForAPIKeys` is refused on t
 
 Expired verification rows are now also deleted when a single-use value, such as a magic link, an OTP, or an issued nonce, is used. Before, cleanup ran only when a value was looked up. A lookup that finds an expired row deletes the expired rows for that identifier. Deleting every expired row runs at most once a minute per server instance, after a lookup or a consumed single-use value. `verification.disableCleanup` turns off every one of these deletes.
 
+### Server code needs the runtime's `AsyncLocalStorage`
+
+The `edge` and `browser` exports of `@better-auth/core/async_hooks` now reject calls to `getAsyncLocalStorage()` when the runtime provides no implementation. Server requests, adapter operations, and transactions stop if context initialization fails. The browser auth client still works without `AsyncLocalStorage`.
+
+**What to do:** upgrade all copies of `@better-auth/core` together and restart your server. Check that your [server runtime](/docs/installation#mount-handler) exposes `AsyncLocalStorage` to your bundle before serving requests.
+
 ***
 
 ## Social and generic OAuth sign-in
