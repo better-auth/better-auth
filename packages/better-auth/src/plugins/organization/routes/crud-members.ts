@@ -922,9 +922,13 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 
+			// findMemberByOrgId attaches a trimmed `user` to the member; the
+			// removal hooks get the plain member, the shape removeMember passes.
+			const { user: _memberUser, ...memberForHooks } = member;
+
 			if (options?.organizationHooks?.beforeRemoveMember) {
 				await options.organizationHooks.beforeRemoveMember({
-					member,
+					member: memberForHooks,
 					user,
 					organization,
 				});
@@ -941,7 +945,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 
 			if (options?.organizationHooks?.afterRemoveMember) {
 				await options.organizationHooks.afterRemoveMember({
-					member,
+					member: memberForHooks,
 					user,
 					organization,
 				});

@@ -4267,6 +4267,7 @@ describe("delete cascade rollback", async () => {
 
 describe("organization leave runs the member removal hooks", async () => {
 	let hooksCalled: string[] = [];
+	let hookMemberHasUser: boolean[] = [];
 
 	const { auth, signInWithTestUser, cookieSetter } = await getTestInstance({
 		plugins: [
@@ -4274,9 +4275,11 @@ describe("organization leave runs the member removal hooks", async () => {
 				organizationHooks: {
 					beforeRemoveMember: async (data) => {
 						hooksCalled.push(`before:${data.member.userId}`);
+						hookMemberHasUser.push("user" in data.member);
 					},
 					afterRemoveMember: async (data) => {
 						hooksCalled.push(`after:${data.member.userId}`);
+						hookMemberHasUser.push("user" in data.member);
 					},
 				},
 				async sendInvitationEmail() {},
@@ -4298,6 +4301,7 @@ describe("organization leave runs the member removal hooks", async () => {
 
 	it("should run beforeRemoveMember and afterRemoveMember when a member leaves", async () => {
 		hooksCalled = [];
+		hookMemberHasUser = [];
 		const org = await client.organization.create({
 			name: "leave hooks org",
 			slug: "leave-hooks-org",
@@ -4326,6 +4330,8 @@ describe("organization leave runs the member removal hooks", async () => {
 
 		expect(leaveRes.error).toBeNull();
 		expect(hooksCalled).toEqual([`before:${userId}`, `after:${userId}`]);
+		// Same member shape removeMember hands the hooks: no nested `user`.
+		expect(hookMemberHasUser).toEqual([false, false]);
 
 		// The membership is gone, not just the hooks called.
 		const { members } = await auth.api.listMembers({
