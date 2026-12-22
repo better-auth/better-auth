@@ -19,7 +19,7 @@
     "@better-auth/sso": "workspace:*",
     "@better-auth/stripe": "workspace:*",
     "better-auth": "workspace:*",
-    "better-auth-harmony": "^1.3.0",
-    "stripe": "^23.0.0"
+    "better-auth-harmony": "^1.3.2",
+    "stripe": "^23.3.0"
   }
 }
