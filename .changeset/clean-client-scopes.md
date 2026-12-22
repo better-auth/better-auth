@@ -2,4 +2,4 @@
 "@better-auth/core": patch
 ---
 
-Client credentials token requests now accept scope arrays and normalize whitespace in returned scopes.
+`clientCredentialsToken` now handles token responses with a `scope` array or extra whitespace in a `scope` string.
