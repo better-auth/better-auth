@@ -69,7 +69,10 @@ export const ciba = (options: CibaOptions) => {
 	const extension: OAuthProviderExtension = {
 		name: "ciba",
 		grants: {
-			[CIBA_GRANT_TYPE]: createCibaGrantHandler(resolvedOptions),
+			[CIBA_GRANT_TYPE]: {
+				handler: createCibaGrantHandler(resolvedOptions),
+				allowDynamicClientRegistration: true,
+			},
 		},
 		// Another approval path turns off the provider's, so its consent page
 		// cannot approve a request and skip that path's checks.
