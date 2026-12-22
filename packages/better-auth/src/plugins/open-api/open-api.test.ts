@@ -1560,7 +1560,11 @@ describe("open-api options", async () => {
 	});
 
 	it("should update links to renamed operations", async () => {
-		const link = { operationId: "getOrder" };
+		const literals = {
+			parameters: { operationId: "getOrder" },
+			requestBody: { operationId: "getOrder", $ref: "getOrder" },
+		};
+		const link = { operationId: "getOrder", ...literals };
 		const { paths, components } = await getSchema({
 			documents: [
 				document,
@@ -1583,9 +1587,40 @@ describe("open-api options", async () => {
 		});
 		expect(paths["/legacy/orders"]?.get).toMatchObject({
 			operationId: "getOrderGet",
-			responses: { "200": { links: { self: { operationId: "getOrderGet" } } } },
+			responses: {
+				"200": {
+					links: { self: { operationId: "getOrderGet", ...literals } },
+				},
+			},
 		});
-		expect(components).toHaveProperty("links.Order.operationId", "getOrderGet");
+		expect(components).toHaveProperty("links.Order", {
+			operationId: "getOrderGet",
+			...literals,
+		});
+	});
+
+	it("should keep operationIds unique when a path item is reused", async () => {
+		const { paths, components } = await getSchema({
+			documents: {
+				openapi: "3.1.0",
+				info: { title: "Store API" },
+				paths: {
+					"/a": { $ref: "#/components/pathItems/Shared" },
+					"/b": { $ref: "#/components/pathItems/Shared" },
+				},
+				components: {
+					pathItems: {
+						Shared: { get: { operationId: "getShared", responses: {} } },
+					},
+				},
+			},
+		});
+		expect(paths["/a"]).toHaveProperty("get.operationId", "getShared");
+		expect(paths["/b"]).toHaveProperty("get.operationId", "getSharedGet");
+		expect(components).toHaveProperty(
+			"pathItems.Shared.get.operationId",
+			"getSharedGet2",
+		);
 	});
 
 	it("should apply document security to callback operations", async () => {
@@ -1624,7 +1659,19 @@ describe("open-api options", async () => {
 		expect(paths["/events"]?.post).toMatchObject({
 			callbacks: { onEvent: expected },
 		});
-		expect(components).toMatchObject({ callbacks: { Event: expected } });
+		expect(components).toMatchObject({
+			callbacks: {
+				Event: {
+					"{$request.body#/url}": {
+						post: {
+							operationId: "getOrderPost2",
+							security: [{ bearerAuth3: [] }],
+						},
+						put: { security: [] },
+					},
+				},
+			},
+		});
 	});
 
 	it("should not modify the provided document", async () => {

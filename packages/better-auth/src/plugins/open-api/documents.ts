@@ -63,10 +63,14 @@ const MAP_FIELDS = new Set([
 	"encoding",
 	"examples",
 	"headers",
-	"links",
+	"parameters",
+	"pathItems",
 	"patternProperties",
 	"properties",
+	"requestBodies",
 	"responses",
+	"schemas",
+	"securitySchemes",
 	"variables",
 ]);
 
@@ -85,6 +89,9 @@ type Renames = {
 	 * New names of components by their original reference.
 	 */
 	components: Map<string, string>;
+	/**
+	 * New operation ids for the links that point to them.
+	 */
 	operationIds: Map<string, string>;
 };
 
@@ -127,6 +134,27 @@ function renameDiscriminator(discriminator: JSONObject, renames: Renames) {
 	};
 }
 
+/**
+ * The parameters and request body of a link are literals, so only the fields
+ * that identify its target are renamed.
+ */
+function renameLinks(links: Record<string, JSONObject>, renames: Renames) {
+	return Object.fromEntries(
+		Object.entries(links).map(([name, link]) => [
+			name,
+			Object.fromEntries(
+				Object.entries(link).map(([key, value]) => {
+					if (typeof value !== "string") return [key, value];
+					if (key === "operationId") {
+						return [key, renames.operationIds.get(value) ?? value];
+					}
+					return [key, REF_FIELDS.has(key) ? renameRef(value, renames) : value];
+				}),
+			),
+		]),
+	);
+}
+
 function applyRenames(
 	value: unknown,
 	renames: Renames,
@@ -146,9 +174,8 @@ function applyRenames(
 			if (REF_FIELDS.has(key) && typeof entry === "string") {
 				return [key, renameRef(entry, renames)];
 			}
-			// Used by both operations and the links that point to them.
-			if (key === "operationId" && typeof entry === "string") {
-				return [key, renames.operationIds.get(entry) ?? entry];
+			if (key === "links") {
+				return [key, renameLinks(entry, renames)];
 			}
 			if (key === "discriminator") {
 				return [key, renameDiscriminator(entry, renames)];
@@ -313,33 +340,21 @@ export async function mergeDocuments(
 			(document.security ?? []) as JSONObject[],
 			renames,
 		);
-		const setDefaultSecurity = (pathItem: JSONObject) =>
-			visitOperations(pathItem, (operation) => {
+		const assignedIds = new Set<string>();
+		const setOperationDefaults = (pathItem: JSONObject) =>
+			visitOperations(pathItem, (operation, method) => {
 				operation.security ??= security;
+				const { operationId } = operation;
+				if (typeof operationId !== "string") return;
+				operation.operationId = assignedIds.has(operationId)
+					? getOperationId(operationId, method)
+					: renames.operationIds.get(operationId);
+				assignedIds.add(operationId);
 			});
-
-		const renamedComponents = Object.fromEntries(
-			Object.entries(components).map(([kind, entries]) => [
-				kind,
-				applyRenames(entries, renames, true) as JSONObject,
-			]),
-		);
-		getComponentPathItems(renamedComponents).forEach(setDefaultSecurity);
-		for (const [kind, entries] of Object.entries(renamedComponents)) {
-			targetComponents[kind] = {
-				...targetComponents[kind],
-				...Object.fromEntries(
-					Object.entries(entries).map(([name, entry]) => [
-						renames.components.get(`#/components/${kind}/${name}`) ?? name,
-						entry,
-					]),
-				),
-			};
-		}
 
 		const getMergedPathItem = (value: JSONObject) => {
 			const pathItem = applyRenames(value, renames) as JSONObject;
-			setDefaultSecurity(pathItem);
+			setOperationDefaults(pathItem);
 			for (const method of HTTP_METHODS) {
 				const operation = pathItem[method] as JSONObject | undefined;
 				if (operation && !(operation.tags as string[] | undefined)?.length) {
@@ -360,6 +375,23 @@ export async function mergeDocuments(
 					webhooks.map(([name, pathItem]) => [
 						name,
 						getMergedPathItem(pathItem),
+					]),
+				),
+			};
+		}
+
+		const renamedComponents = applyRenames(components, renames) as Record<
+			string,
+			JSONObject
+		>;
+		getComponentPathItems(renamedComponents).forEach(setOperationDefaults);
+		for (const [kind, entries] of Object.entries(renamedComponents)) {
+			targetComponents[kind] = {
+				...targetComponents[kind],
+				...Object.fromEntries(
+					Object.entries(entries).map(([name, entry]) => [
+						renames.components.get(`#/components/${kind}/${name}`) ?? name,
+						entry,
 					]),
 				),
 			};
