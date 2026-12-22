@@ -171,6 +171,48 @@ describe("kysely-adapter", () => {
 			expect(users.map((user) => user.name)).toEqual(["first", "second"]);
 			expect(users[0]).not.toHaveProperty("createdAt");
 		});
+
+		it("findMany with a join keeps rows when id is not selected", async ({
+			onTestFinished,
+		}) => {
+			const { adapter, db } = seededAdapter();
+			onTestFinished(() => db.destroy());
+
+			const sessions = await adapter.findMany({
+				model: "session",
+				where: [{ field: "token", value: "t-1" }],
+				select: ["token"],
+				join: { user: true },
+			});
+
+			expect(sessions).toEqual([
+				{
+					token: "t-1",
+					userId: "id-1",
+					user: expect.objectContaining({ name: "first" }),
+				},
+			]);
+		});
+
+		it("findOne with a join finds the row when id is not selected", async ({
+			onTestFinished,
+		}) => {
+			const { adapter, db } = seededAdapter();
+			onTestFinished(() => db.destroy());
+
+			const session = await adapter.findOne({
+				model: "session",
+				where: [{ field: "token", value: "t-1" }],
+				select: ["token"],
+				join: { user: true },
+			});
+
+			expect(session).toEqual({
+				token: "t-1",
+				userId: "id-1",
+				user: expect.objectContaining({ name: "first" }),
+			});
+		});
 	});
 
 	it("consumeOne deletes only the selected row for non-unique predicates", async () => {

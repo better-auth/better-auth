@@ -639,11 +639,16 @@ export const kyselyAdapter = (
 								);
 							}
 							if (select?.length && select.length > 0) {
-								b = b.select(
+								const columns = new Set(
 									select.map((field) =>
 										getFieldName({ model: modelKey, field }),
 									),
 								);
+								// Joined rows are grouped by the queried row's id.
+								if (join) {
+									columns.add(getFieldName({ model: modelKey, field: "id" }));
+								}
+								b = b.select([...columns]);
 							} else {
 								b = b.selectAll();
 							}
@@ -755,6 +760,10 @@ export const kyselyAdapter = (
 									columns.add(
 										getFieldName({ model: modelKey, field: sortBy.field }),
 									);
+								}
+								// Joined rows are grouped by the queried row's id.
+								if (join) {
+									columns.add(getFieldName({ model: modelKey, field: "id" }));
 								}
 								b = b.select([...columns]);
 							} else {
