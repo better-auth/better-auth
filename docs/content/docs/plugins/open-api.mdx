@@ -73,7 +73,58 @@ app.get("/docs", Scalar({
 }));
 ```
 
+### Adding Your Own Endpoints
+
+Pass an OpenAPI document of your own API to `documents` to show its endpoints on the same reference page as the Better Auth ones, where they can be tested the same way.
+
+The document can come from any tool that generates OpenAPI. Write it to a file as part of your build and import it, so your auth config doesn't need to describe any endpoints:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth"
+import { openAPI } from "better-auth/plugins"
+import apiDocument from "./generated/openapi.json" // [!code highlight]
+
+export const auth = betterAuth({
+    plugins: [
+        openAPI({
+            documents: apiDocument, // [!code highlight]
+        }),
+    ]
+})
+```
+
+You can also pass a function to generate the document on request, or an array to include several documents:
+
+```ts title="auth.ts"
+openAPI({
+    documents: [
+        apiDocument,
+        async () => {
+            const { getBillingDocument } = await import("./billing")
+            return getBillingDocument()
+        },
+    ],
+})
+```
+
+* Paths are relative to the `servers` of their document. Without `servers`, they are relative to the origin of your auth server, so use full paths such as `/api/orders`.
+* Endpoints without `tags` are grouped under the title of their document.
+* Components with a name that is already used, such as `User`, are renamed along with their references.
+* Paths that are already defined by Better Auth or an earlier document are skipped with a warning.
+
+<Callout>
+  Documents are included in an OpenAPI 3.1 schema without being converted. OpenAPI 3.0 documents work, but keywords that were removed in 3.1, such as `nullable`, may be ignored.
+</Callout>
+
 ## Configuration
+
+`enabled` - If set to `false`, the Open API schema is not generated, and both the schema and the reference endpoints return a 404. Default is `true`. Use it to expose the reference only in some environments:
+
+```ts title="auth.ts"
+openAPI({
+    enabled: process.env.NODE_ENV === "development",
+})
+```
 
 `path` - The path where the Open API reference is served. Default is `/api/auth/reference`. You can change it to any path you like, but keep in mind that it will be appended to the base path of your auth server.
 
@@ -84,3 +135,28 @@ This allows you to display both your application's API and Better Auth's authent
 `theme` - Allows you to change the theme of the OpenAPI reference page. Default is `default`.
 
 `nonce` - Allows you to pass a nonce string to the inline scripts for Content Security Policy (CSP) compliance. Default is `undefined`.
+
+`metadata` - Replaces the default Better Auth branding of the reference page and the generated schema:
+
+* `title` - The title of the page and the schema.
+* `description` - The description of the page and the schema.
+* `version` - The version of your API.
+* `favicon` - The URL or path of the favicon.
+* `defaultTag` - The `name` and `description` of the group that core endpoints are listed under. The default name is `Default`.
+
+```ts title="auth.ts"
+openAPI({
+    metadata: {
+        title: "Acme API",
+        description: "API reference for Acme",
+        version: "2.0.0",
+        favicon: "/favicon.svg",
+        defaultTag: {
+            name: "Authentication",
+            description: "Sign in and manage sessions",
+        },
+    },
+})
+```
+
+`documents` - Open API documents of your own endpoints to include in the reference. See [Adding Your Own Endpoints](#adding-your-own-endpoints).

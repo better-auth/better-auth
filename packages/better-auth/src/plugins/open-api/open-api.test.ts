@@ -6,6 +6,7 @@ import { getTestInstance } from "../../test-utils/test-instance";
 import { emailOTP } from "../email-otp";
 import { phoneNumber } from "../phone-number";
 import { username } from "../username";
+import type { OpenAPIOptions } from ".";
 import { openAPI } from ".";
 import type { OpenAPISchema, Path } from "./generator";
 
@@ -1170,5 +1171,217 @@ describe("open-api", async () => {
 		).toBeDefined();
 		expect(requestBodySchema.required).not.toContain("caughtOptional");
 		expect(requestBodySchema.required).not.toContain("preprocessedOptional");
+	});
+});
+
+describe("open-api options", async () => {
+	const baseURL = "http://localhost:3000";
+	const document = {
+		openapi: "3.1.0",
+		info: { title: "Store API", version: "2.0.0" },
+		security: [{ bearerAuth: [] }],
+		tags: [{ name: "Orders", description: "Manage orders" }],
+		paths: {
+			"/api/orders/{id}": {
+				get: {
+					operationId: "getOrder",
+					tags: ["Orders"],
+					parameters: [
+						{
+							name: "id",
+							in: "path",
+							required: true,
+							schema: { type: "string" },
+						},
+					],
+					responses: {
+						"200": {
+							description: "The order",
+							content: {
+								"application/json": {
+									schema: { $ref: "#/components/schemas/Order" },
+								},
+							},
+						},
+					},
+				},
+			},
+			"/api/health": {
+				get: {
+					security: [],
+					responses: { "200": { description: "OK" } },
+				},
+			},
+		},
+		components: {
+			schemas: {
+				User: { type: "object", properties: { nickname: { type: "string" } } },
+				Order: {
+					type: "object",
+					properties: { customer: { $ref: "#/components/schemas/User" } },
+				},
+			},
+			securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },
+		},
+	};
+
+	async function getSchema(options: OpenAPIOptions) {
+		const { auth } = await getTestInstance({ plugins: [openAPI(options)] });
+		const schema = await auth.api.generateOpenAPISchema();
+		return {
+			...schema,
+			paths: schema.paths as Record<string, Record<string, unknown>>,
+			schemas: schema.components.schemas as Record<string, unknown>,
+		};
+	}
+
+	async function getReference(options: OpenAPIOptions) {
+		const { auth } = await getTestInstance({ plugins: [openAPI(options)] });
+		const response = await auth.handler(
+			new Request(`${baseURL}/api/auth/reference`),
+		);
+		return response.text();
+	}
+
+	it.each([
+		{ options: {}, schema: 200, reference: 200 },
+		{ options: { enabled: true }, schema: 200, reference: 200 },
+		{ options: { enabled: false }, schema: 404, reference: 404 },
+		{ options: { disableDefaultReference: true }, schema: 200, reference: 404 },
+	])(
+		"should serve the endpoints according to $options",
+		async ({ options, schema, reference }) => {
+			const { auth } = await getTestInstance({ plugins: [openAPI(options)] });
+			const get = (path: string) =>
+				auth.handler(new Request(`${baseURL}/api/auth${path}`));
+			expect((await get("/open-api/generate-schema")).status).toBe(schema);
+			expect((await get("/reference")).status).toBe(reference);
+		},
+	);
+
+	it("should not generate the schema on the server when disabled", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [openAPI({ enabled: false })],
+		});
+		await expect(auth.api.generateOpenAPISchema()).rejects.toMatchObject({
+			status: "NOT_FOUND",
+		});
+	});
+
+	it("should use the default branding without metadata", async () => {
+		const html = await getReference({});
+		expect(html).toContain('"title":"Better Auth API"');
+		expect(html).toContain('"favicon":"data:image/svg+xml;utf8,');
+	});
+
+	it("should replace the default branding with metadata", async () => {
+		const options = {
+			metadata: {
+				title: "Acme",
+				description: "Acme API reference",
+				version: "3.0.0",
+				favicon: "/acme.svg",
+				defaultTag: { name: "Authentication", description: "Sign in to Acme" },
+			},
+		};
+		const schema = await getSchema(options);
+		expect(schema.info).toEqual({
+			title: "Acme",
+			description: "Acme API reference",
+			version: "3.0.0",
+		});
+		expect(schema.tags).toEqual([
+			{ name: "Authentication", description: "Sign in to Acme" },
+		]);
+		expect(schema.paths["/sign-in/email"]?.post).toMatchObject({
+			tags: ["Authentication"],
+		});
+
+		const html = await getReference(options);
+		expect(html).toContain("<title>Acme</title>");
+		expect(html).toContain('"favicon":"/acme.svg"');
+		expect(html).toContain(
+			'"metaData":{"title":"Acme","description":"Acme API reference"}',
+		);
+		expect(html).not.toContain("Better Auth");
+	});
+
+	it("should escape metadata in the reference page", async () => {
+		const html = await getReference({
+			metadata: { title: "</script><script>alert(1)</script>" },
+		});
+		expect(html).toContain("\\u003c/script>");
+		expect(html).not.toContain("<script>alert(1)");
+	});
+
+	it("should include the endpoints of a document", async () => {
+		const { paths, tags } = await getSchema({ documents: document });
+		expect(paths["/sign-in/email"]).toBeDefined();
+		expect(paths["/api/orders/{id}"]).toMatchObject({
+			servers: [{ url: baseURL }],
+			get: {
+				operationId: "getOrder",
+				tags: ["Orders"],
+				parameters: document.paths["/api/orders/{id}"].get.parameters,
+			},
+		});
+		expect(paths["/api/health"]?.get).toMatchObject({
+			tags: ["Store API"],
+			security: [],
+		});
+		expect(tags).toContainEqual(document.tags[0]);
+	});
+
+	it("should rename components that conflict with the generated ones", async () => {
+		const { paths, schemas, components } = await getSchema({
+			documents: document,
+		});
+		expect(schemas.User).toHaveProperty("properties.email");
+		expect(schemas.User2).toEqual(document.components.schemas.User);
+		expect(schemas.Order).toHaveProperty(
+			"properties.customer.$ref",
+			"#/components/schemas/User2",
+		);
+		expect(components.securitySchemes).toHaveProperty("bearerAuth2");
+		expect(paths["/api/orders/{id}"]?.get).toMatchObject({
+			security: [{ bearerAuth2: [] }],
+		});
+	});
+
+	it("should accept multiple documents and functions", async () => {
+		const { paths } = await getSchema({
+			documents: [
+				document,
+				async () => ({
+					openapi: "3.1.0",
+					info: { title: "Billing API", version: "1.0.0" },
+					servers: [{ url: "https://billing.example.com" }],
+					paths: { "/invoices": { get: { operationId: "getOrder" } } },
+				}),
+			],
+		});
+		expect(paths["/api/health"]).toBeDefined();
+		expect(paths["/invoices"]).toMatchObject({
+			servers: [{ url: "https://billing.example.com" }],
+			get: { operationId: "getOrderGet" },
+		});
+	});
+
+	it("should keep the Better Auth endpoint when a document defines the same path", async () => {
+		const { paths } = await getSchema({
+			documents: {
+				...document,
+				paths: { "/sign-in/email": { post: { operationId: "custom" } } },
+			},
+		});
+		expect(paths["/sign-in/email"]?.post).toMatchObject({
+			operationId: "signInEmail",
+		});
+	});
+
+	it("should not modify the provided document", async () => {
+		const original = structuredClone(document);
+		await getSchema({ documents: document });
+		expect(document).toEqual(original);
 	});
 });

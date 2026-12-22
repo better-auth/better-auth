@@ -13,6 +13,8 @@ import type {
 import * as z from "zod";
 import { getEndpoints } from "../../api";
 import { getAuthTables } from "../../db";
+import type { OpenAPIOptions } from ".";
+import { mergeDocuments } from "./documents";
 
 export interface Path {
 	get?: OpenAPIOperation | undefined;
@@ -889,7 +891,12 @@ function cloneOpenAPIValue<T>(value: T): T {
 	return value;
 }
 
-export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
+export async function generator(
+	ctx: AuthContext,
+	options: BetterAuthOptions,
+	openAPIOptions?: OpenAPIOptions | undefined,
+) {
+	const metadata = openAPIOptions?.metadata;
 	const baseEndpoints = getEndpoints(ctx, {
 		...options,
 		plugins: [],
@@ -941,6 +948,7 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 
 	const paths: Record<string, Path> = {};
 	const usedOperationIds = new Set<string>();
+	const defaultTag = metadata?.defaultTag?.name ?? "Default";
 
 	Object.entries(baseEndpoints.api).forEach(([_, value]) => {
 		if (!value.path || ctx.options.disabledPaths?.includes(value.path)) return;
@@ -959,7 +967,7 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 			paths[path] = {
 				...paths[path],
 				[method.toLowerCase()]: {
-					tags: ["Default", ...(options.metadata?.openapi?.tags || [])],
+					tags: [defaultTag, ...(options.metadata?.openapi?.tags || [])],
 					description: options.metadata?.openapi?.description,
 					operationId: getOperationId(
 						options.metadata?.openapi?.operationId,
@@ -989,7 +997,7 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 			paths[path] = {
 				...paths[path],
 				[method.toLowerCase()]: {
-					tags: ["Default", ...(options.metadata?.openapi?.tags || [])],
+					tags: [defaultTag, ...(options.metadata?.openapi?.tags || [])],
 					description: options.metadata?.openapi?.description,
 					operationId: getOperationId(
 						options.metadata?.openapi?.operationId,
@@ -1118,9 +1126,10 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 	const res = {
 		openapi: "3.1.1",
 		info: {
-			title: "Better Auth",
-			description: "API Reference for your Better Auth Instance",
-			version: "1.1.0",
+			title: metadata?.title ?? "Better Auth",
+			description:
+				metadata?.description ?? "API Reference for your Better Auth Instance",
+			version: metadata?.version ?? "1.1.0",
 		},
 		components: {
 			...components,
@@ -1151,12 +1160,22 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 		],
 		tags: [
 			{
-				name: "Default",
+				name: defaultTag,
 				description:
+					metadata?.defaultTag?.description ??
 					"Default endpoints that are included with Better Auth by default. These endpoints are not part of any plugin.",
 			},
 		],
 		paths,
 	};
+	if (openAPIOptions?.documents) {
+		await mergeDocuments(
+			ctx,
+			res,
+			openAPIOptions.documents,
+			(operationId, method) =>
+				getOperationId(operationId, method, usedOperationIds),
+		);
+	}
 	return res;
 }
