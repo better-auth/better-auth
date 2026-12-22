@@ -2,6 +2,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "@better-auth/core";
 import type { InternalLogger, LogLevel } from "@better-auth/core/env";
 import { createEndpoint } from "better-call";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getTestInstance } from "../test-utils/test-instance";
 import { checkEndpointConflicts, createAuthEndpoint } from "./index";
 
 let mockLoggerLevel: LogLevel = "debug";
@@ -406,6 +407,186 @@ describe("checkEndpointConflicts", () => {
 		expect(mockLogger.error).toHaveBeenCalledTimes(1);
 		expect(mockLogger.error).toHaveBeenCalledWith(
 			expect.stringContaining('"/api/wildcard"'),
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11426
+	 */
+	describe("plugin endpoint keys", () => {
+		const get = (path: `/${string}`) =>
+			endpoint(path, { method: "GET" }, vi.fn());
+
+		it("serves the later endpoint without logging when the route is unchanged", async () => {
+			const log = vi.fn();
+			const plugin = (id: string) => ({
+				id,
+				endpoints: {
+					getKeys: createAuthEndpoint("/keys", { method: "GET" }, async () => ({
+						from: id,
+					})),
+				},
+			});
+			const { auth } = await getTestInstance({
+				plugins: [plugin("first"), plugin("second")],
+				logger: { log },
+			});
+
+			const response = await auth.handler(
+				new Request("http://localhost:3000/api/auth/keys"),
+			);
+			expect(await response.json()).toEqual({ from: "second" });
+			expect(log).not.toHaveBeenCalled();
+		});
+
+		it("reports a conflict between the replacing endpoint and another key", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{ id: "first", endpoints: { getKeys: get("/keys") } },
+				{ id: "second", endpoints: { getKeys: get("/keys") } },
+				{ id: "third", endpoints: { listKeys: get("/keys") } },
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).not.toHaveBeenCalled();
+			expect(mockLogger.error).toHaveBeenCalledExactlyOnceWith(
+				expect.stringContaining(
+					'"/keys" [GET] used by plugins: second, third\n',
+				),
+			);
+		});
+
+		it("warns when a key is reused for a different path", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{ id: "first", endpoints: { getKeys: get("/old") } },
+				{ id: "second", endpoints: { getKeys: get("/new") } },
+				{ id: "third", endpoints: { listKeys: get("/old") } },
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).toHaveBeenCalledExactlyOnceWith(
+				expect.stringContaining(
+					'Plugin "second" replaces endpoint "getKeys" from plugin "first"',
+				),
+			);
+			expect(mockLogger.error).not.toHaveBeenCalled();
+		});
+
+		it("ignores the order and duplicates of methods when comparing routes", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{
+					id: "first",
+					endpoints: {
+						keys: endpoint("/keys", { method: ["GET", "POST"] }, vi.fn()),
+					},
+				},
+				{
+					id: "second",
+					endpoints: {
+						keys: endpoint(
+							"/keys",
+							{ method: ["POST", "GET", "GET"] },
+							vi.fn(),
+						),
+					},
+				},
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).not.toHaveBeenCalled();
+		});
+
+		it("warns when a key is replaced by a server-only endpoint", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{ id: "first", endpoints: { getKeys: get("/keys") } },
+				{
+					id: "second",
+					endpoints: {
+						getKeys: createAuthEndpoint.serverOnly({ method: "GET" }, vi.fn()),
+					},
+				},
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).toHaveBeenCalledExactlyOnceWith(
+				expect.stringContaining(
+					'Plugin "second" replaces endpoint "getKeys" from plugin "first" with a different route.',
+				),
+			);
+		});
+
+		it("does not warn when one unrouted endpoint replaces another", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{
+					id: "first",
+					endpoints: {
+						getKeys: createAuthEndpoint({ method: "POST" }, vi.fn()),
+					},
+				},
+				{
+					id: "second",
+					endpoints: {
+						getKeys: createAuthEndpoint.serverOnly({ method: "GET" }, vi.fn()),
+					},
+				},
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).not.toHaveBeenCalled();
+		});
+
+		it("does not report a conflict for a server-only endpoint on the same path", () => {
+			const plugins: BetterAuthPlugin[] = [
+				{ id: "first", endpoints: { read: get("/old") } },
+				{
+					id: "second",
+					endpoints: {
+						read: createAuthEndpoint(
+							"/old",
+							{
+								method: "GET",
+								metadata: {
+									SERVER_ONLY: true,
+								},
+							},
+							vi.fn(),
+						),
+					},
+				},
+				{ id: "third", endpoints: { list: get("/old") } },
+			];
+
+			checkEndpointConflicts({ plugins }, mockLogger);
+
+			expect(mockLogger.warn).toHaveBeenCalledOnce();
+			expect(mockLogger.error).not.toHaveBeenCalled();
+		});
+	});
+
+	it("lists only plugins whose methods conflict", () => {
+		const plugins: BetterAuthPlugin[] = [
+			{
+				id: "first",
+				endpoints: { read: endpoint("/keys", { method: "GET" }, vi.fn()) },
+			},
+			{
+				id: "second",
+				endpoints: { list: endpoint("/keys", { method: "GET" }, vi.fn()) },
+			},
+			{
+				id: "writer",
+				endpoints: { write: endpoint("/keys", { method: "POST" }, vi.fn()) },
+			},
+		];
+
+		checkEndpointConflicts({ plugins }, mockLogger);
+
+		expect(mockLogger.error).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining('"/keys" [GET] used by plugins: first, second\n'),
 		);
 	});
 
