@@ -34,7 +34,7 @@
   "devDependencies": {
     "@changesets/types": "6.1.0",
     "@types/mdast": "^4.0.4",
-    "@types/node": "^24.10.15",
+    "@types/node": "^26.6.12",
     "@types/semver": "^7.7.1",
     "typescript": "catalog:",
     "vitest": "catalog:vitest",
