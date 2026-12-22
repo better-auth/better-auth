@@ -32,6 +32,7 @@ const JWK_PRIVATE_FIELDS = new Set([
 	"qi",
 	"oth",
 	"k",
+	"priv",
 ]);
 
 export type DpopSigningAlgorithm = (typeof DPOP_SIGNING_ALGORITHMS)[number];

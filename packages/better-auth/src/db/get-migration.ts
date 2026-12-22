@@ -42,6 +42,9 @@ import type {
 import { sql } from "kysely";
 import { buildSchema } from "./get-schema";
 
+/**
+ * @see https://www.postgresql.org/docs/current/datatype.html
+ */
 const postgresMap = {
 	string: ["character varying", "varchar", "text", "uuid"],
 	number: [
@@ -58,6 +61,9 @@ const postgresMap = {
 	date: ["timestamptz", "timestamp", "date"],
 	json: ["json", "jsonb"],
 };
+/**
+ * @see https://dev.mysql.com/doc/refman/8.0/en/data-types.html
+ */
 const mysqlMap = {
 	string: ["varchar", "text", "uuid"],
 	number: [
@@ -74,6 +80,9 @@ const mysqlMap = {
 	json: ["json"],
 };
 
+/**
+ * @see https://www.sqlite.org/datatype3.html
+ */
 const sqliteMap = {
 	string: ["TEXT"],
 	number: ["INTEGER", "REAL", "BIGINT"],
@@ -82,12 +91,15 @@ const sqliteMap = {
 	json: ["TEXT"],
 };
 
+/**
+ * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/data-types-transact-sql
+ */
 const mssqlMap = {
 	string: ["varchar", "nvarchar", "uniqueidentifier"],
 	number: ["int", "bigint", "smallint", "decimal", "float", "double"],
 	boolean: ["bit", "smallint"],
 	date: ["datetime2", "date", "datetime"],
-	json: ["varchar", "nvarchar"],
+	json: ["varchar", "nvarchar", "json"],
 };
 
 const map = {
@@ -550,10 +562,12 @@ export function matchType(
 	function normalize(type: string) {
 		return type.toLowerCase().split("(")[0]!.trim();
 	}
-	if (fieldType === "string[]" || fieldType === "number[]") {
-		return columnDataType.toLowerCase().includes("json");
-	}
 	const types = map[dbType];
+	if (fieldType === "string[]" || fieldType === "number[]") {
+		return types.json
+			.map((t) => t.toLowerCase())
+			.includes(normalize(columnDataType));
+	}
 	const expected = Array.isArray(fieldType)
 		? types["string"].map((t) => t.toLowerCase())
 		: types[fieldType].map((t) => t.toLowerCase());
@@ -947,7 +961,7 @@ export async function getMigrations(
 			return typeMap.foreignKeyId[provider];
 		}
 		if (Array.isArray(type)) {
-			return "text";
+			return typeMap.string[provider];
 		}
 		if (!(type in typeMap)) {
 			throw new Error(

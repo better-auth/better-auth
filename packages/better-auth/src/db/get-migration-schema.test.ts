@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { BetterAuthOptions } from "@better-auth/core";
+import type { DBFieldType } from "@better-auth/core/db";
+import type { KyselyDatabaseType } from "@better-auth/kysely-adapter";
 import { CamelCasePlugin, Kysely, PostgresDialect } from "kysely";
+import { createConnection, createPool } from "mysql2/promise";
 import { Pool } from "pg";
 import {
 	afterAll,
@@ -29,6 +32,19 @@ try {
 } catch {
 	// PostgreSQL not available, tests will be skipped
 	isPostgresAvailable = false;
+}
+
+const MYSQL_SERVER_URL = "mysql://root:root_password@127.0.0.1:3306";
+let isMysqlAvailable = false;
+try {
+	const connection = await createConnection({
+		uri: MYSQL_SERVER_URL,
+		connectTimeout: 2000,
+	});
+	await connection.end();
+	isMysqlAvailable = true;
+} catch {
+	isMysqlAvailable = false;
 }
 
 describe.runIf(isPostgresAvailable)(
@@ -971,6 +987,109 @@ describe("matchType", () => {
 	it("should still accept the spelled-out bigint name", () => {
 		expect(matchType("bigint", "number", "postgres")).toBe(true);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13443
+	 */
+	it("should accept mssql varchar and json columns for array fields", () => {
+		expect(matchType("varchar", "string[]", "mssql")).toBe(true);
+		expect(matchType("json", "string[]", "mssql")).toBe(true);
+	});
+
+	const rows: [KyselyDatabaseType, string, DBFieldType, boolean][] = [
+		// pg_type.typname (kysely-adapter schema-check.ts), aliases per
+		// https://www.postgresql.org/docs/current/datatype.html Table 8.1
+		["postgres", "text", "string", true],
+		["postgres", "uuid", "string", true],
+		["postgres", "varchar", "string", true],
+		["postgres", "int4", "number", true],
+		["postgres", "bool", "boolean", true],
+		["postgres", "timestamptz", "date", true],
+		["postgres", "jsonb", "json", true],
+		["postgres", "jsonb", "string[]", true],
+		["postgres", "text", ["active", "archived"], true],
+		["postgres", "text", "number", false],
+		["postgres", "int4", "boolean", false],
+		["postgres", "_text", "string[]", false],
+		// information_schema.columns.DATA_TYPE (kysely mysql-introspector.js:32),
+		// INTEGER and BOOLEAN become INT and TINYINT per
+		// https://dev.mysql.com/doc/refman/8.0/en/numeric-type-syntax.html
+		["mysql", "text", "string", true],
+		["mysql", "varchar", "string", true],
+		["mysql", "int", "number", true],
+		["mysql", "bigint", "number", true],
+		["mysql", "tinyint", "boolean", true],
+		["mysql", "timestamp", "date", true],
+		["mysql", "json", "json", true],
+		["mysql", "json", "string[]", true],
+		["mysql", "text", ["active", "archived"], true],
+		["mysql", "varchar", "number", false],
+		["mysql", "text", "json", false],
+		// pragma_table_info type, the declared type as written
+		// (kysely sqlite-introspector.js:47), https://www.sqlite.org/datatype3.html
+		["sqlite", "TEXT", "string", true],
+		["sqlite", "INTEGER", "number", true],
+		["sqlite", "bigint", "number", true],
+		["sqlite", "INTEGER", "boolean", true],
+		["sqlite", "date", "date", true],
+		["sqlite", "TEXT", "json", true],
+		["sqlite", "TEXT", "string[]", true],
+		["sqlite", "TEXT", ["active", "archived"], true],
+		["sqlite", "TEXT", "number", false],
+		// JSON has NUMERIC affinity, not the TEXT affinity written for arrays
+		["sqlite", "JSON", "string[]", false],
+		// sys.types.name (kysely mssql-introspector.js:41), synonyms resolve to
+		// the base type per
+		// https://learn.microsoft.com/en-us/sql/t-sql/data-types/data-type-synonyms-transact-sql
+		["mssql", "varchar", "string", true],
+		["mssql", "int", "number", true],
+		["mssql", "bigint", "number", true],
+		["mssql", "smallint", "boolean", true],
+		["mssql", "datetime2", "date", true],
+		["mssql", "varchar", "json", true],
+		// https://learn.microsoft.com/en-us/sql/t-sql/data-types/json-data-type
+		["mssql", "json", "json", true],
+		["mssql", "varchar", "number", false],
+		["mssql", "int", "boolean", false],
+	];
+
+	it.each(rows)(
+		"%s reports %s for %j: %s",
+		(dialect, reported, fieldType, expected) => {
+			expect(matchType(reported, fieldType, dialect)).toBe(expected);
+		},
+	);
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13443
+ */
+describe("SQLite array field schema diff", () => {
+	it("should not warn about its own text array columns on a subsequent run", async () => {
+		const warnings: string[] = [];
+		const config: BetterAuthOptions = {
+			database: new DatabaseSync(":memory:"),
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", required: false },
+					scores: { type: "number[]", required: false },
+				},
+			},
+			logger: {
+				log: (level, message) => {
+					if (level === "warn") warnings.push(message);
+				},
+			},
+		};
+
+		const initial = await getMigrations(config);
+		await initial.runMigrations();
+
+		const second = await getMigrations(config);
+		expect(second.toBeCreated).toHaveLength(0);
+		expect(second.toBeAdded).toHaveLength(0);
+		expect(warnings.filter((w) => w.includes("different type"))).toEqual([]);
+	});
 });
 
 /**
@@ -1010,5 +1129,108 @@ describe.runIf(isPostgresAvailable)("PostgreSQL rate limit schema diff", () => {
 		expect(second.toBeCreated.length).toBe(0);
 		expect(second.toBeAdded.length).toBe(0);
 		expect(warnings.filter((w) => w.includes("lastRequest"))).toEqual([]);
+	});
+});
+
+/**
+ * Migrates one field of every type `getType` writes, then reads the schema
+ * back through the same introspector the diff uses.
+ */
+async function expectOwnSchemaUnchanged(
+	database: BetterAuthOptions["database"],
+) {
+	const warnings: string[] = [];
+	const config = {
+		database,
+		plugins: [
+			{
+				id: "type-round-trip",
+				schema: {
+					typeRoundTrip: {
+						fields: {
+							label: { type: "string" },
+							handle: { type: "string", unique: true },
+							slug: { type: "string", index: true },
+							count: { type: "number" },
+							total: { type: "number", bigint: true },
+							active: { type: "boolean" },
+							seenAt: { type: "date" },
+							meta: { type: "json" },
+							tags: { type: "string[]" },
+							scores: { type: "number[]" },
+							status: { type: ["active", "archived"] },
+							userId: {
+								type: "string",
+								references: {
+									model: "user",
+									field: "id",
+								},
+							},
+						},
+					},
+				},
+			},
+		],
+		logger: {
+			log: (level, message) => {
+				if (level === "warn") warnings.push(message);
+			},
+		},
+	} satisfies BetterAuthOptions;
+
+	await (await getMigrations(config)).runMigrations();
+
+	const second = await getMigrations(config);
+	expect(second.toBeCreated).toEqual([]);
+	expect(second.toBeAdded).toEqual([]);
+	expect(warnings.filter((w) => w.includes("different type"))).toEqual([]);
+}
+
+describe("type round trip", () => {
+	it("should not plan changes or warn about its own SQLite columns", async () => {
+		await expectOwnSchemaUnchanged(new DatabaseSync(":memory:"));
+	});
+
+	describe.runIf(isPostgresAvailable)("PostgreSQL", () => {
+		const schema = "type_round_trip";
+		const pool = new Pool({
+			connectionString: `${CONNECTION_STRING}?options=-c search_path=${schema}`,
+		});
+
+		beforeAll(async () => {
+			await pool.query(
+				`DROP SCHEMA IF EXISTS ${schema} CASCADE; CREATE SCHEMA ${schema}`,
+			);
+		});
+
+		afterAll(async () => {
+			await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+			await pool.end();
+		});
+
+		it("should not plan changes or warn about its own PostgreSQL columns", async () => {
+			await expectOwnSchemaUnchanged(pool);
+		});
+	});
+
+	describe.runIf(isMysqlAvailable)("MySQL", () => {
+		const database = "better_auth_type_round_trip";
+		const pool = createPool({ uri: `${MYSQL_SERVER_URL}/${database}` });
+
+		beforeAll(async () => {
+			const connection = await createConnection(MYSQL_SERVER_URL);
+			await connection.query(`DROP DATABASE IF EXISTS \`${database}\``);
+			await connection.query(`CREATE DATABASE \`${database}\``);
+			await connection.end();
+		});
+
+		afterAll(async () => {
+			await pool.query(`DROP DATABASE IF EXISTS \`${database}\``);
+			await pool.end();
+		});
+
+		it("should not plan changes or warn about its own MySQL columns", async () => {
+			await expectOwnSchemaUnchanged(pool);
+		});
 	});
 });

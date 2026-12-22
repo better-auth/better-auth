@@ -331,23 +331,24 @@ export const memoryAdapter = (
 							}
 						};
 
+						const andGroup = where.filter(
+							(clause) => clause.connector === "AND" || !clause.connector,
+						);
+						const orGroup = where.filter((clause) => clause.connector === "OR");
+
 						let records = table.filter((record: any) => {
-							if (!where.length || where.length === 0) {
+							if (!where.length) {
 								return true;
 							}
 
-							let result = evalClause(record, where[0]!);
-							for (const clause of where) {
-								const clauseResult = evalClause(record, clause);
+							const andMatches =
+								andGroup.length === 0 ||
+								andGroup.every((clause) => evalClause(record, clause));
+							const orMatches =
+								orGroup.length === 0 ||
+								orGroup.some((clause) => evalClause(record, clause));
 
-								if (clause.connector === "OR") {
-									result = result || clauseResult;
-								} else {
-									result = result && clauseResult;
-								}
-							}
-
-							return result;
+							return andMatches && orMatches;
 						});
 						if (select?.length && select.length > 0) {
 							records = records.map((record: any) =>
