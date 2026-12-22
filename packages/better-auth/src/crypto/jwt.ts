@@ -11,6 +11,8 @@ import {
 } from "jose";
 import type { SecretConfig } from "./index";
 
+const now = () => Math.floor(Date.now() / 1000);
+
 export async function signJWT(
 	payload: any,
 	secret: string,
@@ -19,7 +21,7 @@ export async function signJWT(
 	const jwt = await new SignJWT(payload)
 		.setProtectedHeader({ alg: "HS256" })
 		.setIssuedAt()
-		.setExpirationTime(Math.floor(Date.now() / 1000) + expiresIn)
+		.setExpirationTime(now() + expiresIn)
 		.sign(new TextEncoder().encode(secret));
 
 	return jwt;
@@ -43,8 +45,6 @@ const info: Uint8Array = new Uint8Array([
 	110, 101, 114, 97, 116, 101, 100, 32, 69, 110, 99, 114, 121, 112, 116, 105,
 	111, 110, 32, 75, 101, 121,
 ]);
-
-const now = () => (Date.now() / 1000) | 0;
 
 const alg = "dir";
 const enc = "A256CBC-HS512"; // 64 bytes key
