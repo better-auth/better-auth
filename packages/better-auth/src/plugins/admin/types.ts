@@ -1,14 +1,24 @@
 import type { Awaitable } from "@better-auth/core";
-import type { InferOptionSchema, Session, User } from "../../types";
+import type { InferOptionSchema, Prettify, Session, User } from "../../types";
 import type { AccessControl, Role } from "../access";
 import type { AdminSchema } from "./schema";
 
-export interface UserWithRole extends User {
-	role?: string | undefined;
-	banned: boolean | null;
-	banReason?: (string | null) | undefined;
-	banExpires?: (Date | null) | undefined;
-}
+/**
+ * `AdditionalFields` lets callers surface their `user.additionalFields` shape
+ * on admin endpoints (getUser/adminUpdateUser/listUsers), since the admin
+ * plugin itself has no type-level access to the root `betterAuth()` options.
+ * Pass it explicitly, e.g. `admin<AdminOptions, { bio: string }>()`.
+ */
+export type UserWithRole<
+	AdditionalFields extends Record<string, unknown> = {},
+> = Prettify<
+	User & {
+		role?: string | undefined;
+		banned: boolean | null;
+		banReason?: (string | null) | undefined;
+		banExpires?: (Date | null) | undefined;
+	} & AdditionalFields
+>;
 
 export interface SessionWithImpersonatedBy extends Session {
 	impersonatedBy?: string | undefined;
