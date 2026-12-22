@@ -1524,6 +1524,7 @@ describe("open-api options", async () => {
 			documents: {
 				...document,
 				webhooks: {
+					constructor: { post: {} },
 					orderCreated: {
 						post: {
 							requestBody: {
@@ -1550,6 +1551,11 @@ describe("open-api options", async () => {
 				},
 			},
 		});
+		const { webhooks } = schema as { webhooks?: object };
+		expect(Object.keys(webhooks ?? {})).toEqual([
+			"constructor",
+			"orderCreated",
+		]);
 		expect(await getSchema({})).not.toHaveProperty("webhooks");
 	});
 

@@ -260,7 +260,7 @@ export async function mergeDocuments(
 			defaults?: JSONObject,
 		) => {
 			for (const [path, value] of Object.entries(pathItems)) {
-				if (path in existing) {
+				if (Object.hasOwn(existing, path)) {
 					ctx.logger.warn(
 						`"${path}" from the OpenAPI document "${document.info.title}" is already defined and will be skipped.`,
 					);
