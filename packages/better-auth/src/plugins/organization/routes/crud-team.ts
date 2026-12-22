@@ -1,3 +1,4 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
@@ -229,6 +230,80 @@ const removeTeamBodySchema = z.object({
 		.optional(),
 });
 
+async function clearDeletedTeamFromSessions(
+	ctx: GenericEndpointContext,
+	adapter: {
+		listMembers: (data: {
+			organizationId: string;
+			limit: number;
+			offset: number;
+		}) => Promise<{ members: { userId: string }[] }>;
+	},
+	teamId: string,
+	organizationId: string,
+) {
+	const tokens = new Set<string>();
+	const sessionsInDatabase =
+		!ctx.context.options.secondaryStorage ||
+		Boolean(ctx.context.options.session?.storeSessionInDatabase);
+
+	if (sessionsInDatabase) {
+		const pageSize =
+			ctx.context.options.advanced?.database?.defaultFindManyLimit ?? 100;
+		let offset = 0;
+		while (true) {
+			const rows = await ctx.context.adapter.findMany<{ token: string }>({
+				model: "session",
+				where: [{ field: "activeTeamId", value: teamId }],
+				limit: pageSize,
+				offset,
+			});
+			for (const row of rows) {
+				tokens.add(row.token);
+			}
+			if (rows.length < pageSize) {
+				break;
+			}
+			offset += rows.length;
+		}
+	}
+
+	if (ctx.context.options.secondaryStorage) {
+		const pageSize = 100;
+		let offset = 0;
+		while (true) {
+			const { members } = await adapter.listMembers({
+				organizationId,
+				limit: pageSize,
+				offset,
+			});
+			for (const member of members) {
+				const sessions = await ctx.context.internalAdapter.listSessions(
+					member.userId,
+				);
+				for (const listed of sessions) {
+					const live = await ctx.context.internalAdapter.findSession(
+						listed.token,
+					);
+					if (live?.session.activeTeamId === teamId) {
+						tokens.add(listed.token);
+					}
+				}
+			}
+			if (members.length < pageSize) {
+				break;
+			}
+			offset += members.length;
+		}
+	}
+
+	for (const token of tokens) {
+		await ctx.context.internalAdapter.updateSession(token, {
+			activeTeamId: null,
+		});
+	}
+}
+
 export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 	createAuthEndpoint(
 		"/organization/remove-team",
@@ -381,6 +456,23 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 				}
 			});
 
+			// Clear the deleted team before the after hook. A rejected hook must
+			// not leave sessions pointing at a team that is already gone. The
+			// session table is absent when sessions live only in secondary
+			// storage, so this walks the stores that are actually configured.
+			await clearDeletedTeamFromSessions(ctx, adapter, team.id, organizationId);
+			if (session?.session.activeTeamId === team.id) {
+				const updatedSession = await ctx.context.internalAdapter.findSession(
+					session.session.token,
+				);
+				if (updatedSession) {
+					await setSessionCookie(ctx, {
+						session: updatedSession.session,
+						user: session.user,
+					});
+				}
+			}
+
 			// Run afterDeleteTeam hook
 			if (options?.organizationHooks?.afterDeleteTeam) {
 				await options?.organizationHooks.afterDeleteTeam({
@@ -388,25 +480,6 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 					user: session?.user,
 					organization,
 				});
-			}
-
-			await ctx.context.adapter.updateMany({
-				model: "session",
-				where: [{ field: "activeTeamId", value: team.id }],
-				update: { activeTeamId: null },
-			});
-			if (session?.session.activeTeamId === team.id) {
-				const updatedSession = await adapter.setActiveTeam(
-					session.session.token,
-					null,
-					ctx,
-				);
-				if (updatedSession) {
-					await setSessionCookie(ctx, {
-						session: updatedSession,
-						user: session.user,
-					});
-				}
 			}
 
 			return ctx.json({ message: "Team removed successfully." });
