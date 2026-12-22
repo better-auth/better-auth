@@ -3251,6 +3251,57 @@ describe("stripe webhook", () => {
 			expect(onSubscriptionCancel).toHaveBeenCalledTimes(2);
 		});
 
+		test("should not restore a canceled subscription when a failed update is redelivered", async ({
+			memory,
+			stripeOptions,
+		}) => {
+			const endedAt = Math.floor(Date.now() / 1000);
+			const updatedEvent = createSubscriptionEvent(
+				"customer.subscription.updated",
+				{
+					id: "sub_propagation",
+					customer: "cus_propagation",
+					status: "active",
+					items: subscriptionItems,
+				},
+			);
+			const deletedEvent = createSubscriptionEvent(
+				"customer.subscription.deleted",
+				{
+					id: "sub_propagation",
+					customer: "cus_propagation",
+					status: "canceled",
+					canceled_at: endedAt,
+					ended_at: endedAt,
+					items: subscriptionItems,
+				},
+			);
+			const onSubscriptionUpdate = vi
+				.fn()
+				.mockRejectedValueOnce(new Error("callback failed"))
+				.mockResolvedValue(undefined);
+			const { createRow, findRow, onEvent, send } = await setup(
+				memory,
+				stripeOptions,
+				[updatedEvent, deletedEvent, updatedEvent],
+				{ onSubscriptionUpdate },
+			);
+			const { id } = await createRow({});
+
+			expect((await send()).status).toBe(400);
+			expect((await send()).status).toBe(200);
+			// Stripe retries the update after the subscription was deleted
+			expect((await send()).status).toBe(200);
+
+			expect(await findRow(id)).toMatchObject({
+				status: "canceled",
+				canceledAt: new Date(endedAt * 1000),
+				endedAt: new Date(endedAt * 1000),
+			});
+			expect(onSubscriptionUpdate).toHaveBeenCalledTimes(1);
+			expect(onEvent).toHaveBeenCalledTimes(2);
+		});
+
 		test("should re-run a failed onSubscriptionCreated when Stripe redelivers the event", async ({
 			memory,
 			stripeOptions,

@@ -185,6 +185,12 @@ export async function onCheckoutSessionCompleted(
 	}
 }
 
+/**
+ * Stripe never reactivates a subscription in one of these statuses.
+ */
+const hasEnded = (status: string | null | undefined) =>
+	status === "canceled" || status === "incomplete_expired";
+
 export async function onSubscriptionCreated(
 	ctx: GenericEndpointContext,
 	options: StripeOptions,
@@ -232,10 +238,7 @@ export async function onSubscriptionCreated(
 			// A redelivery of this event after its row was written: the first attempt's
 			// onSubscriptionCreated may have failed. The row is left as is so an older
 			// event can't overwrite newer state.
-			if (
-				existingSubscription.status === "canceled" ||
-				existingSubscription.status === "incomplete_expired"
-			) {
+			if (hasEnded(existingSubscription.status)) {
 				ctx.context.logger.info(
 					`Stripe webhook: Subscription ${existingSubscription.id} has already ended, skipping onSubscriptionCreated`,
 				);
@@ -421,6 +424,20 @@ export async function onSubscriptionUpdated(
 				}
 				subscription = onlySub;
 			}
+		}
+
+		// Stripe never reactivates an ended subscription, so an update for a non-ended
+		// status is older than the deletion already applied. This happens when Stripe
+		// retries a failed update after customer.subscription.deleted.
+		if (
+			subscription.stripeSubscriptionId === stripeSubscriptionUpdated.id &&
+			hasEnded(subscription.status) &&
+			!hasEnded(stripeSubscriptionUpdated.status)
+		) {
+			ctx.context.logger.info(
+				`Stripe webhook: Subscription ${subscription.id} has already ended, skipping update to ${stripeSubscriptionUpdated.status}`,
+			);
+			return;
 		}
 
 		const seats = plan
