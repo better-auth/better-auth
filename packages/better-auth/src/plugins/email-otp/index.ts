@@ -1,5 +1,9 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
+import {
+	consumeOTPSend,
+	otpSendWindowRule,
+} from "../../utils/otp-send-rate-limit";
 import { getEndpointResponse } from "../../utils/plugin-helper";
 import { PACKAGE_VERSION } from "../../version";
 import { EMAIL_OTP_ERROR_CODES } from "./error-codes";
@@ -97,6 +101,19 @@ export const emailOTP = (options: EmailOTPOptions) => {
 						}>(ctx);
 						const email = response?.user.email;
 						if (email) {
+							// Sign-up answers the same for a new and an existing account, so
+							// going over the limit only skips the code and is not an error.
+							const { allowed } = await consumeOTPSend(ctx, {
+								limit: opts.sendRateLimit,
+								plugin: "email-otp",
+								recipient: email.toLowerCase(),
+							});
+							if (!allowed) {
+								ctx.context.logger.warn(
+									"Email OTP: sign-up verification code not sent, the send rate limit was reached",
+								);
+								return;
+							}
 							const otp = await issueOTP(
 								ctx,
 								opts,
@@ -195,6 +212,7 @@ export const emailOTP = (options: EmailOTPOptions) => {
 				window: opts.rateLimit?.window || 60,
 				max: opts.rateLimit?.max || 3,
 			},
+			...otpSendWindowRule(opts.sendRateLimit),
 		],
 		options,
 		$ERROR_CODES: EMAIL_OTP_ERROR_CODES,

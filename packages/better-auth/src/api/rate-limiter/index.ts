@@ -437,6 +437,22 @@ export async function onRequestRateLimit(req: Request, ctx: AuthContext) {
 	}
 }
 
+/**
+ * Counts one use of `key` in the configured rate limit storage. Unlike
+ * {@link onRequestRateLimit}, the caller picks the key, so a plugin can limit
+ * something other than the client IP. Always allows when rate limiting is off.
+ */
+export async function consumeRateLimit(
+	ctx: AuthContext,
+	key: string,
+	rule: { window: number; max: number },
+): Promise<{ allowed: boolean; retryAfter: number | null }> {
+	if (!ctx.rateLimit.enabled) {
+		return { allowed: true, retryAfter: null };
+	}
+	return getRateLimitStorage(ctx, { window: rule.window }).consume(key, rule);
+}
+
 function getDefaultSpecialRules() {
 	const specialRules = [
 		{

@@ -16,4 +16,5 @@ export const PHONE_NUMBER_ERROR_CODES = defineErrorCodes({
 	PHONE_NUMBER_CANNOT_BE_SET: "Phone number can only be set by verifying it",
 	SEND_OTP_NOT_IMPLEMENTED: "sendOTP not implemented",
 	TOO_MANY_ATTEMPTS: "Too many attempts",
+	TOO_MANY_OTP_REQUESTS: "Too many codes requested. Please try again later.",
 });

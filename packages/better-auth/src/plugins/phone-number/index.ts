@@ -2,6 +2,7 @@ import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { mergeSchema } from "../../db/schema";
+import { otpSendWindowRule } from "../../utils/otp-send-rate-limit";
 import { PACKAGE_VERSION } from "../../version";
 import { PHONE_NUMBER_ERROR_CODES } from "./error-codes";
 import type { RequiredPhoneNumberOptions } from "./routes";
@@ -149,6 +150,7 @@ export const phoneNumber = (options?: PhoneNumberOptions | undefined) => {
 				window: 60,
 				max: 10,
 			},
+			...otpSendWindowRule(options?.sendRateLimit),
 		],
 		options,
 		$ERROR_CODES: PHONE_NUMBER_ERROR_CODES,

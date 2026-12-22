@@ -396,6 +396,21 @@ When enabled, users cannot sign in with their phone number until it has been ver
 
 Password reset also needs a verified number. No reset code is sent to an unverified number, and `resetPassword` returns a 400 error (PHONE\_NUMBER\_PENDING\_VERIFICATION) without adding or changing a password.
 
+### `sendRateLimit`
+
+Limits how many codes can be requested for the same phone number within a time window, in seconds. Not set by default. It applies on top of the IP-based rate limit, so changing IP address doesn't get around it. Requests over the limit return a 429 error with code `TOO_MANY_OTP_REQUESTS` and an `X-Retry-After` header, and the last code sent stays valid. It uses your [rate limit storage](/docs/concepts/rate-limit) and only applies when rate limiting is enabled.
+
+```ts title="auth.ts"
+phoneNumber({
+  sendRateLimit: { window: 300, max: 3 }, // [!code highlight]
+  // ... other options
+})
+```
+
+<Callout type="warn">
+  Anyone who knows a phone number can use up its limit, which stops its owner from requesting a code until the window ends. Keep the window short.
+</Callout>
+
 ## Schema
 
 The plugin requires 2 fields to be added to the user table
