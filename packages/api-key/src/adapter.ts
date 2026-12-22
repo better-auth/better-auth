@@ -1,4 +1,8 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { Awaitable, GenericEndpointContext } from "@better-auth/core";
+import {
+	getCurrentAdapter,
+	queueAfterTransactionHook,
+} from "@better-auth/core/context";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { redactSecondaryStorageErrors } from "@better-auth/core/db/internal";
 import { isWorkerd } from "@better-auth/core/env";
@@ -67,7 +71,7 @@ export async function batchMigrateLegacyMetadata(
 	const migrationPromises = keysToMigrate.map(async (apiKey) => {
 		const parsed = parseDoubleStringifiedMetadata(apiKey.metadata);
 		try {
-			await ctx.context.adapter.update({
+			await (await getCurrentAdapter(ctx.context.adapter)).update({
 				model: "apikey",
 				where: [{ field: "id", value: apiKey.id }],
 				update: { metadata: parsed },
@@ -105,7 +109,7 @@ export async function migrateDoubleStringifiedMetadata(
 		(opts.storage === "database" || opts.fallbackToDatabase)
 	) {
 		try {
-			await ctx.context.adapter.update({
+			await (await getCurrentAdapter(ctx.context.adapter)).update({
 				model: "apikey",
 				where: [{ field: "id", value: apiKey.id }],
 				update: { metadata: parsed },
@@ -374,8 +378,51 @@ async function modifyRefList(
 	});
 }
 
+/**
+ * Runs `write` outside a transaction. Inside one, runs `invalidate` now and
+ * again once it commits, so the cache only holds rows read outside a
+ * transaction.
+ */
+async function writeOrInvalidateCache(
+	ctx: GenericEndpointContext,
+	write: () => Awaitable<unknown>,
+	invalidate: () => Awaitable<unknown>,
+): Promise<void> {
+	let ranImmediately = false;
+	let queued = false;
+	await queueAfterTransactionHook(
+		async () => {
+			if (queued) {
+				await invalidate();
+				return;
+			}
+			ranImmediately = true;
+			await write();
+		},
+		{
+			onError(error) {
+				ctx.context.logger.error(
+					"Failed to update committed API key in secondary storage",
+					error,
+				);
+			},
+		},
+	);
+	if (ranImmediately) return;
+	queued = true;
+	await invalidate();
+}
+
+function invalidateCachedApiKey(storage: SecondaryStorage, apiKey: ApiKey) {
+	return Promise.all([
+		storage.delete(getStorageKeyByHashedKey(apiKey.key)),
+		storage.delete(getStorageKeyById(apiKey.id)),
+		storage.delete(getStorageKeyByReferenceId(apiKey.referenceId)),
+	]);
+}
+
 async function setApiKeyInStorage(
-	_ctx: GenericEndpointContext,
+	ctx: GenericEndpointContext,
 	apiKey: ApiKey,
 	storage: SecondaryStorage,
 	ttl: number | undefined,
@@ -388,11 +435,16 @@ async function setApiKeyInStorage(
 	// the ref list is a cache,
 	// so invalidate instead of RMW to avoid concurrent-writer races.
 	if (opts.fallbackToDatabase) {
-		await Promise.all([
-			storage.set(getStorageKeyByHashedKey(apiKey.key), serialized, ttl),
-			storage.set(getStorageKeyById(apiKey.id), serialized, ttl),
-			storage.delete(refKey),
-		]);
+		await writeOrInvalidateCache(
+			ctx,
+			() =>
+				Promise.all([
+					storage.set(getStorageKeyByHashedKey(apiKey.key), serialized, ttl),
+					storage.set(getStorageKeyById(apiKey.id), serialized, ttl),
+					storage.delete(refKey),
+				]),
+			() => invalidateCachedApiKey(storage, apiKey),
+		);
 		return;
 	}
 
@@ -420,11 +472,8 @@ async function deleteApiKeyFromStorage(
 	// Mirror setApiKeyInStorage:
 	// invalidate in fallback mode, RMW otherwise.
 	if (opts.fallbackToDatabase) {
-		await Promise.all([
-			storage.delete(getStorageKeyByHashedKey(apiKey.key)),
-			storage.delete(getStorageKeyById(apiKey.id)),
-			storage.delete(refKey),
-		]);
+		const invalidate = () => invalidateCachedApiKey(storage, apiKey);
+		await writeOrInvalidateCache(ctx, invalidate, invalidate);
 		return;
 	}
 
@@ -449,15 +498,17 @@ export async function getApiKey(
 
 	// Database mode only
 	if (opts.storage === "database") {
-		return await ctx.context.adapter.findOne<ApiKey>({
-			model: "apikey",
-			where: [
-				{
-					field: "key",
-					value: hashedKey,
-				},
-			],
-		});
+		return await (await getCurrentAdapter(ctx.context.adapter)).findOne<ApiKey>(
+			{
+				model: "apikey",
+				where: [
+					{
+						field: "key",
+						value: hashedKey,
+					},
+				],
+			},
+		);
 	}
 
 	// Secondary storage mode with fallback
@@ -468,7 +519,9 @@ export async function getApiKey(
 				return cached;
 			}
 		}
-		const dbKey = await ctx.context.adapter.findOne<ApiKey>({
+		const dbKey = await (
+			await getCurrentAdapter(ctx.context.adapter)
+		).findOne<ApiKey>({
 			model: "apikey",
 			where: [
 				{
@@ -496,7 +549,7 @@ export async function getApiKey(
 	}
 
 	// Default fallback
-	return await ctx.context.adapter.findOne<ApiKey>({
+	return await (await getCurrentAdapter(ctx.context.adapter)).findOne<ApiKey>({
 		model: "apikey",
 		where: [
 			{
@@ -519,15 +572,17 @@ export async function getApiKeyById(
 
 	// Database mode only
 	if (opts.storage === "database") {
-		return await ctx.context.adapter.findOne<ApiKey>({
-			model: "apikey",
-			where: [
-				{
-					field: "id",
-					value: id,
-				},
-			],
-		});
+		return await (await getCurrentAdapter(ctx.context.adapter)).findOne<ApiKey>(
+			{
+				model: "apikey",
+				where: [
+					{
+						field: "id",
+						value: id,
+					},
+				],
+			},
+		);
 	}
 
 	// Secondary storage mode with fallback
@@ -538,7 +593,9 @@ export async function getApiKeyById(
 				return cached;
 			}
 		}
-		const dbKey = await ctx.context.adapter.findOne<ApiKey>({
+		const dbKey = await (
+			await getCurrentAdapter(ctx.context.adapter)
+		).findOne<ApiKey>({
 			model: "apikey",
 			where: [
 				{
@@ -566,7 +623,7 @@ export async function getApiKeyById(
 	}
 
 	// Default fallback
-	return await ctx.context.adapter.findOne<ApiKey>({
+	return await (await getCurrentAdapter(ctx.context.adapter)).findOne<ApiKey>({
 		model: "apikey",
 		where: [
 			{
@@ -702,7 +759,7 @@ export async function listApiKeys(
 	// Database mode only
 	if (opts.storage === "database") {
 		const [apiKeys, total] = await Promise.all([
-			ctx.context.adapter.findMany<ApiKey>({
+			(await getCurrentAdapter(ctx.context.adapter)).findMany<ApiKey>({
 				model: "apikey",
 				where: [
 					{
@@ -716,7 +773,7 @@ export async function listApiKeys(
 					? { field: sortBy, direction: sortDirection || "asc" }
 					: undefined,
 			}),
-			ctx.context.adapter.count({
+			(await getCurrentAdapter(ctx.context.adapter)).count({
 				model: "apikey",
 				where: [
 					{
@@ -769,7 +826,7 @@ export async function listApiKeys(
 		}
 		// Fallback to database
 		const [dbKeys, total] = await Promise.all([
-			ctx.context.adapter.findMany<ApiKey>({
+			(await getCurrentAdapter(ctx.context.adapter)).findMany<ApiKey>({
 				model: "apikey",
 				where: [
 					{
@@ -783,7 +840,7 @@ export async function listApiKeys(
 					? { field: sortBy, direction: sortDirection || "asc" }
 					: undefined,
 			}),
-			ctx.context.adapter.count({
+			(await getCurrentAdapter(ctx.context.adapter)).count({
 				model: "apikey",
 				where: [
 					{
@@ -805,7 +862,11 @@ export async function listApiKeys(
 				{ concurrency: STORAGE_CONCURRENCY },
 			);
 			const keyIds = dbKeys.map((apiKey) => apiKey.id);
-			await storage.set(refKey, JSON.stringify(keyIds));
+			await writeOrInvalidateCache(
+				ctx,
+				() => storage.set(refKey, JSON.stringify(keyIds)),
+				() => storage.delete(refKey),
+			);
 		}
 
 		return { apiKeys: dbKeys, total };
@@ -855,7 +916,7 @@ export async function listApiKeys(
 
 	// Default fallback
 	const [apiKeys, total] = await Promise.all([
-		ctx.context.adapter.findMany<ApiKey>({
+		(await getCurrentAdapter(ctx.context.adapter)).findMany<ApiKey>({
 			model: "apikey",
 			where: [
 				{
@@ -869,7 +930,7 @@ export async function listApiKeys(
 				? { field: sortBy, direction: sortDirection || "asc" }
 				: undefined,
 		}),
-		ctx.context.adapter.count({
+		(await getCurrentAdapter(ctx.context.adapter)).count({
 			model: "apikey",
 			where: [
 				{
