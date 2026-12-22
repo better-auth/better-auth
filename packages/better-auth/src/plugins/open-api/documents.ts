@@ -70,6 +70,8 @@ const MAP_FIELDS = new Set([
 	"variables",
 ]);
 
+const REF_FIELDS = new Set(["$ref", "$dynamicRef", "operationRef"]);
+
 const LITERAL_FIELDS = new Set([
 	"const",
 	"default",
@@ -141,7 +143,7 @@ function renameComponents(
 			if (isMap) {
 				return [key, renameComponents(entry, renamed)];
 			}
-			if (key === "$ref" && typeof entry === "string") {
+			if (REF_FIELDS.has(key) && typeof entry === "string") {
 				return [key, renameRef(entry, renamed)];
 			}
 			if (key === "discriminator") {

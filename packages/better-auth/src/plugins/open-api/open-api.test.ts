@@ -1399,7 +1399,7 @@ describe("open-api options", async () => {
 
 	it("should only rewrite references when renaming components", async () => {
 		const ref = "#/components/schemas/User";
-		const { schemas, paths } = await getSchema({
+		const { schemas, paths, components } = await getSchema({
 			documents: {
 				...document,
 				paths: {
@@ -1428,9 +1428,13 @@ describe("open-api options", async () => {
 							properties: {
 								default: { $ref: ref },
 								target: { type: "string", enum: [ref], default: ref },
+								dynamic: { $dynamicRef: ref },
 							},
 							example: { $ref: ref },
 						},
+					},
+					links: {
+						User: { operationRef: `${ref}/get` },
 					},
 				},
 			},
@@ -1440,9 +1444,11 @@ describe("open-api options", async () => {
 			properties: {
 				default: { $ref: `${ref}2` },
 				target: { type: "string", enum: [ref], default: ref },
+				dynamic: { $dynamicRef: `${ref}2` },
 			},
 			example: { $ref: ref },
 		});
+		expect(components).toHaveProperty("links.User.operationRef", `${ref}2/get`);
 		expect(paths["/api/users"]?.get).toMatchObject({
 			description: ref,
 			responses: {
