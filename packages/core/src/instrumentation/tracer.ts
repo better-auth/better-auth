@@ -31,7 +31,8 @@ function getAPIErrorStatusCode(err: unknown): number | undefined {
  *
  * - 3xx: `throw ctx.redirect(url)` (e.g. OAuth callbacks).
  * - 4xx: the request was refused (e.g. an expired token). The span status stays
- *   unset, as OpenTelemetry requires for 4xx responses on server spans.
+ *   unset. OpenTelemetry requires this only for server spans, but we apply it to
+ *   every span so that a refusal looks the same at each level.
  *
  * @see https://opentelemetry.io/docs/specs/semconv/http/http-spans/#status
  */
