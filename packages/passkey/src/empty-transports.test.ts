@@ -51,7 +51,7 @@ describe("passkey transports", () => {
 		);
 
 		expect(empty).toBeDefined();
-		expect(empty?.transports ?? []).toEqual([]);
+		expect(empty).not.toHaveProperty("transports");
 		expect(listed?.transports).toEqual(["internal", "hybrid"]);
 	});
 
@@ -102,7 +102,7 @@ describe("passkey transports", () => {
 		);
 
 		expect(empty).toBeDefined();
-		expect(empty?.transports ?? []).toEqual([]);
+		expect(empty).not.toHaveProperty("transports");
 		expect(listed?.transports).toEqual(["internal", "hybrid"]);
 	});
 });
