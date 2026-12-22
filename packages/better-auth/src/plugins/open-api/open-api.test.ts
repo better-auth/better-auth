@@ -1559,6 +1559,74 @@ describe("open-api options", async () => {
 		expect(await getSchema({})).not.toHaveProperty("webhooks");
 	});
 
+	it("should update links to renamed operations", async () => {
+		const link = { operationId: "getOrder" };
+		const { paths, components } = await getSchema({
+			documents: [
+				document,
+				{
+					openapi: "3.1.0",
+					info: { title: "Legacy API" },
+					paths: {
+						"/legacy/orders": {
+							get: {
+								operationId: "getOrder",
+								responses: {
+									"200": { description: "OK", links: { self: link } },
+								},
+							},
+						},
+					},
+					components: { links: { Order: link } },
+				},
+			],
+		});
+		expect(paths["/legacy/orders"]?.get).toMatchObject({
+			operationId: "getOrderGet",
+			responses: { "200": { links: { self: { operationId: "getOrderGet" } } } },
+		});
+		expect(components).toHaveProperty("links.Order.operationId", "getOrderGet");
+	});
+
+	it("should apply document security to callback operations", async () => {
+		const callback = {
+			"{$request.body#/url}": {
+				post: { operationId: "getOrder", responses: {} },
+				put: { security: [], responses: {} },
+			},
+		};
+		const { paths, components } = await getSchema({
+			documents: [
+				document,
+				{
+					openapi: "3.1.0",
+					info: { title: "Events API" },
+					security: [{ bearerAuth: [] }],
+					paths: {
+						"/events": { post: { callbacks: { onEvent: callback } } },
+					},
+					components: {
+						callbacks: { Event: callback },
+						securitySchemes: document.components.securitySchemes,
+					},
+				},
+			],
+		});
+		const expected = {
+			"{$request.body#/url}": {
+				post: {
+					operationId: "getOrderPost",
+					security: [{ bearerAuth3: [] }],
+				},
+				put: { security: [] },
+			},
+		};
+		expect(paths["/events"]?.post).toMatchObject({
+			callbacks: { onEvent: expected },
+		});
+		expect(components).toMatchObject({ callbacks: { Event: expected } });
+	});
+
 	it("should not modify the provided document", async () => {
 		const original = structuredClone(document);
 		await getSchema({ documents: document });
