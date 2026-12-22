@@ -38,6 +38,16 @@ export const auth = betterAuth({
 
 Instrumentation is enabled by default. Disabling it affects only this auth instance, leaving spans from your application and other libraries unchanged.
 
+## Span Status
+
+When the code inside a span throws, the span status depends on the error:
+
+| Thrown Error                           | Span Status | Recorded As                 |
+| -------------------------------------- | ----------- | --------------------------- |
+| Redirect (`APIError` with a 3xx code)  | `OK`        | `http.response.status_code` |
+| Refused request (`APIError` with 4xx)  | Unset       | `http.response.status_code` |
+| `APIError` with 5xx or any other error | `ERROR`     | An `exception` event        |
+
 ## Supported Spans
 
 The following spans are supported by Better Auth:
