@@ -900,6 +900,40 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 					);
 				}
 			}
+			const organization = await adapter.findOrganizationById(
+				ctx.body.organizationId,
+			);
+			if (!organization) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ORGANIZATION_NOT_FOUND,
+				);
+			}
+
+			// Leaving removes the membership, so it runs the same hooks as a
+			// removal by another member, with the user loaded the same way: the
+			// session user is stripped of fields marked `returned: false`.
+			const user = await ctx.context.internalAdapter.findUserById(
+				session.user.id,
+			);
+			if (!user) {
+				throw APIError.fromStatus("BAD_REQUEST", {
+					message: "User not found",
+				});
+			}
+
+			// findMemberByOrgId attaches a trimmed `user` to the member; the
+			// removal hooks get the plain member, the shape removeMember passes.
+			const { user: _memberUser, ...memberForHooks } = member;
+
+			if (options?.organizationHooks?.beforeRemoveMember) {
+				await options.organizationHooks.beforeRemoveMember({
+					member: memberForHooks,
+					user,
+					organization,
+				});
+			}
+
 			await adapter.deleteMember({
 				memberId: member.id,
 				organizationId: ctx.body.organizationId,
@@ -908,6 +942,15 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			if (session.session.activeOrganizationId === ctx.body.organizationId) {
 				await adapter.setActiveOrganization(session.session.token, null, ctx);
 			}
+
+			if (options?.organizationHooks?.afterRemoveMember) {
+				await options.organizationHooks.afterRemoveMember({
+					member: memberForHooks,
+					user,
+					organization,
+				});
+			}
+
 			return ctx.json(member);
 		},
 	);
