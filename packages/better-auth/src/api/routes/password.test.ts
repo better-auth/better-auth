@@ -404,6 +404,199 @@ describe("forgot password", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12454
+ */
+describe("reset links issued before the password is replaced", () => {
+	async function setup() {
+		const tokens: string[] = [];
+		const instance = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				async sendResetPassword({ token }) {
+					tokens.push(token);
+				},
+			},
+		});
+		const requestLink = async (email = instance.testUser.email) => {
+			await instance.client.requestPasswordReset({
+				email,
+			});
+			return tokens.at(-1)!;
+		};
+		const reset = (token: string, newPassword: string) =>
+			instance.client.resetPassword({
+				newPassword,
+				token,
+			});
+		const signInWith = (password: string) =>
+			instance.client.signIn.email({
+				email: instance.testUser.email,
+				password,
+			});
+		// The row shape written before links recorded the password.
+		const storeLegacyLink = async (token: string, createdAt: Date) => {
+			const ctx = await instance.auth.$context;
+			const found = await ctx.internalAdapter.findUserByEmail(
+				instance.testUser.email,
+			);
+			await ctx.internalAdapter.createVerificationValue({
+				value: found!.user.id,
+				identifier: `reset-password:${token}`,
+				expiresAt: new Date(Date.now() + 60_000),
+				createdAt,
+			});
+		};
+		return {
+			...instance,
+			requestLink,
+			reset,
+			signInWith,
+			storeLegacyLink,
+		};
+	}
+
+	it("rejects an older link after a newer one resets the password", async () => {
+		const { requestLink, reset, signInWith } = await setup();
+		const olderToken = await requestLink();
+		const newerToken = await requestLink();
+
+		const newer = await reset(newerToken, "owner-password-1");
+		expect(newer.data?.status).toBe(true);
+
+		const older = await reset(olderToken, "stale-link-password");
+		expect(older.error?.code).toBe("INVALID_TOKEN");
+		const staleSignIn = await signInWith("stale-link-password");
+		expect(staleSignIn.error?.status).toBe(401);
+
+		const laterToken = await requestLink();
+		const later = await reset(laterToken, "owner-password-2");
+		expect(later.data?.status).toBe(true);
+		const ownerSignIn = await signInWith("owner-password-2");
+		expect(ownerSignIn.data?.user).toBeDefined();
+	});
+
+	it("rejects a link issued before a password change", async () => {
+		const {
+			auth,
+			testUser,
+			signInWithTestUser,
+			requestLink,
+			reset,
+			signInWith,
+		} = await setup();
+		const token = await requestLink();
+		const { headers } = await signInWithTestUser();
+		await auth.api.changePassword({
+			body: {
+				currentPassword: testUser.password,
+				newPassword: "owner-password-1",
+				revokeOtherSessions: true,
+			},
+			headers,
+		});
+
+		const stale = await reset(token, "stale-link-password");
+		expect(stale.error?.code).toBe("INVALID_TOKEN");
+		const ownerSignIn = await signInWith("owner-password-1");
+		expect(ownerSignIn.data?.user).toBeDefined();
+	});
+
+	it("rejects an older link after a newer one sets the first password", async () => {
+		const { auth, requestLink, reset } = await setup();
+		const ctx = await auth.$context;
+		const email = "no-password@email.com";
+		await ctx.internalAdapter.createUser(
+			{
+				email,
+				name: "No Password",
+				emailVerified: true,
+			},
+			{
+				method: "test",
+			},
+		);
+		const olderToken = await requestLink(email);
+		const newerToken = await requestLink(email);
+
+		const newer = await reset(newerToken, "owner-password-1");
+		expect(newer.data?.status).toBe(true);
+
+		const older = await reset(olderToken, "stale-link-password");
+		expect(older.error?.code).toBe("INVALID_TOKEN");
+	});
+
+	it("redirects a link opened after the password was replaced with INVALID_TOKEN", async () => {
+		const { auth, requestLink, reset } = await setup();
+		const olderToken = await requestLink();
+		const openLink = async (token: string) => {
+			const res = await auth.api.requestPasswordResetCallback({
+				params: {
+					token,
+				},
+				query: {
+					callbackURL: "/cb",
+				},
+				asResponse: true,
+			});
+			return res.headers.get("location");
+		};
+		expect(await openLink(olderToken)).toContain(`token=${olderToken}`);
+
+		const newerToken = await requestLink();
+		await reset(newerToken, "owner-password-1");
+
+		expect(await openLink(olderToken)).toContain("error=INVALID_TOKEN");
+	});
+
+	it("accepts a legacy link while the password is unchanged", async () => {
+		const { auth, testUser, storeLegacyLink, reset, signInWith } =
+			await setup();
+		const ctx = await auth.$context;
+		const found = await ctx.internalAdapter.findUserByEmail(testUser.email, {
+			includeAccounts: true,
+		});
+		const account = found!.accounts.find(
+			(account) => account.providerId === "credential",
+		);
+		// Issued after the last password write, without depending on clock ticks.
+		await storeLegacyLink(
+			"legacy-token",
+			new Date(account!.updatedAt.getTime() + 1),
+		);
+
+		const res = await reset("legacy-token", "owner-password-1");
+		expect(res.data?.status).toBe(true);
+		const ownerSignIn = await signInWith("owner-password-1");
+		expect(ownerSignIn.data?.user).toBeDefined();
+	});
+
+	it("rejects a legacy link after a password change", async () => {
+		const {
+			auth,
+			testUser,
+			signInWithTestUser,
+			storeLegacyLink,
+			reset,
+			signInWith,
+		} = await setup();
+		await storeLegacyLink("legacy-token", new Date());
+		const { headers } = await signInWithTestUser();
+		await auth.api.changePassword({
+			body: {
+				currentPassword: testUser.password,
+				newPassword: "owner-password-1",
+			},
+			headers,
+		});
+
+		const res = await reset("legacy-token", "stale-link-password");
+		expect(res.error?.code).toBe("INVALID_TOKEN");
+		const ownerSignIn = await signInWith("owner-password-1");
+		expect(ownerSignIn.data?.user).toBeDefined();
+	});
+});
+
 describe("revoke sessions on password reset", async () => {
 	const mockSendEmail = vi.fn();
 	let token = "";
