@@ -82,6 +82,10 @@ export const lastLoginMethod = <O extends LastLoginMethodOptions>(
 		if (path.startsWith("/callback/")) {
 			return ctx.params?.id || path.split("/").pop();
 		}
+		// ID token sign-ins create the session here, without a callback
+		if (path === "/sign-in/social" && ctx.body?.idToken) {
+			return ctx.body.provider;
+		}
 		if (path === "/one-tap/callback") {
 			return "google";
 		}

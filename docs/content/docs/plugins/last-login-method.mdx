@@ -377,6 +377,7 @@ By default, the plugin tracks these authentication methods:
 The plugin automatically detects the method from these endpoints:
 
 * `/callback/:id` - OAuth callback with provider ID
+* `/sign-in/social` - Social sign in with an ID token, recorded as the provider ID
 * `/sign-in/email` - Email sign in
 * `/sign-up/email` - Email sign up
 * `/one-tap/callback` - Google One Tap sign in, recorded as `"google"`

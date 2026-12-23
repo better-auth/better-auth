@@ -228,6 +228,31 @@ describe("lastLoginMethod", async () => {
 		);
 	});
 
+	it("should set the last login method for social ID token sign-in", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance({
+			plugins: [lastLoginMethod({ storeInDatabase: true })],
+			socialProviders: {
+				google: {
+					clientId: "test",
+					clientSecret: "test",
+					verifyIdToken: async () => true,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		const { data } = await client.signIn.social(
+			{ provider: "google", idToken: { token: testIdToken } },
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		expect(data?.redirect).toBe(false);
+		const cookies = parseCookies(headers.get("cookie") || "");
+		expect(cookies.get("better-auth.last_used_login_method")).toBe("google");
+		const session = await auth.api.getSession({ headers });
+		expect(session?.user.lastLoginMethod).toBe("google");
+	});
+
 	it("should set the last login method cookie for siwe", async () => {
 		const headers = new Headers();
 		await client.siwe.nonce();
