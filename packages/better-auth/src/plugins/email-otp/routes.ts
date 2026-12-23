@@ -449,7 +449,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 												type: "string",
 												nullable: true,
 												description:
-													"Session token if autoSignInAfterVerification is enabled, otherwise null",
+													"Session token if autoSignInAfterVerification is enabled and the email was not already verified, otherwise null",
 											},
 											user: {
 												$ref: "#/components/schemas/User",
@@ -486,6 +486,14 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				 * email
 				 */
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
+			}
+			if (user.user.emailVerified) {
+				// A leftover code must not sign in an account that is already verified.
+				return ctx.json({
+					status: true,
+					token: null,
+					user: parseUserOutput(ctx.context.options, user.user),
+				});
 			}
 			if (ctx.context.options.emailVerification?.beforeEmailVerification) {
 				await ctx.context.options.emailVerification.beforeEmailVerification(

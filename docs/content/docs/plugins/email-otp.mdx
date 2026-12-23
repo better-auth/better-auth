@@ -185,6 +185,8 @@ Once the user provides the OTP, use the `verifyEmail()` method to complete email
   ```
 </APIMethod>
 
+`verifyEmail()` does not sign in users whose email is already verified. To sign in with a code, use [`signIn.emailOtp()`](#sign-in-with-otp).
+
 ### Reset Password with OTP
 
 To reset the user's password with OTP, use the `emailOtp.requestPasswordReset()` method to send a "forget-password" OTP to the user's email address.

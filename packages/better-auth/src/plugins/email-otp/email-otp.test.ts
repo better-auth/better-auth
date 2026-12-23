@@ -14,6 +14,7 @@ import { splitAtLastColon } from "./utils";
 describe("email-otp", async () => {
 	const otpFn = vi.fn();
 	const generateOTPFn = vi.fn(() => "123456");
+	const afterEmailVerification = vi.fn();
 	let otp = "";
 	const { client, testUser, auth } = await getTestInstance(
 		{
@@ -30,6 +31,7 @@ describe("email-otp", async () => {
 			],
 			emailVerification: {
 				autoSignInAfterVerification: true,
+				afterEmailVerification,
 			},
 		},
 		{
@@ -635,14 +637,18 @@ describe("email-otp", async () => {
 	});
 
 	it("should not fail on time elapsed", async () => {
+		const email = "elapsed-otp@test.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "elapsed-otp" },
+		});
 		await client.emailOtp.sendVerificationOtp({
-			email: testUser.email,
+			email,
 			type: "email-verification",
 		});
 		vi.useFakeTimers();
 		await vi.advanceTimersByTimeAsync(1000 * 60 * 4);
 		const res = await client.emailOtp.verifyEmail({
-			email: testUser.email,
+			email,
 			otp,
 		});
 		const session = await client.getSession({
@@ -654,6 +660,38 @@ describe("email-otp", async () => {
 		});
 		expect(res.data?.status).toBe(true);
 		expect(session.data?.user.emailVerified).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11398
+	 */
+	it("should not sign in a verified account with a leftover verification code", async () => {
+		const email = "leftover-otp@test.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "leftover-otp" },
+		});
+		await client.emailOtp.sendVerificationOtp({
+			email,
+			type: "email-verification",
+		});
+		const leftoverOtp = otp;
+
+		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+		const signedIn = await client.signIn.emailOtp({ email, otp });
+		expect(signedIn.data?.user.emailVerified).toBe(true);
+
+		const { internalAdapter } = await auth.$context;
+		const userId = signedIn.data!.user.id;
+		const sessions = await internalAdapter.listSessions(userId);
+		afterEmailVerification.mockClear();
+
+		const res = await client.emailOtp.verifyEmail({ email, otp: leftoverOtp });
+
+		expect(res.data).toMatchObject({ status: true, token: null });
+		expect(await internalAdapter.listSessions(userId)).toHaveLength(
+			sessions.length,
+		);
+		expect(afterEmailVerification).not.toHaveBeenCalled();
 	});
 
 	it("should create verification otp on server", async () => {
@@ -2619,8 +2657,9 @@ describe("race condition protection", async () => {
 
 	it("should delete OTP after successful email verification", async () => {
 		const email = "race-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-verify" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
@@ -2693,8 +2732,9 @@ describe("race condition protection", async () => {
 
 	it("should allow exactly one success when the same email-verification OTP is verified concurrently", async () => {
 		const email = "race-concurrent-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-concurrent" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
