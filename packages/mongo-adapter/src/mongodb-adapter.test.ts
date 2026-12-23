@@ -1255,3 +1255,36 @@ describe("field-level indexes", () => {
 		expect(errorLog).not.toHaveBeenCalled();
 	});
 });
+
+describe("findMany pipeline order", () => {
+	it.each([
+		["createdAt", "desc", { createdAt: -1 }],
+		["id", "asc", { _id: 1 }],
+	] as const)(
+		"sorts by %s before projecting and paginating",
+		async (field, direction, sort) => {
+			const aggregate = vi.fn((_pipeline: Record<string, unknown>[]) => ({
+				toArray: async () => [],
+			}));
+			const db = {
+				collection: () => ({ aggregate, createIndex: async () => "" }),
+			} as unknown as Db;
+			const adapter = mongodbAdapter(db, { transaction: false })({});
+
+			await adapter.findMany({
+				model: "user",
+				select: ["name"],
+				sortBy: { field, direction },
+				offset: 2,
+				limit: 5,
+			});
+
+			expect(aggregate.mock.calls[0]?.[0].slice(-4)).toEqual([
+				{ $sort: sort },
+				{ $project: { name: 1 } },
+				{ $skip: 2 },
+				{ $limit: 5 },
+			]);
+		},
+	);
+});
