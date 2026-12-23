@@ -1,4 +1,5 @@
 export { assertDpopProofNonce } from "./dpop";
+export { isRedirectResponse } from "./reject-redirects";
 export type {
 	ClassifyResolvedHostOptions,
 	ResolvedHostAddress,

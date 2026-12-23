@@ -10,6 +10,7 @@
 
 import {
 	classifyResolvedHost,
+	isRedirectResponse,
 	verifyIdToken,
 } from "@better-auth/core/oauth2/internal";
 import {
@@ -39,10 +40,6 @@ type OIDCEndpointName =
 type OIDCConfigEndpointName = OIDCEndpointName | "authorizationEndpoint";
 
 type OIDCEndpointFetchOptions = Omit<BetterFetchOption, "redirect">;
-
-function isHttpRedirectStatus(status: number): boolean {
-	return status >= 300 && status < 400;
-}
 
 /**
  * Main entry point: Discover and hydrate OIDC configuration from an issuer.
@@ -318,19 +315,25 @@ export async function assertServerFetchedOIDCEndpointsAllowed(
 }
 
 /**
- * Convert an explicit HTTP redirect response into the OIDC configuration error
- * used by all server-side endpoint fetches.
+ * Convert a redirect response into the OIDC configuration error used by all
+ * server-side endpoint fetches. An opaque redirect has status 0 and hides its
+ * `Location`.
  */
 function throwRedirectError(
 	name: OIDCEndpointName,
 	endpoint: string,
-	status: number,
-	location: string | null,
+	response: Response,
 ): never {
+	const { status } = response;
 	throw new DiscoveryError(
 		"oidc_endpoint_redirect",
-		`The ${name} (${endpoint}) returned an HTTP ${status} redirect. Configure the final OIDC endpoint URL instead of a redirecting URL.`,
-		{ endpoint: name, url: endpoint, status, location },
+		`The ${name} (${endpoint}) returned an HTTP ${status ? `${status} ` : ""}redirect. Configure the final OIDC endpoint URL instead of a redirecting URL.`,
+		{
+			endpoint: name,
+			url: endpoint,
+			status,
+			location: response.headers.get("location"),
+		},
 	);
 }
 
@@ -349,22 +352,18 @@ export async function fetchOIDCEndpoint<T>(
 ) {
 	await assertOIDCEndpointAllowed(name, endpoint, isTrustedOrigin);
 
-	let redirectLocation: string | null = null;
+	let redirect: Response | undefined;
 	const { onError, ...fetchOptions } = options;
 	const response = await betterFetch<T>(endpoint, {
 		...fetchOptions,
 		redirect: "manual",
 		onError: async (context) => {
-			if (isHttpRedirectStatus(context.response.status)) {
-				redirectLocation = context.response.headers.get("location");
-			}
+			if (isRedirectResponse(context.response)) redirect = context.response;
 			await onError?.(context);
 		},
 	});
 
-	if (response.error && isHttpRedirectStatus(response.error.status)) {
-		throwRedirectError(name, endpoint, response.error.status, redirectLocation);
-	}
+	if (redirect) throwRedirectError(name, endpoint, redirect);
 
 	return response;
 }
@@ -386,14 +385,8 @@ export async function fetchOIDCEndpointResponse(
 		redirect: "manual",
 	});
 
-	if (isHttpRedirectStatus(response.status)) {
-		throwRedirectError(
-			name,
-			endpoint,
-			response.status,
-			response.headers.get("location"),
-		);
-	}
+	if (isRedirectResponse(response))
+		throwRedirectError(name, endpoint, response);
 
 	return response;
 }
