@@ -319,6 +319,7 @@ async function consumeRateLimit(
 	}
 
 	const policyGuard = [
+		{ field: "rateLimitEnabled", value: apiKey.rateLimitEnabled },
 		{ field: "rateLimitMax", value: apiKey.rateLimitMax },
 		{ field: "rateLimitTimeWindow", value: apiKey.rateLimitTimeWindow },
 	];

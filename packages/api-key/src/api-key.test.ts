@@ -5112,6 +5112,42 @@ describe("verify should not write back stale state", async () => {
 				remaining: 4,
 			});
 		});
+
+		it("should not count a request when rate limiting is disabled while a slot is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const { created } = await createKeyWithOneRequestUsed(user.id);
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, "incrementOne")
+				.mockImplementationOnce(async (data) => {
+					await auth.api.updateApiKey({
+						body: {
+							keyId: created.id,
+							userId: user.id,
+							rateLimitEnabled: false,
+						},
+					});
+					return incrementOne(data);
+				});
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(spy).toHaveBeenCalled();
+			spy.mockRestore();
+			expect(result.valid).toBe(true);
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({
+				rateLimitEnabled: false,
+				requestCount: 1,
+				remaining: 3,
+			});
+		});
 	});
 
 	describe("secondary storage", async () => {
