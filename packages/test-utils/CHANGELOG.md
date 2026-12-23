@@ -1,5 +1,7 @@
 # @better-auth/test-utils
 
+## 1.7.32
+
 ## 1.7.31
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @better-auth/i18n
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13484](https://github.com/better-auth/better-auth/pull/13484) [`9ab3f9a`](https://github.com/better-auth/better-auth/commit/9ab3f9a48a6d8b96e93581fc812a0cd200bbcd16) Thanks [@codehead](https://github.com/codehead)! - Add built-in support for Catalan (`ca`) translations.
+
 ## 1.7.31
 
 ### Patch Changes
