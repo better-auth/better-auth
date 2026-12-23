@@ -553,7 +553,7 @@ async function createOpaqueAccessToken(
 	} catch (error) {
 		// A concurrent reuse detection or code replay can delete the refresh
 		// token issued with this one before this insert runs.
-		if (refreshId && !(await refreshTokenExists(ctx, refreshId))) {
+		if (refreshId && !(await refreshTokenIsActive(ctx, refreshId))) {
 			ctx.context.logger.warn(
 				"access token not stored: its refresh token was revoked during issuance",
 				error,
@@ -565,8 +565,10 @@ async function createOpaqueAccessToken(
 	// Adapters that do not enforce the `refreshId` foreign key, such as the
 	// memory and MongoDB adapters, accept the insert after that revocation.
 	// Revocation deletes linked access tokens again after the refresh rows, so
-	// an insert it misses always sees the refresh token gone here.
-	if (refreshId && !(await refreshTokenExists(ctx, refreshId))) {
+	// an insert it misses always sees the refresh token gone here. A retained
+	// grant is not deleted on revocation, only marked revoked, so it counts as
+	// gone too.
+	if (refreshId && !(await refreshTokenIsActive(ctx, refreshId))) {
 		await ctx.context.adapter.delete({
 			model: "oauthAccessToken",
 			where: [{ field: "id", value: accessTokenId }],
@@ -576,14 +578,22 @@ async function createOpaqueAccessToken(
 	return (opts.prefix?.opaqueAccessToken ?? "") + token;
 }
 
-async function refreshTokenExists(
+/**
+ * Whether the refresh row is still usable: it exists and has not been revoked.
+ * A retained (non-rotating) grant keeps its row when revoked, so existence alone
+ * cannot tell a live grant from a revoked one.
+ */
+async function refreshTokenIsActive(
 	ctx: GenericEndpointContext,
 	refreshId: string,
 ) {
-	return !!(await ctx.context.adapter.findOne({
+	const refreshToken = await ctx.context.adapter.findOne<{
+		revoked?: Date | null;
+	}>({
 		model: "oauthRefreshToken",
 		where: [{ field: "id", value: refreshId }],
-	}));
+	});
+	return !!refreshToken && !refreshToken.revoked;
 }
 
 function grantRevokedDuringIssuance() {
@@ -1362,7 +1372,6 @@ async function createUserTokens(
 		isRefreshToken &&
 		existingRefreshToken &&
 		grantType === "refresh_token" &&
-		client.tokenEndpointAuthMethod != null &&
 		client.tokenEndpointAuthMethod !== "none" &&
 		(await opts.shouldRotateRefreshToken?.(client)) === false;
 
@@ -1472,6 +1481,17 @@ async function createUserTokens(
 					)
 				: undefined,
 	]);
+
+	// The retained grant may have been revoked while this token was minted.
+	// Opaque tokens already check that before returning; a JWT access token is
+	// not stored, so it must not be handed out once its grant is revoked.
+	if (
+		keepRefreshToken &&
+		existingRefreshToken?.id &&
+		!(await refreshTokenIsActive(ctx, existingRefreshToken.id))
+	) {
+		throw grantRevokedDuringIssuance();
+	}
 
 	// ID token created after access token so at_hash can be computed
 	const idToken = isIdToken

@@ -823,9 +823,15 @@ export interface OAuthOptions<
 	 */
 	refreshTokenReuseInterval?: number;
 	/**
+	 * Decides whether a refresh token rotates for a confidential client.
+	 * Defaults to rotating: when this callback is omitted, or returns true, the
+	 * presented refresh token is replaced on every refresh.
+	 *
 	 * Return false for a confidential client that cannot store replacement
 	 * refresh tokens. The original token keeps its grant and expiry, and the
-	 * response omits refresh_token. Public clients always rotate.
+	 * response omits `refresh_token`. A leaked retained token then stays usable
+	 * until it expires or is revoked, so limit this exception to clients that
+	 * need it. Public clients always rotate.
 	 */
 	shouldRotateRefreshToken?: (
 		client: SchemaClient<Scope[]>,
