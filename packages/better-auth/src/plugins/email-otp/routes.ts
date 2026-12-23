@@ -976,11 +976,13 @@ export const resetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) =>
 					if (user.user.emailVerified) {
 						return user.user;
 					}
-					return (
-						(await ctx.context.internalAdapter.updateUser(user.user.id, {
+					const updatedUser = await ctx.context.internalAdapter.updateUser(
+						user.user.id,
+						{
 							emailVerified: true,
-						})) ?? user.user
+						},
 					);
+					return updatedUser ?? user.user;
 				},
 			);
 
