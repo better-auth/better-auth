@@ -1299,40 +1299,33 @@ describe("oauth authorize - authenticated", async () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11204
 	 */
-	it("uses signedQueryExpiresIn for the signed authorize query", async () => {
-		const instance = await getTestInstance({
-			baseURL: authServerBaseUrl,
-			plugins: [
-				oauthProvider({
-					loginPage: "/login",
-					consentPage: "/consent",
-					codeExpiresIn: 300,
-					signedQueryExpiresIn: 1200,
-				}),
-				jwt(),
-			],
-		});
-		const { headers: instanceHeaders } = await instance.signInWithTestUser();
-		const instanceClient = createAuthClient({
-			plugins: [oauthProviderClient()],
-			baseURL: authServerBaseUrl,
-			fetchOptions: {
-				customFetchImpl: instance.customFetchImpl,
-				headers: instanceHeaders,
+	it("resumes a signed query that outlives codeExpiresIn", async () => {
+		const { auth, customFetchImpl, signInWithTestUser } = await getTestInstance(
+			{
+				baseURL: authServerBaseUrl,
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						codeExpiresIn: 300,
+						signedQueryExpiresIn: 1200,
+					}),
+					jwt(),
+				],
 			},
-		});
-		const registered = await instance.auth.api.adminCreateOAuthClient({
-			headers: instanceHeaders,
+		);
+		const { headers } = await signInWithTestUser();
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
 			body: {
 				redirect_uris: [redirectUri],
 				application_type: "native",
 				skip_consent: false,
 			},
 		});
-		if (!registered?.client_id) throw Error("failed to register client");
 
 		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
-		authUrl.searchParams.set("client_id", registered.client_id);
+		authUrl.searchParams.set("client_id", oauthClient.client_id);
 		authUrl.searchParams.set("redirect_uri", redirectUri);
 		authUrl.searchParams.set("response_type", "code");
 		authUrl.searchParams.set("scope", "openid");
@@ -1340,18 +1333,44 @@ describe("oauth authorize - authenticated", async () => {
 		authUrl.searchParams.set("code_challenge", generateRandomString(43));
 		authUrl.searchParams.set("code_challenge_method", "S256");
 
-		let consentRedirectUrl = "";
-		await instanceClient.$fetch(authUrl.toString(), {
-			onError(context) {
-				consentRedirectUrl = context.response.headers.get("Location") || "";
-			},
-		});
-		const consentUrl = new URL(consentRedirectUrl, authServerBaseUrl);
-		expect(consentUrl.pathname).toBe("/consent");
+		const start = Math.ceil(Date.now() / 1000) * 1000;
+		vi.useFakeTimers({ toFake: ["Date"], now: start });
+		try {
+			const response = await customFetchImpl(authUrl, { headers });
+			const consentUrl = new URL(
+				response.headers.get("Location") ?? "",
+				authServerBaseUrl,
+			);
+			expect(consentUrl.pathname).toBe("/consent");
+			const acceptConsent = () =>
+				auth.api.oauth2Consent({
+					headers,
+					body: {
+						accept: true,
+						oauth_query: consentUrl.searchParams.toString(),
+					},
+				});
 
-		const exp = Number(consentUrl.searchParams.get("exp"));
-		const issuedAt = Number(consentUrl.searchParams.get(signedQueryIssuedAtParam));
-		expect(exp - Math.floor(issuedAt / 1000)).toBe(1200);
+			const resumedAt = start + 301 * 1000;
+			vi.setSystemTime(resumedAt);
+			await expect(acceptConsent()).resolves.toMatchObject({
+				url: expect.stringContaining(`${redirectUri}?code=`),
+			});
+			const { adapter } = await auth.$context;
+			const codes = await adapter.findMany<{ expiresAt: Date }>({
+				model: "verification",
+			});
+			expect(codes.map((code) => code.expiresAt.getTime())).toEqual([
+				resumedAt + 300 * 1000,
+			]);
+
+			vi.setSystemTime(start + 1201 * 1000);
+			await expect(acceptConsent()).rejects.toMatchObject({
+				body: { error: "invalid_signature" },
+			});
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

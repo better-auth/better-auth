@@ -2,4 +2,4 @@
 "@better-auth/oauth-provider": patch
 ---
 
-Add `signedQueryExpiresIn` so the signed authorize query can outlive the authorization code without raising `codeExpiresIn`. It defaults to `codeExpiresIn`, so existing configurations are unchanged.
+Add `signedQueryExpiresIn` to give users more time to finish login and consent without extending the authorization code lifetime. It defaults to `codeExpiresIn`.

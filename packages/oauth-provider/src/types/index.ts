@@ -830,13 +830,13 @@ export interface OAuthOptions<
 	codeExpiresIn?: number;
 	/**
 	 * The amount of time in seconds that the signed authorize query is valid
-	 * for. The query carries the authorize request through the login and
-	 * consent pages, so it has to outlive a sign-in that waits on the user.
+	 * for. Each redirect to one of your pages, such as login or consent, signs a
+	 * new query and restarts this window.
 	 *
-	 * Separate from `codeExpiresIn`, which limits the authorization code
-	 * exchanged at the token endpoint.
+	 * Keep it as short as your sign-in flow allows. For `prompt=login`, any
+	 * sign-in after the query was signed counts as the new login.
 	 *
-	 * @default codeExpiresIn (600, or 10 minutes)
+	 * @default codeExpiresIn
 	 */
 	signedQueryExpiresIn?: number;
 	/**
