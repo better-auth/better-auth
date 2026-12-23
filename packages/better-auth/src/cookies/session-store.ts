@@ -278,20 +278,27 @@ export async function getAccountCookie(c: GenericEndpointContext) {
 	return null;
 }
 
+/**
+ * Boolean query parameter. Query strings carry booleans as text, and
+ * `z.coerce.boolean()` alone reads `"false"` as true.
+ */
+const booleanQueryParam = z.preprocess(
+	(value) => (value === "false" ? false : value),
+	z.coerce.boolean(),
+);
+
 export const getSessionQuerySchema = z.optional(
 	z.object({
 		/**
 		 * If cookie cache is enabled, it will disable the cache
 		 * and fetch the session from the database
 		 */
-		disableCookieCache: z.coerce
-			.boolean()
+		disableCookieCache: booleanQueryParam
 			.meta({
 				description: "Disable cookie cache and fetch session from database",
 			})
 			.optional(),
-		disableRefresh: z.coerce
-			.boolean()
+		disableRefresh: booleanQueryParam
 			.meta({
 				description:
 					"Disable session refresh. Useful for checking session status, without updating the session",
