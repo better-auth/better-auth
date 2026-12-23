@@ -488,31 +488,45 @@ describe("oauth authorize - unauthenticated", async () => {
 	});
 });
 
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+ */
 describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
-	const rpBaseUrl = "http://localhost:5000";
-	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
-		baseURL: authServerBaseUrl,
-		// every read of the session refreshes it, as the first read after
-		// `updateAge` (one day by default) does
-		session: { updateAge: 0 },
-		plugins: [
-			oauthProvider({
-				loginPage: "/login",
-				consentPage: "/consent",
-			}),
-			jwt(),
-		],
-	});
+	const redirectUri = "http://localhost:5000/api/auth/callback/test";
+	const { auth, client, signInWithTestUser, testUser } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			// every read of the session refreshes it, as the first read after
+			// `updateAge` (one day by default) does
+			session: { updateAge: 0 },
+			databaseHooks: {
+				session: {
+					create: {
+						// store whole seconds, as some databases do
+						before: async (session) => ({
+							data: {
+								createdAt: new Date(
+									Math.floor(session.createdAt.getTime() / 1000) * 1000,
+								),
+							},
+						}),
+					},
+				},
+			},
+			plugins: [
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+				}),
+				jwt(),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
 	const { headers } = await signInWithTestUser();
-	const authenticatedClient = createAuthClient({
-		plugins: [oauthProviderClient()],
-		baseURL: authServerBaseUrl,
-		fetchOptions: { customFetchImpl, headers },
-	});
 
 	let oauthClient: OAuthClient | null;
-	const redirectUri = `${rpBaseUrl}/api/auth/callback/test`;
 	beforeAll(async () => {
 		oauthClient = await auth.api.adminCreateOAuthClient({
 			headers,
@@ -524,7 +538,11 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 		});
 	});
 
-	it("redirects to login when the existing session is refreshed during authorize", async () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function authorize() {
 		if (!oauthClient?.client_id) throw new Error("beforeAll not run properly");
 		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
 		url.searchParams.set("client_id", oauthClient.client_id);
@@ -538,17 +556,48 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 
 		let location = "";
 		let setCookie = "";
-		await authenticatedClient.$fetch(url.toString(), {
-			headers: { "sec-fetch-mode": "navigate" },
+		await client.$fetch(url.toString(), {
+			headers: new Headers([...headers, ["sec-fetch-mode", "navigate"]]),
 			onError(context) {
 				location = context.response.headers.get("Location") || "";
 				setCookie = context.response.headers.get("set-cookie") || "";
 			},
 		});
+		return { location: new URL(location, authServerBaseUrl), setCookie };
+	}
+
+	it("redirects to login when the existing session is refreshed during authorize", async () => {
+		const { location, setCookie } = await authorize();
 		// the session was refreshed, so its cookie was set again
 		expect(setCookie).toContain("better-auth.session_token=");
-		expect(new URL(location, authServerBaseUrl).pathname).toBe("/login");
-		expect(location).not.toContain("code=");
+		expect(location.pathname).toBe("/login");
+		expect(location.searchParams.has("code")).toBe(false);
+	});
+
+	it("resumes after a sign-in whose stored time is rounded down to the second of the request", async () => {
+		const second = Math.ceil(Date.now() / 1000) * 1000 + 1000;
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(second + 100);
+		const { location: login } = await authorize();
+		expect(login.pathname).toBe("/login");
+
+		vi.setSystemTime(second + 400);
+		const signIn = await client.$fetch<{ redirect: boolean; url: string }>(
+			"/sign-in/email",
+			{
+				method: "POST",
+				headers,
+				body: {
+					email: testUser.email,
+					password: testUser.password,
+					oauth_query: login.search.slice(1),
+				},
+			},
+		);
+		expect(signIn.data?.redirect).toBe(true);
+		const callback = new URL(signIn.data?.url ?? "", authServerBaseUrl);
+		expect(callback.origin + callback.pathname).toBe(redirectUri);
+		expect(callback.searchParams.get("code")).toBeTruthy();
 	});
 });
 

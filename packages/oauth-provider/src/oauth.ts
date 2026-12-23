@@ -739,14 +739,34 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 								serverContext?.[signedQueryIssuedAtMsKey],
 							);
 						// The session cookie is also set when an existing session is
-						// refreshed (`updateAge`), so only a session created after the
-						// request was issued satisfies prompt=login and max_age.
-						const authorizationQuery = isSessionFreshForSignedQuery(
-							session.session.createdAt,
-							signedQueryIssuedAt,
-						)
-							? removeMaxAgeFromQuery(removePromptFromQuery(query, "login"))
+						// refreshed (`updateAge`) or made active again. Only a sign-in
+						// since the request satisfies prompt=login: it issues a new
+						// token, and its session is not older than the request. The
+						// times are compared in seconds because some databases drop
+						// the milliseconds of `createdAt`.
+						const requestToken = ctx
+							.getCookie(ctx.context.authCookies.sessionToken.name)
+							?.split(".")[0];
+						const signedInSinceRequest =
+							sessionToken !== requestToken &&
+							isSessionFreshForSignedQuery(
+								session.session.createdAt,
+								signedQueryIssuedAt &&
+									new Date(
+										Math.floor(signedQueryIssuedAt.getTime() / 1000) * 1000,
+									),
+							);
+						let authorizationQuery = signedInSinceRequest
+							? removePromptFromQuery(query, "login")
 							: query;
+						if (
+							isSessionFreshForSignedQuery(
+								session.session.createdAt,
+								signedQueryIssuedAt,
+							)
+						) {
+							authorizationQuery = removeMaxAgeFromQuery(authorizationQuery);
+						}
 						ctx.query = searchParamsToQuery(authorizationQuery);
 						return await runOAuth2Authorize(ctx);
 					}),
