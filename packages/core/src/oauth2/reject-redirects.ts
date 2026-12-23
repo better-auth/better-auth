@@ -12,7 +12,7 @@ const httpRedirectStatuses = new Set([301, 302, 303, 307, 308]);
  * Workers, Deno, browsers) return an opaque-redirect filtered response with
  * status 0 and type `"opaqueredirect"`, so the status alone is not enough.
  */
-function isRedirectResponse(response: Response): boolean {
+export function isRedirectResponse(response: Response): boolean {
 	return (
 		response.type === "opaqueredirect" ||
 		httpRedirectStatuses.has(response.status)

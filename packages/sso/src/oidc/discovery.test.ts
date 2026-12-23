@@ -6,6 +6,7 @@ import {
 	discoverOIDCConfig,
 	ensureRuntimeDiscovery,
 	fetchDiscoveryDocument,
+	fetchOIDCEndpoint,
 	fetchOIDCEndpointResponse,
 	needsRuntimeDiscovery,
 	normalizeDiscoveryUrls,
@@ -1509,27 +1510,6 @@ describe("fetchDiscoveryDocument redirect handling", () => {
 			expect.objectContaining({ redirect: "manual" }),
 		);
 	});
-
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/10052
-	 */
-	it("rejects redirect responses after using manual redirect mode", async () => {
-		vi.mocked(betterFetch).mockResolvedValueOnce({
-			data: null,
-			error: { status: 302, statusText: "Found", message: "Found" },
-		});
-		await expect(
-			fetchDiscoveryDocument(
-				"https://idp.example.com/.well-known/openid-configuration",
-				undefined,
-				() => true,
-			),
-		).rejects.toThrow(
-			expect.objectContaining({
-				code: "oidc_endpoint_redirect",
-			}),
-		);
-	});
 });
 
 describe("fetchOIDCEndpointResponse redirect handling", () => {
@@ -1558,5 +1538,75 @@ describe("fetchOIDCEndpointResponse redirect handling", () => {
 			"https://idp.example.com/jwks",
 			expect.objectContaining({ redirect: "manual" }),
 		);
+	});
+});
+
+/**
+ * Node answers a manual redirect with the 3xx response. Cloudflare Workers,
+ * Deno, and browsers answer with an opaque one: status 0 and no headers.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/10052
+ * @see https://github.com/better-auth/better-auth/issues/12914
+ */
+describe.each([
+	{
+		kind: "visible",
+		seen: { status: 302, location: "https://idp.example.com/final" },
+		message: "returned an HTTP 302 redirect.",
+	},
+	{
+		kind: "opaque",
+		seen: { status: 0, location: null },
+		message: "returned an HTTP redirect.",
+	},
+])("$kind redirect from an OIDC endpoint", ({ seen, message }) => {
+	const url = "https://idp.example.com/endpoint";
+	const trusted = () => true;
+	let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
+
+	beforeEach(async () => {
+		const { betterFetch: realBetterFetch } = await vi.importActual<
+			typeof import("@better-fetch/fetch")
+		>("@better-fetch/fetch");
+		vi.mocked(betterFetch).mockImplementation(realBetterFetch);
+
+		const response = seen.location
+			? new Response(null, {
+					status: seen.status,
+					headers: { location: seen.location },
+				})
+			: Object.defineProperty(Response.error(), "type", {
+					value: "opaqueredirect",
+				});
+		fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+		vi.stubGlobal("fetch", fetchMock);
+	});
+
+	it.each([
+		{
+			endpoint: "discoveryEndpoint",
+			request: () => fetchDiscoveryDocument(url, undefined, trusted),
+		},
+		{
+			endpoint: "tokenEndpoint",
+			request: () =>
+				fetchOIDCEndpoint("tokenEndpoint", url, { method: "POST" }, trusted),
+		},
+		{
+			endpoint: "userInfoEndpoint",
+			request: () => fetchOIDCEndpoint("userInfoEndpoint", url, {}, trusted),
+		},
+		{
+			endpoint: "jwksEndpoint",
+			request: () =>
+				fetchOIDCEndpointResponse("jwksEndpoint", url, {}, trusted),
+		},
+	])("is refused for the $endpoint", async ({ endpoint, request }) => {
+		await expect(request()).rejects.toMatchObject({
+			code: "oidc_endpoint_redirect",
+			message: expect.stringContaining(message),
+			details: { endpoint, url, ...seen },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });
