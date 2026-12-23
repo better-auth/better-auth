@@ -235,7 +235,7 @@ async function claimUsageInDatabase(
 function claimRemaining(apiKey: ApiKey): UsageClaim {
 	const { remaining, refillInterval, refillAmount, lastRefillAt } = apiKey;
 	if (remaining === null) {
-		return { where: [] };
+		return { where: [{ field: "remaining", value: null }] };
 	}
 
 	const now = new Date();
@@ -285,18 +285,18 @@ function claimRateLimit(
 		});
 	}
 
-	if (decision.type === "skip") {
-		if (decision.lastRequest === null) {
-			return { where: [] };
-		}
-		return { where: [], set: { lastRequest: decision.lastRequest } };
-	}
-
 	const policyGuard: Where[] = [
 		{ field: "rateLimitEnabled", value: apiKey.rateLimitEnabled },
 		{ field: "rateLimitMax", value: apiKey.rateLimitMax },
 		{ field: "rateLimitTimeWindow", value: apiKey.rateLimitTimeWindow },
 	];
+
+	if (decision.type === "skip") {
+		if (decision.lastRequest === null) {
+			return { where: policyGuard };
+		}
+		return { where: policyGuard, set: { lastRequest: decision.lastRequest } };
+	}
 
 	if (decision.type === "increment") {
 		return {

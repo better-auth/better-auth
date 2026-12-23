@@ -5157,6 +5157,46 @@ describe("verify should not write back stale state", async () => {
 			});
 		});
 
+		it("should apply limits enabled while an unlimited request is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const created = await auth.api.createApiKey({
+				body: { rateLimitEnabled: false, userId: user.id },
+			});
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const enableOnClaim = (limits: {
+				rateLimitEnabled?: boolean;
+				remaining?: number;
+			}) =>
+				vi
+					.spyOn(adapter, "incrementOne")
+					.mockImplementationOnce(async (data) => {
+						await auth.api.updateApiKey({
+							body: { keyId: created.id, userId: user.id, ...limits },
+						});
+						return incrementOne(data);
+					});
+			const verifyAndRead = async () => {
+				const result = await auth.api.verifyApiKey({
+					body: { key: created.key },
+				});
+				expect(result.valid).toBe(true);
+				return auth.api.getApiKey({ query: { id: created.id }, headers });
+			};
+
+			enableOnClaim({ rateLimitEnabled: true });
+			expect(await verifyAndRead()).toMatchObject({
+				requestCount: 1,
+				remaining: null,
+			});
+
+			enableOnClaim({ remaining: 5 });
+			expect(await verifyAndRead()).toMatchObject({
+				requestCount: 2,
+				remaining: 4,
+			});
+		});
+
 		it("should apply refill settings changed while a refill is being claimed", async () => {
 			const { headers, user } = await signInWithTestUser();
 			const refillInterval = 60_000;
