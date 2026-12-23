@@ -41,24 +41,23 @@ POLAR_ACCESS_TOKEN=...
 The Polar plugin comes with a handful additional plugins which adds functionality to your stack.
 
 * Checkout - Enables a seamless checkout integration
-* Portal - Makes it possible for your customers to manage their orders, subscriptions & granted benefits
-* Usage - Simple extension for listing customer meters & ingesting events for Usage Based Billing
+* Portal - Makes it possible for your customers to manage their orders, subscriptions & granted benefits, and to list their customer meters
 * Webhooks - Listen for relevant Polar webhooks
 
 ```typescript
 import { betterAuth } from "better-auth";
-import { polar, checkout, portal, usage, webhooks } from "@polar-sh/better-auth";
-import { Polar } from "@polar-sh/sdk";
+import { polar, checkout, portal, webhooks } from "@polar-sh/better-auth";
+import { createPolarCore } from "@polar-sh/sdk/2026-10";
 
-const polarClient = new Polar({
+export const polarClient = createPolarCore({
     accessToken: process.env.POLAR_ACCESS_TOKEN,
     // Use 'sandbox' if you're using the Polar Sandbox environment
     // Remember that access tokens, products, etc. are completely separated between environments.
     // Access tokens obtained in Production are for instance not usable in the Sandbox environment.
-    server: 'sandbox'
+    environment: 'sandbox'
 });
 
-const auth = betterAuth({
+export const auth = betterAuth({
     // ... Better Auth config
     plugins: [
         polar({
@@ -76,7 +75,6 @@ const auth = betterAuth({
                     authenticatedUsersOnly: true
                 }),
                 portal(),
-                usage(),
                 webhooks({
                     secret: process.env.POLAR_WEBHOOK_SECRET,
                     onCustomerStateChanged: (payload) => // Triggered when anything regarding a customer changes
@@ -113,17 +111,16 @@ import {
   polar,
   checkout,
   portal,
-  usage,
   webhooks,
 } from "@polar-sh/better-auth";
-import { Polar } from "@polar-sh/sdk";
+import { createPolarCore } from "@polar-sh/sdk/2026-10";
 
-const polarClient = new Polar({
+const polarClient = createPolarCore({
   accessToken: process.env.POLAR_ACCESS_TOKEN,
   // Use 'sandbox' if you're using the Polar Sandbox environment
   // Remember that access tokens, products, etc. are completely separated between environments.
   // Access tokens obtained in Production are for instance not usable in the Sandbox environment.
-  server: "sandbox",
+  environment: "sandbox",
 });
 
 const auth = betterAuth({
@@ -132,13 +129,14 @@ const auth = betterAuth({
     polar({
       client: polarClient,
       createCustomerOnSignUp: true,
-      getCustomerCreateParams: ({ user }, request) => ({
+      getCustomerCreateParams: async ({ user }) => ({
         metadata: {
           myCustomProperty: 123,
         },
       }),
       use: [
-        // This is where you add Polar plugins
+        // This is where you add Polar plugins (at least one is required)
+        checkout(),
       ],
     }),
   ],
@@ -147,7 +145,8 @@ const auth = betterAuth({
 
 ### Required Options
 
-* `client`: Polar SDK client instance
+* `client`: Polar SDK core client, created with `createPolarCore`
+* `use`: Array of Polar plugins (`checkout`, `portal`, `webhooks`)
 
 ### Optional Options
 
@@ -204,7 +203,7 @@ If `authenticatedUsersOnly` is `false` - then it will be possible to trigger che
 
 ### Organization Support
 
-This plugin supports the Organization plugin. If you pass the organization ID to the Checkout referenceId, you will be able to keep track of purchases made from organization members.
+This plugin supports the Organization plugin. If you pass the organization ID to the Checkout `reference_id`, you will be able to keep track of purchases made from organization members.
 
 ```typescript
 const organizationId = (await authClient.organization.list())?.data?.[0]?.id;
@@ -215,7 +214,7 @@ await authClient.checkout({
     // Or, if you setup "products" in the Checkout Config, you can pass the slug
     slug: 'pro',
     // Reference ID will be saved as `referenceId` in the metadata of the checkout, order & subscription object
-    referenceId: organizationId
+    reference_id: organizationId
 });
 ```
 
@@ -321,19 +320,19 @@ const { data: subscriptions } = await authClient.customer.subscriptions.list({
 
 This will **not** return subscriptions made by a parent organization to the authenticated user.
 
-However, you can pass a `referenceId` to this method. This will return all subscriptions associated with that referenceId instead of subscriptions associated with the user.
+However, you can pass a `reference_id` to this method. This will return all subscriptions associated with that reference ID instead of subscriptions associated with the user.
 
 So in order to figure out if a user should have access, pass the user's organization ID to see if there is an active subscription for that organization.
 
 ```typescript
 const organizationId = (await authClient.organization.list())?.data?.[0]?.id;
 
-const { data: subscriptions } = await authClient.customer.orders.list({
+const { data: subscriptions } = await authClient.customer.subscriptions.list({
     query: {
-	    page: 1,
-		limit: 10,
-		active: true,
-        referenceId: organizationId
+        page: 1,
+        limit: 10,
+        active: true,
+        reference_id: organizationId
     },
 });
 
@@ -341,45 +340,6 @@ const userShouldHaveAccess = subscriptions.some(
     sub => // Your logic to check subscription product or whatever.
 )
 ```
-
-## Usage Plugin
-
-A simple plugin for Usage Based Billing.
-
-```typescript
-import { polar, checkout, portal, usage } from "@polar-sh/better-auth";
-
-const auth = betterAuth({
-    // ... Better Auth config
-    plugins: [
-        polar({
-            ...
-            use: [
-                checkout(...),
-                portal(),
-                usage()
-            ],
-        })
-    ]
-});
-```
-
-### Event Ingestion
-
-Polar's Usage Based Billing builds entirely on event ingestion. Ingest events from your application, create Meters to represent that usage, and add metered prices to Products to charge for it.
-
-[Learn more about Usage Based Billing in the Polar Docs.](https://docs.polar.sh/features/usage-based-billing/introduction)
-
-```typescript
-const { data: ingested } = await authClient.usage.ingest({
-  event: "file-uploads",
-  metadata: {
-    uploadedFiles: 12,
-  },
-});
-```
-
-The authenticated user is automatically associated with the ingested event.
 
 ### Customer Meters
 
@@ -395,11 +355,40 @@ Customer Meter's contains all information about their consumption on your define
   * Balance
 
 ```typescript
-const { data: customerMeters } = await authClient.usage.meters.list({
+const { data: customerMeters } = await authClient.customer.meters.list({
   query: {
     page: 1,
     limit: 10,
   },
+});
+```
+
+## Usage Based Billing
+
+Polar's Usage Based Billing builds entirely on event ingestion. Ingest events from your application, create Meters to represent that usage, and add metered prices to Products to charge for it.
+
+[Learn more about Usage Based Billing in the Polar Docs.](https://docs.polar.sh/features/usage-based-billing/introduction)
+
+Ingest events on your server with the Polar SDK, using the core client from your auth config:
+
+```typescript
+import { ingestEvents } from "@polar-sh/sdk/2026-10/services/events";
+import { auth, polarClient } from "@/lib/auth";
+
+const session = await auth.api.getSession({ headers: request.headers });
+if (!session) throw new Error("Unauthorized");
+
+await ingestEvents(polarClient)({
+  events: [
+    {
+      name: "file-uploads",
+      // With `createCustomerOnSignUp`, the external customer ID is the user ID
+      external_customer_id: session.user.id,
+      metadata: {
+        uploadedFiles: 12,
+      },
+    },
+  ],
 });
 ```
 
