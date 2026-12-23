@@ -837,10 +837,9 @@ async function resolveResourceGrantIssuance(
 			resourceExpiresAtSeconds,
 		),
 		refreshTokenExpiresAtSeconds: params.iat + refreshTokenTtl,
-		refreshResources:
-			params.refreshToken?.resources ??
-			params.originalResources ??
-			params.resources,
+		refreshResources: params.refreshToken
+			? params.refreshToken.resources
+			: params.originalResources,
 		signingAlgorithm: resourcePolicy.signingAlgorithm,
 		signingKeyId: resourcePolicy.signingKeyId,
 		resourceCustomClaims: resourcePolicy.rawCustomClaims,

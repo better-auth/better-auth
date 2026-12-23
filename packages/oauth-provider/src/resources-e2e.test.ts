@@ -566,6 +566,59 @@ describe("refresh tokens preserve original resource", () => {
 		const refreshError = refreshed.error as { error?: string } | null;
 		expect(refreshError?.error).toBe("invalid_target");
 	});
+
+	it("keeps an unrestricted grant unrestricted across rotations when authorize omits resource", async () => {
+		const resourceA = "https://api.example.com/unrestricted-a";
+		const resourceB = "https://api.example.com/unrestricted-b";
+		const harness = await bootCodeFlowHarness({
+			resources: [resourceA, resourceB],
+		});
+		const initial = await harness.runCodeFlow({
+			tokenResource: resourceA,
+		});
+		const initialRefresh = initial.tokens!.data!.refresh_token!;
+		expect(initialRefresh).toBeDefined();
+
+		const forB = await harness.client.$fetch<{
+			access_token?: string;
+			refresh_token?: string;
+		}>("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: initialRefresh,
+				client_id: harness.oauthClient.client_id!,
+				client_secret: harness.oauthClient.client_secret!,
+				resource: resourceB,
+			}),
+			headers: {
+				"content-type": "application/x-www-form-urlencoded",
+				accept: "application/json",
+			},
+		});
+		expect(forB.data?.access_token).toBeDefined();
+		const decodedB = decodeJwt(forB.data!.access_token!);
+		const audB = Array.isArray(decodedB.aud) ? decodedB.aud : [decodedB.aud];
+		expect(audB).toContain(resourceB);
+
+		const defaultToken = await harness.client.$fetch<{
+			access_token?: string;
+		}>("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: forB.data!.refresh_token!,
+				client_id: harness.oauthClient.client_id!,
+				client_secret: harness.oauthClient.client_secret!,
+			}),
+			headers: {
+				"content-type": "application/x-www-form-urlencoded",
+				accept: "application/json",
+			},
+		});
+		expect(defaultToken.data?.access_token).toBeDefined();
+		expect(defaultToken.data!.access_token!.split(".")).toHaveLength(1);
+	});
 });
 
 // ────────────────────────────────────────────────────────────────────────────
