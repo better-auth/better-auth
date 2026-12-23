@@ -561,6 +561,8 @@ export const verificationTableFields = [
 
 <DatabaseTable name="verification" fields={verificationTableFields} />
 
+`/sign-out` and `/admin/stop-impersonating` also write one row per session they end, with an `ended-session:` identifier followed by a hash of the session token. It expires when the session would have. A request sent before the session ended can arrive after the browser holds a newer session, such as the admin session that stopping an impersonation restores. The response to that request would expire the cookies of the newer session, because a cookie expiry cannot name the token it held. The row tells the session lookup to leave the cookies alone. Sessions that end in other ways, such as expiry, revocation, or a ban, are not recorded and still clear their cookies.
+
 ## Custom Tables
 
 Better Auth allows you to customize the table names and column names for the core schema. You can also extend the core schema by adding additional fields to the user and session tables.
@@ -885,6 +887,7 @@ There are two types of hooks you can define:
   * Endpoints whose reply hides whether an account exists, such as password reset and the email OTP and phone number reset requests, send nothing and return their usual reply.
   * The OAuth authorization endpoint redirects to the client with `error=server_error`.
   * Optional records, such as a trusted device or the `set-ott` header on sign-in, are skipped, and sign-in still succeeds.
+  * The record of an ended session, which `/sign-out` and `/admin/stop-impersonating` write, is skipped, and the request still succeeds. See [Verification](#verification).
 
 #### 2. After Hook
 

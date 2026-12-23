@@ -14,6 +14,7 @@ import {
 	expireCookie,
 	setSessionCookie,
 } from "../../cookies";
+import { recordEndedSession } from "../../db/ended-session";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
 import { getDate } from "../../utils/date";
 import {
@@ -1424,6 +1425,9 @@ export const stopImpersonating = () =>
 					message: "Failed to find admin session",
 				});
 			}
+			// Before the delete, so no request can find the session gone without
+			// also finding the record.
+			await recordEndedSession(ctx, session.session);
 			await ctx.context.internalAdapter.deleteSession(session.session.token);
 			await setSessionCookie(ctx, adminSession, !!dontRememberMeCookie);
 			expireCookie(ctx, adminSessionCookie);
