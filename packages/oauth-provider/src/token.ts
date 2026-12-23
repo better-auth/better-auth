@@ -808,7 +808,7 @@ async function resolveResourceGrantIssuance(
 		clientId: string;
 		requestedScopes: string[];
 		resources?: string[];
-		originalResources?: string[];
+		originalResources?: string[] | null;
 		refreshToken?: OAuthRefreshToken<Scope[]> & { id: string };
 		iat: number;
 		scopeExpiresAtSeconds: number;
@@ -839,7 +839,9 @@ async function resolveResourceGrantIssuance(
 		refreshTokenExpiresAtSeconds: params.iat + refreshTokenTtl,
 		refreshResources: params.refreshToken
 			? params.refreshToken.resources
-			: params.originalResources,
+			: params.originalResources !== undefined
+				? (params.originalResources ?? undefined)
+				: params.resources,
 		signingAlgorithm: resourcePolicy.signingAlgorithm,
 		signingKeyId: resourcePolicy.signingKeyId,
 		resourceCustomClaims: resourcePolicy.rawCustomClaims,
@@ -1882,7 +1884,7 @@ async function handleAuthorizationCodeGrant(
 		authorizationCodeId,
 		requestedUserInfoClaims,
 		resources: effectiveResources,
-		originalResources: authorizedResources,
+		originalResources: authorizedResources ?? null,
 		confirmation: dpop.confirmation,
 	});
 }

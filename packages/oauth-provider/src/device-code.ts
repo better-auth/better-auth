@@ -215,7 +215,7 @@ async function exchangeOAuthDeviceCode(
 		user,
 		resources,
 		// Seed refresh tokens with every approved resource, not the narrowed poll.
-		originalResources: claimedDeviceCode.resources ?? undefined,
+		originalResources: claimedDeviceCode.resources ?? null,
 		confirmation,
 	});
 }

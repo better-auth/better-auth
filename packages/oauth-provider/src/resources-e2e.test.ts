@@ -14,6 +14,7 @@ import { getTestInstance } from "better-auth/test";
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
+import { extendOAuthProvider } from "./extensions";
 import { oauthProvider } from "./oauth";
 import {
 	invalidateResourceCache,
@@ -618,6 +619,106 @@ describe("refresh tokens preserve original resource", () => {
 		});
 		expect(defaultToken.data?.access_token).toBeDefined();
 		expect(defaultToken.data!.access_token!.split(".")).toHaveLength(1);
+	});
+
+	it("keeps extension issueTokens refresh bound to resources when originalResources is omitted", async () => {
+		const resourceA = "https://api.example.com/ext-bound-a";
+		const resourceB = "https://api.example.com/ext-bound-b";
+		const extGrant = "urn:better-auth:test:refresh-bound-grant";
+		const authServerBaseUrl = "http://localhost:3000";
+		let extUser:
+			| Awaited<
+					ReturnType<
+						Awaited<ReturnType<typeof getTestInstance>>["signInWithTestUser"]
+					>
+			  >["user"]
+			| undefined;
+		resetSeedStateForTests();
+		invalidateResourceCache();
+		const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
+			{
+				baseURL: authServerBaseUrl,
+				plugins: [
+					jwt({ jwt: { issuer: authServerBaseUrl } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resources: [resourceA, resourceB],
+						enforcePerClientResources: false,
+					}),
+					{
+						id: "test-refresh-bound-extension",
+						init(ctx) {
+							extendOAuthProvider(ctx, {
+								grants: {
+									[extGrant]: async ({ provider }) => {
+										const { client } = await provider.authenticateClient({
+											scopes: ["openid", "offline_access"],
+										});
+										return provider.issueTokens({
+											client,
+											scopes: ["openid", "offline_access"],
+											user: extUser,
+											resources: [resourceA],
+										});
+									},
+								},
+							});
+						},
+					},
+				],
+			},
+		);
+		const { headers, user } = await signInWithTestUser();
+		extUser = user;
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: ["https://rp.example.com/callback"],
+				token_endpoint_auth_method: "client_secret_post",
+				grant_types: [extGrant, "refresh_token"],
+				scope: "openid offline_access",
+			},
+		});
+		const client = createAuthClient({
+			plugins: [oauthProviderClient()],
+			baseURL: authServerBaseUrl,
+			fetchOptions: { customFetchImpl },
+		});
+		const issued = await client.$fetch<{ refresh_token?: string }>(
+			"/oauth2/token",
+			{
+				method: "POST",
+				body: new URLSearchParams({
+					grant_type: extGrant,
+					client_id: oauthClient.client_id!,
+					client_secret: oauthClient.client_secret!,
+				}),
+				headers: {
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+				},
+			},
+		);
+		expect(issued.data?.refresh_token).toBeDefined();
+
+		const widened = await client.$fetch<{ error?: string }>("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: issued.data!.refresh_token!,
+				client_id: oauthClient.client_id!,
+				client_secret: oauthClient.client_secret!,
+				resource: resourceB,
+			}),
+			headers: {
+				"content-type": "application/x-www-form-urlencoded",
+				accept: "application/json",
+			},
+		});
+		expect((widened.error as { error?: string } | null)?.error).toBe(
+			"invalid_target",
+		);
 	});
 });
 
