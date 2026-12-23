@@ -528,13 +528,18 @@ function hasTimestampColumnDefault(
 // NULL add fails. Nullable unique columns are excluded: NULL is their only
 // unique-safe backfill. A required unique column keeps its default; on a table
 // with more than one row the unique index then rejects the shared backfill,
-// which no generated migration can avoid.
-function hasStaticColumnDefault(field: DBFieldAttribute) {
+// which no generated migration can avoid. Enums are excluded on MySQL, where they
+// are `text` columns that reject a literal default.
+function hasStaticColumnDefault(
+	field: DBFieldAttribute,
+	dbType: KyselyDatabaseType,
+) {
 	return (
 		!(field.unique && field.required === false) &&
 		(field.type === "string" ||
 			field.type === "number" ||
-			field.type === "boolean") &&
+			field.type === "boolean" ||
+			(Array.isArray(field.type) && dbType !== "mysql")) &&
 		field.defaultValue !== undefined &&
 		field.defaultValue !== null &&
 		typeof field.defaultValue !== "function"
@@ -1025,7 +1030,7 @@ export async function getMigrations(
 		for (const table of toBeAdded) {
 			for (const [fieldName, field] of Object.entries(table.fields)) {
 				const timestampDefault = hasTimestampColumnDefault(field, dbType);
-				const staticDefault = hasStaticColumnDefault(field);
+				const staticDefault = hasStaticColumnDefault(field, dbType);
 				if (field.required !== false && !timestampDefault && !staticDefault) {
 					let populated = populatedTables.get(table.table);
 					if (populated === undefined) {
