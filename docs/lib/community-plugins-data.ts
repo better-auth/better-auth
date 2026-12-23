@@ -356,6 +356,23 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/SulimanAbdulrazzaq.png",
 		},
 	},
+	// Re-added after #13141 removed this plugin. The removal cited two
+	// authorization issues: merchant customer endpoints reachable by any
+	// signed-in user, and `razorpayCustomerId` being client-writable on
+	// sign-up/update-user. Both are fixed in
+	// @amank-root/better-auth-razorpay v1.2.2+ (latest 1.2.7) via per-caller
+	// ownership checks and `input: false`; see plugin repo PRs #21-#27.
+	{
+		name: "@amank-root/better-auth-razorpay",
+		url: "https://github.com/Amank-root/better-auth-razorpay",
+		description:
+			"Full Razorpay integration plugin for Better Auth — subscriptions, one-time payments, invoices, refunds, customers, add-ons, items, and webhook handling.",
+		author: {
+			name: "Aman Kushwaha",
+			github: "Amank-root",
+			avatar: "https://github.com/Amank-root.png",
+		},
+	},
 	{
 		name: "better-auth-instagram",
 		url: "https://github.com/rajatsandeepsen/better-auth-instagram",
