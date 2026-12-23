@@ -5156,6 +5156,55 @@ describe("verify should not write back stale state", async () => {
 				remaining: 3,
 			});
 		});
+
+		it("should apply refill settings changed while a refill is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const refillInterval = 60_000;
+			const created = await auth.api.createApiKey({
+				body: {
+					remaining: 5,
+					refillAmount: 5,
+					refillInterval,
+					userId: user.id,
+				},
+			});
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, "incrementOne")
+				.mockImplementationOnce(async (data) => {
+					await auth.api.updateApiKey({
+						body: {
+							keyId: created.id,
+							userId: user.id,
+							remaining: 100,
+							refillAmount: 100,
+							refillInterval,
+						},
+					});
+					return incrementOne(data);
+				});
+			vi.useFakeTimers({
+				toFake: ["Date"],
+				now: Date.now() + refillInterval + 1000,
+			});
+			onTestFinished(() => {
+				vi.useRealTimers();
+			});
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(spy).toHaveBeenCalledTimes(2);
+			spy.mockRestore();
+			expect(result.valid).toBe(true);
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({ refillAmount: 100, remaining: 99 });
+		});
 	});
 
 	describe("secondary storage", async () => {
@@ -5312,6 +5361,36 @@ describe("rate-limited verification", async () => {
 		const refilled = await verify();
 		expect(refilled.valid).toBe(true);
 		expect(refilled.key).toMatchObject({ remaining: 0, requestCount: 2 });
+	});
+
+	it("restarts the request count once the window has elapsed", async () => {
+		const { user } = await signInWithTestUser();
+		const rateLimitTimeWindow = 60_000;
+		const created = await auth.api.createApiKey({
+			body: {
+				rateLimitEnabled: true,
+				rateLimitMax: 2,
+				rateLimitTimeWindow,
+				userId: user.id,
+			},
+		});
+		const verify = () => auth.api.verifyApiKey({ body: { key: created.key } });
+
+		await verify();
+		expect((await verify()).key?.requestCount).toBe(2);
+		expect((await verify()).error?.code).toBe("RATE_LIMITED");
+
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: Date.now() + rateLimitTimeWindow + 1000,
+		});
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+
+		const result = await verify();
+		expect(result.valid).toBe(true);
+		expect(result.key?.requestCount).toBe(1);
 	});
 
 	it("claims a slot in one write when exactly one window has elapsed", async () => {

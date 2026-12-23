@@ -228,8 +228,9 @@ async function claimUsageInDatabase(
 }
 
 /**
- * The write that spends one unit of `remaining`, refilling first when due.
- * Throws when the quota is exhausted.
+ * The write that spends one unit of `remaining`, refilling first when due. A
+ * refill is guarded on the settings it was evaluated against. Throws when the
+ * quota is exhausted.
  */
 function claimRemaining(apiKey: ApiKey): UsageClaim {
 	const { remaining, refillInterval, refillAmount, lastRefillAt } = apiKey;
@@ -247,7 +248,11 @@ function claimRemaining(apiKey: ApiKey): UsageClaim {
 
 	if (refillAmount && isRefillDue) {
 		return {
-			where: [refillGuard],
+			where: [
+				refillGuard,
+				{ field: "refillAmount", value: refillAmount },
+				{ field: "refillInterval", value: refillInterval },
+			],
 			set: { remaining: refillAmount - 1, lastRefillAt: now },
 		};
 	}
