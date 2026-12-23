@@ -12,8 +12,8 @@ For the `title`:
 - Describe the user-visible impact, not the internal implementation
 - Lead with the headline: the affected API or feature and what changed for
   users. When only some users are affected, name that condition briefly so the
-  title does not imply everyone is. Likewise keep a stated limit the title
-  would otherwise overstate
+  title does not imply everyone is. Likewise keep a stated limit when leaving
+  it out would overstate the change
 - Leave secondary details, exceptions, and version ranges to the changelog. A
   title that omits them is complete
 - When one changeset describes several changes, headline the most significant
