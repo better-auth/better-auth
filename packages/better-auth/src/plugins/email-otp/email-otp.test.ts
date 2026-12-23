@@ -2657,8 +2657,9 @@ describe("race condition protection", async () => {
 
 	it("should delete OTP after successful email verification", async () => {
 		const email = "race-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-verify" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
@@ -2731,8 +2732,9 @@ describe("race condition protection", async () => {
 
 	it("should allow exactly one success when the same email-verification OTP is verified concurrently", async () => {
 		const email = "race-concurrent-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-concurrent" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
