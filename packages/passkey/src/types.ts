@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type {
 	AuthenticationExtensionsClientInputs,
 	AuthenticationResponseJSON,
+	COSEAlgorithmIdentifier,
 	CredentialDeviceType,
 	RegistrationResponseJSON,
 	VerifiedAuthenticationResponse,
@@ -38,6 +39,15 @@ export type PasskeyExtensionsResolver =
 	  }) => Awaitable<AuthenticationExtensionsClientInputs | undefined>);
 
 export interface PasskeyRegistrationOptions {
+	/**
+	 * COSE algorithms to offer for new credentials, most preferred first.
+	 * Registration verification accepts only algorithms in this list when set.
+	 * By default, registration offers EdDSA, ES256, and RS256 and uses the
+	 * bundled SimpleWebAuthn registration allowlist. ES384 requires an explicit list.
+	 * An empty list, duplicate IDs, or IDs unsupported by the bundled
+	 * SimpleWebAuthn throw when the plugin is created.
+	 */
+	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
 	/**
 	 * Require an authenticated session for passkey registration.
 	 *

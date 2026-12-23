@@ -12,7 +12,7 @@ import {
 	SESSION_COOKIE_JWT_ISSUER,
 	SESSION_COOKIE_JWT_TYPE,
 } from "../../cookies/jwt";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import { resolveSigningKey } from "./sign";
 import type { JwtOptions } from "./types";
 
@@ -51,7 +51,7 @@ async function importLocalPublicKey(
 	}
 
 	// Never from the token header, so it matches the key the token was signed with.
-	const alg = key.alg ?? getDefaultKeyAlg(options);
+	const alg = getKeyAlg(key, options);
 
 	return {
 		alg,

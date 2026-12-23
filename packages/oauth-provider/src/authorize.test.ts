@@ -1295,6 +1295,83 @@ describe("oauth authorize - authenticated", async () => {
 			url: expect.stringContaining(`${redirectUri}?code=`),
 		});
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11204
+	 */
+	it("resumes a signed query that outlives codeExpiresIn", async () => {
+		const { auth, customFetchImpl, signInWithTestUser } = await getTestInstance(
+			{
+				baseURL: authServerBaseUrl,
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						codeExpiresIn: 300,
+						signedQueryExpiresIn: 1200,
+					}),
+					jwt(),
+				],
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: false,
+			},
+		});
+
+		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		authUrl.searchParams.set("client_id", oauthClient.client_id);
+		authUrl.searchParams.set("redirect_uri", redirectUri);
+		authUrl.searchParams.set("response_type", "code");
+		authUrl.searchParams.set("scope", "openid");
+		authUrl.searchParams.set("state", "signed-query-expiry");
+		authUrl.searchParams.set("code_challenge", generateRandomString(43));
+		authUrl.searchParams.set("code_challenge_method", "S256");
+
+		const start = Math.ceil(Date.now() / 1000) * 1000;
+		vi.useFakeTimers({ toFake: ["Date"], now: start });
+		try {
+			const response = await customFetchImpl(authUrl, { headers });
+			const consentUrl = new URL(
+				response.headers.get("Location") ?? "",
+				authServerBaseUrl,
+			);
+			expect(consentUrl.pathname).toBe("/consent");
+			const acceptConsent = () =>
+				auth.api.oauth2Consent({
+					headers,
+					body: {
+						accept: true,
+						oauth_query: consentUrl.searchParams.toString(),
+					},
+				});
+
+			const resumedAt = start + 301 * 1000;
+			vi.setSystemTime(resumedAt);
+			await expect(acceptConsent()).resolves.toMatchObject({
+				url: expect.stringContaining(`${redirectUri}?code=`),
+			});
+			const { adapter } = await auth.$context;
+			const codes = await adapter.findMany<{ expiresAt: Date }>({
+				model: "verification",
+			});
+			expect(codes.map((code) => code.expiresAt.getTime())).toEqual([
+				resumedAt + 300 * 1000,
+			]);
+
+			vi.setSystemTime(start + 1201 * 1000);
+			await expect(acceptConsent()).rejects.toMatchObject({
+				body: { error: "invalid_signature" },
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("oauth authorize - consented resources", async () => {
@@ -2285,6 +2362,23 @@ describe("oauth authorize - error destinations and order", async () => {
 		);
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+	 */
+	it("reports a missing redirect URI on the error page", async () => {
+		expectError(
+			await authorize({
+				response_type: "code",
+				client_id: publicClientId,
+				state: "state-1",
+				scope: "openid",
+			}),
+			errorPage,
+			"invalid_redirect",
+			"redirect_uri is required",
+		);
+	});
+
 	it("runs each check in order, one defect at a time", async () => {
 		const request: Record<string, string | undefined> = {
 			response_type: "code",
@@ -2602,7 +2696,6 @@ describe("oauth authorize - without requireOpenId", async () => {
 
 /**
  * @see https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1
- * @see https://better-auth.com/docs/concepts/database#database-hooks
  */
 describe("oauth authorize - authorization code vetoed by a verification hook", () => {
 	it("redirects with server_error instead of a code that was not stored", async () => {
