@@ -10,6 +10,7 @@ The **Captcha Plugin** integrates bot protection into your Better Auth system by
 * [Cloudflare Turnstile](https://www.cloudflare.com/application-services/products/turnstile/)
 * [hCaptcha](https://www.hcaptcha.com/)
 * [CaptchaFox](https://captchafox.com/)
+* [Cap](https://trycap.dev/guide/)
 * [Vercel BotID](https://vercel.com/docs/botid)
 
 <Callout type="info">
@@ -78,6 +79,29 @@ The **Captcha Plugin** integrates bot protection into your Better Auth system by
 </Steps>
 
 ## Providers
+
+### Cap
+
+For a self-hosted [Cap](https://trycap.dev/guide/) instance, set `siteVerifyURLOverride` to the full verification URL, such as `https://cap.example.com/<site-key>/siteverify`. Use the final URL because verification requests do not follow redirects. Keep the site key in the path so that tokens issued for another site are rejected with a 403 instead of being reported as a server error.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { captcha } from "better-auth/plugins/captcha";
+
+export const auth = betterAuth({
+    plugins: [
+        captcha({
+            provider: "cap",
+            secretKey: process.env.CAP_SECRET_KEY!,
+            siteVerifyURLOverride: process.env.CAP_SITE_VERIFY_URL!,
+        }),
+    ],
+});
+```
+
+Configure the [Cap widget](https://trycap.dev/guide/widget) with the public site key. Keep the corresponding secret key on the server. Send the solved token from the widget's `solve` event (`event.detail.token`) in the `x-captcha-response` header as shown above.
+
+Cap tokens are single-use. Get a fresh token for each attempt, even if authentication failed after verification.
 
 ### Vercel BotID
 
@@ -160,6 +184,6 @@ Local development [allows requests by default](https://vercel.com/docs/botid/loc
 * `endpoints` (optional): Choose which paths require CAPTCHA. By default, CAPTCHA protects `/sign-up/email`, `/sign-in/email`, and `/request-password-reset`. Requests to other paths don't require CAPTCHA. When you set `endpoints`, include every path you want to protect because it replaces the defaults. You can use exact paths or wildcard patterns like `/sign-in/*` for one segment and `/sign-in/**` for nested routes.
 * `minScore` (optional - only *Google ReCAPTCHA v3*): minimum score threshold. Default is `0.5`.
 * `siteKey` (optional - only *hCaptcha* and *CaptchaFox*): prevents tokens issued on one sitekey from being redeemed elsewhere.
-* `siteVerifyURLOverride` (optional - token-based providers only): overrides the captcha verification URL.
+* `siteVerifyURLOverride` (required for *Cap*, optional for other token-based providers): overrides the captcha verification URL.
 * `checkBotId` (required for *Vercel BotID*): Vercel's server-side check function, imported from `botid/server` in your application. Wrap it in a function if you need to pass SDK options.
 * `validateRequest` (optional - only *Vercel BotID*): custom validation logic. Return `true` to allow the request, `false` to reject it. By default, only results with `isBot: false` are allowed.
