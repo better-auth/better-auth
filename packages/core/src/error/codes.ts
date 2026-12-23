@@ -69,6 +69,7 @@ export const BASE_ERROR_CODES = defineErrorCodes({
 		"POST method requires deferSessionRefresh to be enabled in session config",
 	BODY_MUST_BE_AN_OBJECT: "Body must be an object",
 	PASSWORD_ALREADY_SET: "User already has a password set",
+	RATE_LIMIT_EXCEEDED: "Too many requests. Please try again later.",
 });
 
 export type APIErrorCode = keyof typeof BASE_ERROR_CODES;
