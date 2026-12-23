@@ -194,7 +194,7 @@ async function claimUsageInDatabase({
 }): Promise<ApiKey> {
 	// Rate limit first: a rate-limited request must not spend `remaining`, and
 	// a window slot (unlike quota) is restored when the window rolls over.
-	let row = await consumeRateLimit(ctx, apiKey, opts);
+	let row = await consumeRateLimit(ctx, apiKey.id, opts);
 
 	if (row.remaining !== null) {
 		row = await consumeRemaining(ctx, row);
@@ -279,14 +279,23 @@ async function consumeRemaining(
  * `requestCount` only while it is below the max (compare-and-swap), so a burst
  * of concurrent verifications can never exceed the limit. Window resets and the
  * first request in a window are guarded conditional sets; a request that loses
- * every guard within an active window is rejected. Returns the updated row, or
- * the unchanged row when rate limiting does not apply.
+ * every guard within an active window is rejected. The policy is read from the
+ * current row and guarded too, so a limit changed by a concurrent `updateApiKey`
+ * is re-evaluated. Returns the updated row, or the unchanged row when rate
+ * limiting does not apply.
  */
 async function consumeRateLimit(
 	ctx: GenericEndpointContext,
-	apiKey: ApiKey,
+	apiKeyId: string,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey> {
+	const apiKey = await ctx.context.adapter.findOne<ApiKey>({
+		model: API_KEY_TABLE_NAME,
+		where: [{ field: "id", value: apiKeyId }],
+	});
+	if (!apiKey) {
+		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
+	}
 	const decision = evaluateRateLimit(apiKey, opts);
 
 	if (decision.type === "deny") {
@@ -309,6 +318,11 @@ async function consumeRateLimit(
 		return updated ?? apiKey;
 	}
 
+	const policyGuard = [
+		{ field: "rateLimitMax", value: apiKey.rateLimitMax },
+		{ field: "rateLimitTimeWindow", value: apiKey.rateLimitTimeWindow },
+	];
+
 	if (decision.type === "increment") {
 		const incremented = await ctx.context.adapter.incrementOne<ApiKey>({
 			model: API_KEY_TABLE_NAME,
@@ -324,6 +338,7 @@ async function consumeRateLimit(
 					operator: "lt",
 					value: decision.max,
 				},
+				...policyGuard,
 			],
 			increment: { requestCount: 1 },
 			set: { lastRequest: decision.now },
@@ -331,16 +346,9 @@ async function consumeRateLimit(
 		if (incremented) {
 			return incremented;
 		}
-		// The window rolled or the max was reached between the read and the
-		// write. Re-evaluate against the freshest row to apply the right guard.
-		const fresh = await ctx.context.adapter.findOne<ApiKey>({
-			model: API_KEY_TABLE_NAME,
-			where: [{ field: "id", value: apiKey.id }],
-		});
-		if (!fresh) {
-			throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
-		}
-		return consumeRateLimit(ctx, fresh, opts);
+		// The window rolled, the max was reached, or the policy changed between
+		// the read and the write. Re-evaluate to apply the right guard.
+		return consumeRateLimit(ctx, apiKeyId, opts);
 	}
 
 	// "start" and "reset": set the count to 1 for a fresh window, guarded so a
@@ -356,23 +364,17 @@ async function consumeRateLimit(
 
 	const started = await ctx.context.adapter.incrementOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
-		where: [{ field: "id", value: apiKey.id }, windowGuard],
+		where: [{ field: "id", value: apiKey.id }, windowGuard, ...policyGuard],
 		increment: {},
 		set: { requestCount: 1, lastRequest: decision.now },
 	});
 	if (started) {
 		return started;
 	}
-	// Another verification already opened the window. Re-evaluate so this
-	// request consumes an increment slot instead of resetting the count.
-	const fresh = await ctx.context.adapter.findOne<ApiKey>({
-		model: API_KEY_TABLE_NAME,
-		where: [{ field: "id", value: apiKey.id }],
-	});
-	if (!fresh) {
-		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
-	}
-	return consumeRateLimit(ctx, fresh, opts);
+	// Another verification already opened the window, or the policy changed.
+	// Re-evaluate so this request consumes an increment slot instead of
+	// resetting the count.
+	return consumeRateLimit(ctx, apiKeyId, opts);
 }
 
 /**

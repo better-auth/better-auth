@@ -5034,6 +5034,84 @@ describe("verify should not write back stale state", async () => {
 			});
 			expect(stored.enabled).toBe(false);
 		});
+
+		async function createKeyWithOneRequestUsed(userId: string) {
+			const created = await auth.api.createApiKey({
+				body: {
+					remaining: 5,
+					rateLimitEnabled: true,
+					rateLimitMax: 10,
+					rateLimitTimeWindow: 60_000,
+					userId,
+				},
+			});
+			const first = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(first.valid).toBe(true);
+			const lowerLimit = () =>
+				auth.api.updateApiKey({
+					body: { keyId: created.id, userId, rateLimitMax: 1 },
+				});
+			return { created, lowerLimit };
+		}
+
+		it("should apply a rate limit lowered while the validator runs", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const { created, lowerLimit } = await createKeyWithOneRequestUsed(
+				user.id,
+			);
+			onValidate = async () => {
+				await lowerLimit();
+			};
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(result.error?.code).toBe("RATE_LIMITED");
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({
+				rateLimitMax: 1,
+				requestCount: 1,
+				remaining: 4,
+			});
+		});
+
+		it("should apply a rate limit lowered while a slot is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const { created, lowerLimit } = await createKeyWithOneRequestUsed(
+				user.id,
+			);
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, "incrementOne")
+				.mockImplementationOnce(async (data) => {
+					await lowerLimit();
+					return incrementOne(data);
+				});
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(spy).toHaveBeenCalled();
+			spy.mockRestore();
+			expect(result.error?.code).toBe("RATE_LIMITED");
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({
+				rateLimitMax: 1,
+				requestCount: 1,
+				remaining: 4,
+			});
+		});
 	});
 
 	describe("secondary storage", async () => {
