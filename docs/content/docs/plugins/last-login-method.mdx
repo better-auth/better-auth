@@ -494,7 +494,7 @@ When using Better Auth with Expo, make sure to import the client plugin from `@b
 
 ```ts
 import { createAuthClient } from "better-auth/react"
-import { expoClient } from "@better-auth/expo"
+import { expoClient } from "@better-auth/expo/client"
 import { lastLoginMethodClient } from "@better-auth/expo/plugins" // [!code highlight]
 import * as SecureStore from "expo-secure-store"
 
@@ -507,7 +507,7 @@ export const authClient = createAuthClient({
     }),
     lastLoginMethodClient({
       storagePrefix: "myapp",
-      storage: SecureStorage,
+      storage: SecureStore,
     })
   ]
 })
