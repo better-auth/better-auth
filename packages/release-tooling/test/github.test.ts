@@ -211,7 +211,7 @@ describe("GitHubReader", () => {
 		});
 	});
 
-	it("lists the GitHub accounts of a commit's authors, without bots", async () => {
+	it("lists the GitHub accounts of a commit's authors", async () => {
 		const github = createGitHubReader({
 			repository: parseGitHubRepository("better-auth/better-auth"),
 			token: "test-token",
@@ -222,6 +222,7 @@ describe("GitHubReader", () => {
 		await expect(github.getCommitAuthors("c0ffee")).resolves.toEqual([
 			"octocat",
 			"jane-doe",
+			"cubic-dev-ai[bot]",
 		]);
 		await expect(github.getCommitAuthors("deadbeef")).resolves.toEqual([]);
 	});
