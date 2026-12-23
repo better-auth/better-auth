@@ -75,6 +75,54 @@ describe("db", async () => {
 		expect(callback).toBe(true);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13587
+	 */
+	it("should pass null as the hook context outside a request", async () => {
+		const contexts: Record<string, unknown> = {};
+		const record = (name: string) => async (_data: unknown, ctx: unknown) => {
+			contexts[name] = ctx;
+		};
+		const { auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					user: {
+						create: {
+							before: record("create.before"),
+							after: record("create.after"),
+						},
+						update: {
+							before: record("update.before"),
+							after: record("update.after"),
+						},
+						delete: {
+							before: record("delete.before"),
+							after: record("delete.after"),
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const { internalAdapter } = await auth.$context;
+
+		const user = await internalAdapter.createUser(
+			{ email: "seed@test.com", name: "Seed", emailVerified: false },
+			{ method: "seed" },
+		);
+		await internalAdapter.updateUser(user.id, { name: "Updated" });
+		await internalAdapter.deleteUser(user.id);
+
+		expect(contexts).toEqual({
+			"create.before": null,
+			"create.after": null,
+			"update.before": null,
+			"update.after": null,
+			"delete.before": null,
+			"delete.after": null,
+		});
+	});
+
 	it("db hooks should preserve a forced UUID on postgres when generateId is uuid", async () => {
 		const existingId = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 		const email = `forced-id-${crypto.randomUUID()}@test.com`;
