@@ -391,15 +391,27 @@ function isBrowserNavigation(ctx: GenericEndpointContext): boolean {
 	);
 }
 
-function logoutPage(title: string, body: string, status = 200): Response {
+const LOGOUT_PAGE_CSP =
+	"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+// Browsers apply form-action to every redirect that follows the confirmation
+// POST, so it would block the post-logout redirect to the client and any
+// redirect the client makes after it.
+const LOGOUT_CONFIRMATION_PAGE_CSP =
+	"default-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+function logoutPage(
+	title: string,
+	body: string,
+	status = 200,
+	contentSecurityPolicy = LOGOUT_PAGE_CSP,
+): Response {
 	return new Response(
 		`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body>${body}</body></html>`,
 		{
 			status,
 			headers: {
 				"cache-control": "no-store",
-				"content-security-policy":
-					"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+				"content-security-policy": contentSecurityPolicy,
 				"content-type": "text/html; charset=utf-8",
 				pragma: "no-cache",
 				"x-content-type-options": "nosniff",
@@ -426,6 +438,8 @@ function logoutConfirmationPage(ctx: GenericEndpointContext): Response {
 	return logoutPage(
 		"Confirm logout",
 		`<main><h1>Confirm logout</h1><p>Do you want to log out of this account?</p><form method="post" data-oidc-logout-confirmation action="${escapeHtml(action)}"><button type="submit" name="action" value="confirm">Confirm logout</button></form></main>`,
+		200,
+		LOGOUT_CONFIRMATION_PAGE_CSP,
 	);
 }
 

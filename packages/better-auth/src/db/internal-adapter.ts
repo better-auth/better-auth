@@ -142,6 +142,11 @@ export const createInternalAdapter = (
 				if (!parsed) return;
 
 				const sessionTTL = getTTLSeconds(parsed.session.expiresAt, now);
+				// Secondary storage reads a zero ttl as no expiry, so drop the entry.
+				if (sessionTTL <= 0) {
+					await secondaryStorage.delete(token);
+					return;
+				}
 
 				await secondaryStorage.set(
 					token,
@@ -1695,6 +1700,12 @@ export const createInternalAdapter = (
 			value: string;
 			expiresAt: Date;
 		}): Promise<boolean> => {
+			if (secondaryStorage && !options.verification?.storeInDatabase) {
+				throw new BetterAuthError(
+					"reserveVerificationValue requires database-backed verification storage. Set verification.storeInDatabase to true for flows that reserve verification values.",
+				);
+			}
+
 			const reservationId = encodeDeterministicId(
 				new Uint8Array(
 					await createHash("SHA-256").digest(
@@ -1712,12 +1723,6 @@ export const createInternalAdapter = (
 				data.identifier,
 				storageOption,
 			);
-
-			if (secondaryStorage && !options.verification?.storeInDatabase) {
-				throw new BetterAuthError(
-					"reserveVerificationValue requires database-backed verification storage. Set verification.storeInDatabase to true for flows that reserve verification values.",
-				);
-			}
 
 			try {
 				await adapter.create({

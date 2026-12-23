@@ -22,7 +22,6 @@ import type { User } from "../../types";
 import type { PrettifyDeep } from "../../types/helper";
 import { isAPIError } from "../../utils/is-api-error";
 import { createAccessControl } from "../access";
-import { admin } from "../admin";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "./access";
 import { inferOrgAdditionalFields, organizationClient } from "./client";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
@@ -2266,7 +2265,7 @@ describe("resend invitation should reuse existing", async () => {
 	});
 });
 
-describe("owner can update roles", async () => {
+describe("owner can update roles", () => {
 	const statement = {
 		custom: ["custom"],
 	} as const;
@@ -2277,67 +2276,53 @@ describe("owner can update roles", async () => {
 		custom: ["custom"],
 	});
 
-	const { auth } = await getTestInstance({
-		emailAndPassword: {
-			enabled: true,
-		},
-		plugins: [
-			admin(),
-			organization({
-				ac,
-				roles: {
-					custom,
-					owner: ownerAc,
-				},
-			}),
-		],
-	});
+	async function setupOwnerOrg() {
+		const { auth, signInWithTestUser, signInWithUser } = await getTestInstance({
+			plugins: [
+				organization({
+					ac,
+					roles: {
+						custom,
+						owner: ownerAc,
+					},
+				}),
+			],
+		});
 
-	const adminEmail = "admin@email.com";
-	const adminPassword = "adminpassword";
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: {
+				name: "Org",
+				slug: "org",
+			},
+		});
 
-	await auth.api.createUser({
-		body: {
-			email: adminEmail,
-			password: adminPassword,
-			name: "Admin",
-			role: "admin",
-		},
-	});
+		if (!org) {
+			throw new Error("couldn't create an organization");
+		}
 
-	const { headers } = await auth.api.signInEmail({
-		returnHeaders: true,
-		body: {
-			email: adminEmail,
-			password: adminPassword,
-		},
-	});
+		const ownerMemberId = org.members.at(0)?.id;
+		if (!ownerMemberId) {
+			throw new Error("couldn't get the owner id");
+		}
 
-	const adminCookie = headers.getSetCookie()[0]!;
-
-	const org = await auth.api.createOrganization({
-		headers: { cookie: adminCookie },
-		body: {
-			name: "Org",
-			slug: "org",
-		},
-	});
-
-	if (!org) {
-		throw new Error("couldn't create an organization");
-	}
-
-	const ownerId = org.members.at(0)?.id;
-	if (!ownerId) {
-		throw new Error("couldn't get the owner id");
+		return {
+			auth,
+			signInWithUser,
+			ownerHeaders,
+			organizationId: org.id,
+			ownerMemberId,
+		};
 	}
 
 	it("allows setting custom role to a user", async () => {
+		const { auth, signInWithUser, ownerHeaders, organizationId } =
+			await setupOwnerOrg();
 		const userEmail = "user@email.com";
 		const userPassword = "userpassword";
 
-		const { user } = await auth.api.createUser({
-			headers: { cookie: adminCookie },
+		const { user } = await auth.api.signUpEmail({
 			body: {
 				name: "user",
 				email: userEmail,
@@ -2346,41 +2331,35 @@ describe("owner can update roles", async () => {
 		});
 
 		const addMemberRes = await auth.api.addMember({
-			headers: { cookie: adminCookie },
 			body: {
-				organizationId: org.id,
+				organizationId,
 				userId: user.id,
 				role: [],
 			},
 		});
 
 		if (!addMemberRes) {
-			throw new Error("couldn't add user as a member to a repo");
+			throw new Error("couldn't add user as a member");
 		}
 
 		await auth.api.updateMemberRole({
-			headers: { cookie: adminCookie },
+			headers: ownerHeaders,
 			body: {
-				organizationId: org.id,
+				organizationId,
 				memberId: addMemberRes.id,
 				role: ["custom", "owner"],
 			},
 		});
 
-		const signInRes = await auth.api.signInEmail({
-			returnHeaders: true,
-			body: {
-				email: userEmail,
-				password: userPassword,
-			},
-		});
-
-		const userCookie = signInRes.headers.getSetCookie()[0]!;
+		const { headers: userHeaders } = await signInWithUser(
+			userEmail,
+			userPassword,
+		);
 
 		const permissionRes = await auth.api.hasPermission({
-			headers: { cookie: userCookie },
+			headers: userHeaders,
 			body: {
-				organizationId: org.id,
+				organizationId,
 				permissions: {
 					custom: ["custom"],
 				},
@@ -2392,19 +2371,22 @@ describe("owner can update roles", async () => {
 	});
 
 	it("allows org owner to set a custom role for themselves", async () => {
+		const { auth, ownerHeaders, organizationId, ownerMemberId } =
+			await setupOwnerOrg();
+
 		await auth.api.updateMemberRole({
-			headers: { cookie: adminCookie },
+			headers: ownerHeaders,
 			body: {
-				organizationId: org.id,
-				memberId: ownerId,
+				organizationId,
+				memberId: ownerMemberId,
 				role: ["owner", "custom"],
 			},
 		});
 
 		const permissionRes = await auth.api.hasPermission({
-			headers: { cookie: adminCookie },
+			headers: ownerHeaders,
 			body: {
-				organizationId: org.id,
+				organizationId,
 				permissions: {
 					custom: ["custom"],
 				},
@@ -2416,47 +2398,73 @@ describe("owner can update roles", async () => {
 	});
 
 	it("allows an org owner to remove their own creator role if not sole owner", async () => {
-		const updated = await auth.api.updateMemberRole({
-			headers: { cookie: adminCookie },
+		const { auth, ownerHeaders, organizationId, ownerMemberId } =
+			await setupOwnerOrg();
+
+		const { user } = await auth.api.signUpEmail({
 			body: {
-				organizationId: org.id,
-				memberId: ownerId,
+				name: "second-owner",
+				email: "second-owner@email.com",
+				password: "userpassword",
+			},
+		});
+
+		await auth.api.addMember({
+			body: {
+				organizationId,
+				userId: user.id,
+				role: "owner",
+			},
+		});
+
+		const updated = await auth.api.updateMemberRole({
+			headers: ownerHeaders,
+			body: {
+				organizationId,
+				memberId: ownerMemberId,
 				role: ["custom"],
 			},
 		});
 		expect(updated.role).toBe("custom");
 	});
 
-	it("should throw error if sole org owner tries to remove creator role"),
-		async () => {
-			const userEmail = "user@email.com";
-			const userPassword = "userpassword";
+	it("should throw error if sole org owner tries to remove creator role", async () => {
+		const { auth, ownerHeaders, organizationId, ownerMemberId } =
+			await setupOwnerOrg();
 
-			const signInRes = await auth.api.signInEmail({
-				returnHeaders: true,
+		const promoted = await auth.api.updateMemberRole({
+			headers: ownerHeaders,
+			body: {
+				organizationId,
+				memberId: ownerMemberId,
+				role: ["owner", "custom"],
+			},
+		});
+		expect(promoted.role).toBe("owner,custom");
+
+		await expect(
+			auth.api.updateMemberRole({
+				headers: ownerHeaders,
 				body: {
-					email: userEmail,
-					password: userPassword,
+					organizationId,
+					memberId: ownerMemberId,
+					role: ["custom"],
 				},
-			});
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: ORGANIZATION_ERROR_CODES
+					.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER.code,
+			},
+		});
 
-			const userCookie = signInRes.headers.getSetCookie()[0]!;
-
-			await auth.api
-				.updateMemberRole({
-					headers: { cookie: userCookie },
-					body: {
-						organizationId: org.id,
-						memberId: ownerId,
-						role: [],
-					},
-				})
-				.catch((e: APIError) => {
-					expect(e.message).toBe(
-						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER,
-					);
-				});
-		};
+		const retained = await auth.api.getActiveMemberRole({
+			headers: ownerHeaders,
+			query: { organizationId },
+		});
+		expect(retained.role).toBe("owner,custom");
+	});
 });
 
 describe("types", async () => {

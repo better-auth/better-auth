@@ -8,7 +8,7 @@ description: Learn about database adapters, migrations, secondary storage with R
 
 Better Auth connects to a database to store data. The database will be used to store data such as users, sessions, and more. Plugins can also define their own database tables to store data.
 
-You can pass a database connection to Better Auth by passing a supported database instance in the database options. You can learn more about supported database adapters in the [Other relational databases](/docs/adapters/other-relational-databases) documentation.
+You can connect your database to Better Auth by providing a supported database instance in the database options. You can learn more about supported database adapters in the [Other relational databases](/docs/adapters/other-relational-databases) documentation. For database adapters maintained by the community, see [Community Adapters](/docs/adapters/community-adapters).
 
 <Callout type="info">
   Better Auth also works without any database. For more details, see [Stateless Session Management](/docs/concepts/session-management#stateless-session-management).
@@ -142,6 +142,12 @@ export const auth = betterAuth({
 	},
 });
 ```
+
+## Transactions
+
+A transaction groups multiple writes into a single atomic operation, so either all of them are saved or none are. When transactions are enabled, Better Auth uses them to keep related data consistent, for example when creating a user together with their account.
+
+Support and defaults vary by database adapter. See your adapter's documentation for how to enable them.
 
 ## Secondary Storage
 

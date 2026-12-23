@@ -45,6 +45,86 @@ async function seedWidget(
 	});
 }
 
+describe("findMany with select", () => {
+	it("sorts by a field that is not selected", async () => {
+		const { adapter } = setup();
+		for (const [id, count] of [
+			["b", 2],
+			["c", 3],
+			["a", 1],
+		] as const) {
+			await adapter.create({
+				model: "widget",
+				data: { id, name: `widget-${id}`, count },
+				forceAllowId: true,
+			});
+		}
+
+		const widgets = await adapter.findMany<{ name: string; count?: number }>({
+			model: "widget",
+			select: ["name"],
+			sortBy: { field: "count", direction: "desc" },
+			limit: 2,
+		});
+
+		expect(widgets.map((widget) => widget.name)).toEqual([
+			"widget-c",
+			"widget-b",
+		]);
+		expect(widgets[0]?.count).toBeUndefined();
+	});
+
+	it("returns every joined row when the id is not selected", async () => {
+		const db: MemoryDB = { user: [], session: [] };
+		const adapter = memoryAdapter(db)({
+			advanced: { database: { joins: true } },
+		});
+		const now = new Date();
+		for (const name of ["ada", "grace"]) {
+			await adapter.create({
+				model: "user",
+				data: {
+					id: name,
+					name,
+					email: `${name}@example.com`,
+					emailVerified: false,
+					createdAt: now,
+					updatedAt: now,
+				},
+				forceAllowId: true,
+			});
+			await adapter.create({
+				model: "session",
+				data: {
+					id: `session-${name}`,
+					token: `token-${name}`,
+					userId: name,
+					expiresAt: new Date(now.getTime() + 60_000),
+					createdAt: now,
+					updatedAt: now,
+				},
+				forceAllowId: true,
+			});
+		}
+
+		const sessions = await adapter.findMany<{
+			token: string;
+			user: { email: string };
+		}>({
+			model: "session",
+			select: ["token"],
+			join: { user: true },
+		});
+
+		expect(
+			sessions.map((session) => [session.token, session.user.email]),
+		).toEqual([
+			["token-ada", "ada@example.com"],
+			["token-grace", "grace@example.com"],
+		]);
+	});
+});
+
 it("keeps model identity when a custom name matches another schema key", async () => {
 	const db: MemoryDB = { account: [], identity: [], session: [] };
 	const adapter = memoryAdapter(db)({
@@ -591,5 +671,148 @@ describe("memory adapter serial ids", () => {
 		const [rowA, rowB] = await Promise.all([a, b]);
 		expect(rowA.id).not.toBe(rowB.id);
 		expect(db.widget!.map((row) => row.name).sort()).toEqual(["a", "b"]);
+	});
+});
+
+/**
+ * Mixing default/`AND` conditions with `OR` must apply as
+ * `(AND group) AND (OR group)`. A left-to-right fold lets any matching OR
+ * clause pass a row that fails the AND group.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/12536
+ */
+describe("memory adapter mixed AND/OR where clauses", () => {
+	async function seedMixedWidgets(adapter: DBAdapter<BetterAuthOptions>) {
+		for (const [id, name, tag] of [
+			["1", "alice", "keep"],
+			["2", "bob", "keep"],
+			["3", "carol", "keep"],
+			["4", "alice", "other"],
+		] as const) {
+			await adapter.create({
+				model: "widget",
+				data: { id, name, tag },
+				forceAllowId: true,
+			});
+		}
+	}
+
+	const mixedWhere = [
+		{ field: "tag", value: "keep" },
+		{ field: "name", value: "alice", connector: "OR" as const },
+		{ field: "name", value: "bob", connector: "OR" as const },
+	];
+
+	it("findMany applies the AND group and the OR group together", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: mixedWhere,
+		});
+
+		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2"]);
+	});
+
+	it("findOne applies the AND group and the OR group together", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const row = await adapter.findOne<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "tag", value: "keep" },
+				{ field: "name", value: "bob", connector: "OR" },
+				{ field: "name", value: "carol", connector: "OR" },
+			],
+		});
+
+		expect(row?.id).toBe("2");
+	});
+
+	it("deleteMany only removes rows matching both the AND and OR groups", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const removed = await adapter.deleteMany({
+			model: "widget",
+			where: mixedWhere,
+		});
+
+		expect(removed).toBe(2);
+		const remaining = await adapter.findMany<{ id: string }>({
+			model: "widget",
+		});
+		expect(remaining.map((r) => r.id).sort()).toEqual(["3", "4"]);
+	});
+
+	it("updateMany only touches rows matching both the AND and OR groups", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const affected = await adapter.updateMany({
+			model: "widget",
+			where: mixedWhere,
+			update: { tag: "claimed" },
+		});
+
+		expect(affected).toBe(2);
+		const claimed = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [{ field: "tag", value: "claimed" }],
+		});
+		expect(claimed.map((r) => r.id).sort()).toEqual(["1", "2"]);
+
+		const carol = await adapter.findOne<{ tag: string }>({
+			model: "widget",
+			where: [{ field: "id", value: "3" }],
+		});
+		expect(carol?.tag).toBe("keep");
+	});
+
+	it("returns no rows when the AND group matches and the OR group misses", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "tag", value: "keep" },
+				{ field: "name", value: "nobody", connector: "OR" },
+			],
+		});
+
+		expect(rows).toEqual([]);
+	});
+
+	it("keeps pure AND where conjunctive", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "tag", value: "keep" },
+				{ field: "name", value: "alice" },
+			],
+		});
+
+		expect(rows.map((r) => r.id)).toEqual(["1"]);
+	});
+
+	it("keeps pure OR where disjunctive", async () => {
+		const { adapter } = setup();
+		await seedMixedWidgets(adapter);
+
+		const rows = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [
+				{ field: "name", value: "alice", connector: "OR" },
+				{ field: "name", value: "bob", connector: "OR" },
+			],
+		});
+
+		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2", "4"]);
 	});
 });

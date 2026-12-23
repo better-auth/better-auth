@@ -139,6 +139,66 @@ describe("createDynamicPathProxy", () => {
 	});
 
 	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13167
+	 */
+	it("keeps processing later listeners when a signal is not registered", async () => {
+		const client = vi.fn(async (path, options) => {
+			if (options?.onSuccess) {
+				await options.onSuccess({} as any);
+			}
+			return {
+				data: {},
+				error: null,
+			};
+		});
+
+		const signalSet = vi.fn();
+		const signalCallback = vi.fn();
+		const atoms = {
+			$registeredSignal: {
+				get: () => false,
+				set: signalSet,
+				subscribe: () => () => {},
+				listen: () => () => {},
+				off: () => {},
+				value: false,
+			} as any,
+		};
+		const atomListeners = [
+			{
+				matcher: (path: string) => path === "/test",
+				signal: "$missingSignal",
+			},
+			{
+				matcher: (path: string) => path === "/test",
+				signal: "$registeredSignal",
+				callback: signalCallback,
+			},
+		];
+
+		const proxy = createDynamicPathProxy(
+			{
+				test: {},
+			},
+			client as any,
+			{ "/test": "POST" },
+			atoms,
+			atomListeners,
+		);
+
+		vi.useFakeTimers();
+
+		await (proxy.test as any)();
+
+		vi.runAllTimers();
+
+		expect(signalSet).toHaveBeenCalledTimes(1);
+		expect(signalCallback).toHaveBeenCalledWith("/test");
+
+		vi.useRealTimers();
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/9710
 	 */
 	it("refreshes the organization signal once for auth and organization paths", async () => {

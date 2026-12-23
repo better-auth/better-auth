@@ -703,7 +703,10 @@ describe("delete user", async () => {
 		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async () => {
 			const res = await client.deleteUser();
-			console.log(res);
+			expect(res.data).toBeNull();
+			expect(res.error?.status).toBe(404);
+			const session = await client.getSession();
+			expect(session.data).not.toBeNull();
 		});
 	});
 	it("should delete the user with a fresh session", async () => {

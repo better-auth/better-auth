@@ -953,7 +953,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			expiresIn?: number | undefined;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const expiresAt = getDate(expiresIn); // Get expiration date
+			const expiresAt = getDate(expiresIn, "ms");
 
 			const invitation = await adapter.create<
 				InvitationInput,

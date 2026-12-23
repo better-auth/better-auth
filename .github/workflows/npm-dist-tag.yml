@@ -1,14 +1,11 @@
 name: npm dist-tag
+run-name: npm dist-tag ${{ inputs.tag }} to ${{ inputs.version }}
 
 on:
   workflow_dispatch:
     inputs:
-      package:
-        description: 'Package name (e.g., better-auth, @better-auth/core)'
-        required: true
-        type: string
       version:
-        description: 'Version to tag (e.g., 1.4.21)'
+        description: 'Released version (e.g., 1.7.30). Every package in its changesets fixed group is tagged.'
         required: true
         type: string
       tag:
@@ -23,22 +20,77 @@ jobs:
   dist-tag:
     if: github.repository == 'better-auth/better-auth'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The trusted publisher on npm matches this workflow file and environment.
+    environment: npm-dist-tag
+    concurrency:
+      group: npm-dist-tag
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # GitHub creates a missing environment without protection rules, so the
+      # approval this job waited for may not have come from another person.
+      - name: Check environment
+        run: |
+          set -euo pipefail
+
+          if ! environment="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm-dist-tag")"; then
+            echo "::error::The npm-dist-tag environment does not exist."
+            exit 1
+          fi
+
+          if ! jq -e 'any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)' <<< "$environment" > /dev/null; then
+            echo "::error::The npm-dist-tag environment must require reviewers and prevent self-review."
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # Bundles npm 11.21.3. Trusted publishing covers dist-tag from npm 11.21.0.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.x
+          node-version: 26.15.0
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
       - name: Add dist-tag
         run: |
-          if [[ "$TAG" == "latest" && "$VERSION" == *"-"* ]]; then
+          set -euo pipefail
+
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ! "$VERSION" =~ $semver ]]; then
+            echo "::error::Version must be an exact SemVer version, such as 1.7.30."
+            exit 1
+          fi
+          prerelease="${BASH_REMATCH[4]}"
+
+          # npm reads an argument that starts with - as an option, trims the tag,
+          # and writes latest when the tag is empty.
+          if [[ ! "$TAG" =~ ^[a-z][a-z0-9.-]*$ ]]; then
+            echo "::error::Tag must start with a lowercase letter and contain only lowercase letters, digits, dots and dashes."
+            exit 1
+          fi
+
+          if [[ "$TAG" == "latest" && -n "$prerelease" ]]; then
             echo "::error::Cannot tag a pre-release version ($VERSION) as latest."
             exit 1
           fi
-          npm dist-tag add "${PACKAGE}@${VERSION}" "${TAG}"
+
+          if ! packages="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/.changeset/config.json?ref=refs/tags/v$VERSION" | jq -er '.fixed | select(length == 1) | .[0][]')"; then
+            echo "::error::Cannot read one fixed group from .changeset/config.json at v$VERSION."
+            exit 1
+          fi
+
+          # npm skips packages whose tag is already on the version, so running
+          # the job again finishes a move that stopped partway.
+          while IFS= read -r package <&3; do
+            npm dist-tag add -- "$package@$VERSION" "$TAG"
+          done 3<<< "$packages"
         env:
-          PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
           TAG: ${{ inputs.tag }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
