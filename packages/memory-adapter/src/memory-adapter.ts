@@ -354,23 +354,19 @@ export const memoryAdapter = (
 						return applySortToRecords(records, sortBy, modelKey);
 					})();
 
-					// Runs last, since sorting and joins read fields that may not be selected.
-					const applySelect = (records: any[]) => {
-						if (!select?.length) return records;
-						return records.map((record) =>
-							Object.fromEntries(
-								Object.entries(record).filter(
-									([key]) =>
-										(join && key in join) ||
-										select.includes(
-											getDefaultFieldName({ model: modelKey, field: key }),
-										),
+					// Sorting and joins read the full record, so only the output is narrowed.
+					const pickSelected = (record: Record<string, unknown>) => {
+						if (!select?.length) return record;
+						return Object.fromEntries(
+							Object.entries(record).filter(([key]) =>
+								select.includes(
+									getDefaultFieldName({ model: modelKey, field: key }),
 								),
 							),
 						);
 					};
 
-					if (!join) return applySelect(baseRecords);
+					if (!join) return baseRecords.map(pickSelected);
 
 					// Group results by base model and nest joined data as arrays
 					const grouped = new Map<string, any>();
@@ -381,7 +377,7 @@ export const memoryAdapter = (
 						const baseId = String(baseRecord.id);
 
 						if (!grouped.has(baseId)) {
-							const nested: Record<string, any> = { ...baseRecord };
+							const nested = { ...pickSelected(baseRecord) };
 
 							// Initialize joined data structures based on isUnique
 							for (const [joinModel, joinAttr] of Object.entries(join)) {
@@ -437,7 +433,7 @@ export const memoryAdapter = (
 						}
 					}
 
-					return applySelect(Array.from(grouped.values()));
+					return Array.from(grouped.values());
 				}
 				return {
 					create: async ({ model, data }) => {
