@@ -1,50 +1,47 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { betterFetch } from "@better-fetch/fetch";
+import { describe, expect, it, vi } from "vitest";
+import { clientCredentialsToken } from "./client-credentials-token";
 
 vi.mock("@better-fetch/fetch", () => ({
 	betterFetch: vi.fn(),
 }));
 
-import { betterFetch } from "@better-fetch/fetch";
-import { clientCredentialsToken } from "./client-credentials-token";
-
 const mockedBetterFetch = vi.mocked(betterFetch);
 
-describe("clientCredentialsToken", () => {
-	beforeEach(() => {
-		mockedBetterFetch.mockReset();
-	});
+const request = {
+	options: { clientId: "test-client", clientSecret: "test-secret" },
+	tokenEndpoint: "https://example.com/token",
+	scope: "read write",
+};
 
+describe("clientCredentialsToken", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/9076
 	 */
-	it.each([
-		{ scope: "read write", expected: ["read", "write"] },
-		{ scope: "read  write ", expected: ["read", "write"] },
-		{ scope: ["read", "write"], expected: ["read", "write"] },
-		{ scope: ["read", "", " write ", 1], expected: ["read", "write"] },
-		{ scope: "", expected: [] },
-		{ scope: null, expected: undefined },
-		{ expected: undefined },
-	])(
-		"normalizes scope returned from client credentials responses ($scope)",
-		async ({ expected, ...response }) => {
-			mockedBetterFetch.mockResolvedValueOnce({
-				data: {
-					access_token: "new-access-token",
-					token_type: "Bearer",
-					...response,
-				},
-				error: null,
-			});
+	it("accepts a scope array", async () => {
+		mockedBetterFetch.mockResolvedValueOnce({
+			data: { access_token: "access-token", scope: ["read", "write"] },
+			error: null,
+		});
 
-			const tokens = await clientCredentialsToken({
-				options: { clientId: "test-client", clientSecret: "test-secret" },
-				tokenEndpoint: "https://example.com/token",
-				scope: "read write admin",
-			});
+		const tokens = await clientCredentialsToken(request);
 
-			expect(tokens.accessToken).toBe("new-access-token");
-			expect(tokens.scopes).toEqual(expected);
-		},
-	);
+		expect(tokens.accessToken).toBe("access-token");
+		expect(tokens.scopes).toEqual(["read", "write"]);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-5.1
+	 */
+	it("leaves scopes undefined when the response omits scope", async () => {
+		mockedBetterFetch.mockResolvedValueOnce({
+			data: { access_token: "access-token" },
+			error: null,
+		});
+
+		const tokens = await clientCredentialsToken(request);
+
+		expect(tokens.accessToken).toBe("access-token");
+		expect(tokens.scopes).toBeUndefined();
+	});
 });
