@@ -682,4 +682,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/andrwagn.png",
 		},
 	},
+	{
+		name: "@paymos/better-auth",
+		url: "https://paymos.io/docs/server-sdks",
+		description:
+			"Custodial crypto payments plugin for Better Auth: server-side invoice creation, Hosted Checkout redirects, constant-time HMAC-SHA256 webhook verification, and replay-safe order status reconciliation.",
+		author: {
+			name: "Paymos Labs",
+			github: "Paymos-labs",
+			avatar: "https://github.com/Paymos-labs.png",
+		},
+	},
 ];
