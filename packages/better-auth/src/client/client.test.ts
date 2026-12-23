@@ -493,6 +493,26 @@ describe("type", () => {
 			(session: ReturnType<typeof client.useSession>["data"]) => void
 		>();
 	});
+	it("should keep optional user and session fields optional in auth responses", async () => {
+		const client = createReactClient({
+			plugins: [testClientPlugin()],
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				customFetchImpl: async () => Response.json({ redirect: false }),
+			},
+		});
+		const { data } = await client.testOptionalAuthFields();
+		type Data = NonNullable<typeof data>;
+
+		expect(data).toEqual({ redirect: false });
+		expectTypeOf<{ redirect: boolean }>().toExtend<Data>();
+		expectTypeOf<Data["user"]>().toEqualTypeOf<
+			typeof client.$Infer.Session.user | undefined
+		>();
+		expectTypeOf<Data["session"]>().toEqualTypeOf<
+			typeof client.$Infer.Session.session | null | undefined
+		>();
+	});
 	it("should infer resolved hooks react", () => {
 		const client = createReactClient({
 			plugins: [testClientPlugin()],
