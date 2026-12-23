@@ -168,8 +168,8 @@ export async function validateApiKey({
 		(opts.storage === "secondary-storage" && opts.fallbackToDatabase);
 
 	const newApiKey = usesDatabase
-		? await claimUsageInDatabase(ctx, apiKey.id, opts)
-		: await claimUsageInSecondaryStorage({ ctx, apiKey, opts, hashedKey });
+		? await claimUsageInDatabase(ctx, apiKey, opts)
+		: await claimUsageInSecondaryStorage(ctx, apiKey, opts);
 
 	return { apiKey: newApiKey, opts };
 }
@@ -189,12 +189,12 @@ interface UsageClaim {
  */
 async function claimUsageInDatabase(
 	ctx: GenericEndpointContext,
-	apiKeyId: string,
+	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey> {
 	const row = await ctx.context.adapter.findOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
-		where: [{ field: "id", value: apiKeyId }],
+		where: [{ field: "id", value: apiKey.id }],
 	});
 	if (!row) {
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
@@ -206,7 +206,7 @@ async function claimUsageInDatabase(
 	const claimed = await ctx.context.adapter.incrementOne<ApiKey>({
 		model: API_KEY_TABLE_NAME,
 		where: [
-			{ field: "id", value: apiKeyId },
+			{ field: "id", value: apiKey.id },
 			...quota.where,
 			...rateLimit.where,
 		],
@@ -217,7 +217,7 @@ async function claimUsageInDatabase(
 	// example the key was revoked). Do not fall back to the in-memory row and
 	// re-cache a key whose authoritative record is gone.
 	if (!claimed) {
-		return claimUsageInDatabase(ctx, apiKeyId, opts);
+		return claimUsageInDatabase(ctx, apiKey, opts);
 	}
 
 	if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
@@ -326,17 +326,11 @@ function claimRateLimit(
  * FIXME(api-key-secondary-atomic): back this with SecondaryStorage.increment on
  * `next` so secondary-storage-only mode enforces quota and rate limits atomically.
  */
-async function claimUsageInSecondaryStorage({
-	ctx,
-	apiKey,
-	opts,
-	hashedKey,
-}: {
-	ctx: GenericEndpointContext;
-	apiKey: ApiKey;
-	opts: PredefinedApiKeyOptions;
-	hashedKey: string;
-}): Promise<ApiKey> {
+async function claimUsageInSecondaryStorage(
+	ctx: GenericEndpointContext,
+	apiKey: ApiKey,
+	opts: PredefinedApiKeyOptions,
+): Promise<ApiKey> {
 	let remaining = apiKey.remaining;
 	let lastRefillAt = apiKey.lastRefillAt;
 
@@ -364,7 +358,7 @@ async function claimUsageInSecondaryStorage({
 	};
 
 	const performUpdate = async (): Promise<ApiKey | null> => {
-		const fresh = await getApiKey(ctx, hashedKey, opts);
+		const fresh = await getApiKey(ctx, apiKey.key, opts);
 		if (!fresh) {
 			return null;
 		}
