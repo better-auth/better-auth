@@ -1,3 +1,4 @@
+import { APIError, createAuthEndpoint } from "better-auth/api";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { i18n } from ".";
@@ -115,6 +116,51 @@ describe("i18n plugin", async () => {
 
 			const body = await response.json();
 			expect(body.message).toBe("Email ou mot de passe invalide");
+		});
+	});
+
+	it("should keep the other fields and headers of a translated error", async () => {
+		const { auth: authWithDetails } = await getTestInstance({
+			plugins: [
+				{
+					id: "rate-limited",
+					endpoints: {
+						rateLimited: createAuthEndpoint(
+							"/rate-limited",
+							{ method: "GET" },
+							async () => {
+								throw new APIError(
+									"TOO_MANY_REQUESTS",
+									{
+										code: "RATE_LIMITED",
+										message: "Rate limit exceeded.",
+										details: { tryAgainIn: 1000 },
+									},
+									{ "Retry-After": "1" },
+								);
+							},
+						),
+					},
+				},
+				i18n({
+					translations: { fr: { RATE_LIMITED: "Limite atteinte" } },
+				}),
+			],
+		});
+
+		const response = await authWithDetails.handler(
+			new Request("http://localhost:3000/api/auth/rate-limited", {
+				headers: { "Accept-Language": "fr" },
+			}),
+		);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get("Retry-After")).toBe("1");
+		expect(await response.json()).toEqual({
+			code: "RATE_LIMITED",
+			message: "Limite atteinte",
+			originalMessage: "Rate limit exceeded.",
+			details: { tryAgainIn: 1000 },
 		});
 	});
 
