@@ -823,6 +823,14 @@ export interface OAuthOptions<
 	 */
 	refreshTokenReuseInterval?: number;
 	/**
+	 * Return false for a confidential client that cannot store replacement
+	 * refresh tokens. The original token keeps its grant and expiry, and the
+	 * response omits refresh_token. Public clients always rotate.
+	 */
+	shouldRotateRefreshToken?: (
+		client: SchemaClient<Scope[]>,
+	) => Awaitable<boolean>;
+	/**
 	 * The amount of time in seconds that the authorization code is valid for.
 	 *
 	 * @default 600 (10 minutes) - Recommended by the OIDC spec

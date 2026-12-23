@@ -153,6 +153,8 @@ A refresh keeps the `sid` of the session that authorized the grant while that se
 
 Tokens from the device authorization grant are not tied to a session, so neither case applies to them.
 
+For confidential clients that only store the first refresh token, set `shouldRotateRefreshToken: (client) => client.clientId !== "legacy-client"`. Returning `false` keeps the original grant and expiration time. Refresh responses omit `refresh_token`. A leaked token can remain usable until expiration or revocation, so limit this exception to clients that need it. Public clients always rotate.
+
 Keep the default, `0`, unless your clients lose refresh responses. To let a client retry a refresh after a lost response, set `refreshTokenReuseInterval` to a number of seconds. A retry within that window gets the same response back, including the replacement refresh token. The retry gets that response only when it uses the same client, scopes, resources, and DPoP key as the first refresh. A retry that differs but is otherwise valid gets `invalid_grant`.
 
 Inside the window, reuse is not treated as replay, and the token family is never revoked. A stolen rotated token that passes these checks therefore gets the replacement refresh token. Keep the interval short.

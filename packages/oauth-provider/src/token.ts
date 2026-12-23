@@ -1357,9 +1357,18 @@ async function createUserTokens(
 		existingRefreshToken?.requestedUserInfoClaims ??
 		[];
 
+	// Keep the original grant and absolute expiry without a sliding update.
+	const keepRefreshToken =
+		isRefreshToken &&
+		existingRefreshToken &&
+		grantType === "refresh_token" &&
+		client.tokenEndpointAuthMethod != null &&
+		client.tokenEndpointAuthMethod !== "none" &&
+		(await opts.shouldRotateRefreshToken?.(client)) === false;
+
 	// Refresh token may need to be created beforehand for id field
 	const earlyRefreshToken =
-		isRefreshToken && user && !isJwtAccessToken
+		isRefreshToken && user && !isJwtAccessToken && !keepRefreshToken
 			? await createRefreshToken(
 					ctx,
 					opts,
@@ -1435,13 +1444,13 @@ async function createUserTokens(
 					params?.resources,
 					referenceId,
 					params.authorizationCodeId,
-					earlyRefreshToken?.id,
+					keepRefreshToken ? existingRefreshToken?.id : earlyRefreshToken?.id,
 					confirmation,
 					requestedUserInfoClaims,
 				),
 		earlyRefreshToken
 			? earlyRefreshToken
-			: isRefreshToken && user
+			: isRefreshToken && user && !keepRefreshToken
 				? createRefreshToken(
 						ctx,
 						opts,

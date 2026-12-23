@@ -2260,6 +2260,7 @@ describe("oauth token - refresh_token reuse interval", async () => {
 	const validAudience = "https://reuse-api.example.com";
 	const otherAudience = "https://other-reuse-api.example.com";
 	let refreshTokenResponseCalls = 0;
+	let stableClientId: string | undefined;
 	const {
 		auth: authorizationServer,
 		signInWithTestUser,
@@ -2278,6 +2279,8 @@ describe("oauth token - refresh_token reuse interval", async () => {
 				resources: [validAudience, otherAudience],
 				enforcePerClientResources: false,
 				refreshTokenReuseInterval: 30,
+				shouldRotateRefreshToken: async (client) =>
+					client.clientId !== stableClientId,
 				customTokenResponseFields({ grantType }) {
 					if (grantType !== "refresh_token") {
 						return {};
@@ -2396,6 +2399,36 @@ describe("oauth token - refresh_token reuse interval", async () => {
 			headers,
 		});
 	}
+
+	it.each([undefined, validAudience])(
+		"keeps the original refresh grant without replay for resource %s",
+		async (resource) => {
+			oauthClient = await createOAuthClient();
+			stableClientId = oauthClient.client_id;
+			const tokens = await authorizeForRefreshToken([
+				"profile",
+				"offline_access",
+			]);
+			const { adapter } = await authorizationServer.$context;
+			const clientId = oauthClient.client_id;
+			const grants = () =>
+				adapter.findMany({
+					model: "oauthRefreshToken",
+					where: [{ field: "clientId", value: clientId }],
+				});
+			const original = await grants();
+			expect(original).toHaveLength(1);
+			refreshTokenResponseCalls = 0;
+			for (const call of ["1", "2"]) {
+				const result = await refresh(tokens.refresh_token!, { resource });
+				expect(result.error).toBeNull();
+				expect(result.data?.access_token).toBeDefined();
+				expect(result.data?.refresh_token).toBeUndefined();
+				expect(result.data?.refresh_call).toBe(call);
+			}
+			expect(await grants()).toEqual(original);
+		},
+	);
 
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/8512
