@@ -3,6 +3,7 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "../../api";
 import { HIDE_METADATA } from "../../utils";
 import { PACKAGE_VERSION } from "../../version";
+import type { OpenAPIDocumentSource } from "./documents";
 import { generator } from "./generator";
 import { logo } from "./logo";
 
@@ -14,6 +15,7 @@ declare module "@better-auth/core" {
 	}
 }
 
+export type { OpenAPIDocument, OpenAPIDocumentSource } from "./documents";
 export type { FieldSchema, OpenAPIModelSchema, Path } from "./generator";
 
 type ScalarTheme =
@@ -30,16 +32,36 @@ type ScalarTheme =
 	| "laserwave"
 	| "none";
 
+/**
+ * Serialize a value to JSON that is safe to embed in a `<script>` element.
+ */
+const toScriptJSON = (value: unknown) =>
+	JSON.stringify(value).replace(/</g, "\\u003c");
+
 const getHTML = (
 	apiReference: Record<string, any>,
-	theme?: ScalarTheme | undefined,
-	nonce?: string | undefined,
+	options?: OpenAPIOptions | undefined,
 ) => {
+	const { theme, nonce, metadata } = options ?? {};
+	const configuration = {
+		favicon:
+			metadata?.favicon ??
+			`data:image/svg+xml;utf8,${encodeURIComponent(logo)}`,
+		theme: theme || "default",
+		metaData: {
+			title: metadata?.title ?? "Better Auth API",
+			description:
+				metadata?.description ?? "API Reference for your Better Auth Instance",
+		},
+	};
+	const title = configuration.metaData.title
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;");
 	const nonceAttr = nonce ? `nonce="${nonce}"` : "";
 	return `<!doctype html>
 <html>
   <head>
-    <title>Scalar API Reference</title>
+    <title>${title}</title>
     <meta charset="utf-8" />
     <meta
       name="viewport"
@@ -49,17 +71,10 @@ const getHTML = (
     <script
       id="api-reference"
       type="application/json">
-    ${JSON.stringify(apiReference)}
+    ${toScriptJSON(apiReference)}
     </script>
 	 <script ${nonceAttr}>
-      var configuration = {
-	  	favicon: "data:image/svg+xml;utf8,${encodeURIComponent(logo)}",
-	   	theme: "${theme || "default"}",
-        metaData: {
-			title: "Better Auth API",
-			description: "API Reference for your Better Auth Instance",
-		}
-      }
+      var configuration = ${toScriptJSON(configuration)}
 
       document.getElementById('api-reference').dataset.configuration =
         JSON.stringify(configuration)
@@ -69,7 +84,53 @@ const getHTML = (
 </html>`;
 };
 
+export interface OpenAPIMetadata {
+	/**
+	 * Title of the reference page and the OpenAPI schema
+	 *
+	 * @default "Better Auth API" for the page, "Better Auth" for the schema
+	 */
+	title?: string | undefined;
+	/**
+	 * Description of the reference page and the OpenAPI schema
+	 *
+	 * @default "API Reference for your Better Auth Instance"
+	 */
+	description?: string | undefined;
+	/**
+	 * Version of your API shown in the OpenAPI schema
+	 *
+	 * @default "1.1.0"
+	 */
+	version?: string | undefined;
+	/**
+	 * URL or path of the favicon of the reference page
+	 *
+	 * @default the Better Auth logo
+	 */
+	favicon?: string | undefined;
+	/**
+	 * The group that core endpoints are listed under
+	 */
+	defaultTag?:
+		| {
+				/**
+				 * @default "Default"
+				 */
+				name?: string | undefined;
+				description?: string | undefined;
+		  }
+		| undefined;
+}
+
 export interface OpenAPIOptions {
+	/**
+	 * Enable the OpenAPI schema and the reference page. When set to `false`, no
+	 * schema is generated and both endpoints return a 404.
+	 *
+	 * @default true
+	 */
+	enabled?: boolean | undefined;
 	/**
 	 * The path to the OpenAPI reference page
 	 *
@@ -97,6 +158,16 @@ export interface OpenAPIOptions {
 	 * @default undefined
 	 */
 	nonce?: string | undefined;
+	/**
+	 * Replace the default Better Auth branding of the reference page and the
+	 * OpenAPI schema
+	 */
+	metadata?: OpenAPIMetadata | undefined;
+	/**
+	 * OpenAPI documents of your own endpoints to include alongside the Better Auth
+	 * ones. Pass a document, a function that returns one, or an array of either.
+	 */
+	documents?: OpenAPIDocumentSource | OpenAPIDocumentSource[] | undefined;
 }
 
 export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
@@ -111,7 +182,14 @@ export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 					method: "GET",
 				},
 				async (ctx) => {
-					const schema = await generator(ctx.context, ctx.context.options);
+					if (options?.enabled === false) {
+						throw new APIError("NOT_FOUND");
+					}
+					const schema = await generator(
+						ctx.context,
+						ctx.context.options,
+						options,
+					);
 					return ctx.json(schema);
 				},
 			),
@@ -122,11 +200,15 @@ export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 					metadata: HIDE_METADATA,
 				},
 				async (ctx) => {
-					if (options?.disableDefaultReference) {
+					if (options?.enabled === false || options?.disableDefaultReference) {
 						throw new APIError("NOT_FOUND");
 					}
-					const schema = await generator(ctx.context, ctx.context.options);
-					return new Response(getHTML(schema, options?.theme, options?.nonce), {
+					const schema = await generator(
+						ctx.context,
+						ctx.context.options,
+						options,
+					);
+					return new Response(getHTML(schema, options), {
 						headers: {
 							"Content-Type": "text/html",
 						},
