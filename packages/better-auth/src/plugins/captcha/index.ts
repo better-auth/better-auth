@@ -1,5 +1,6 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { getIP } from "@better-auth/core/utils/ip";
+import { normalizePathname } from "@better-auth/core/utils/url";
 import { middlewareResponse } from "../../utils/middleware-response";
 import { wildcardMatch } from "../../utils/wildcard";
 import { PACKAGE_VERSION } from "../../version";
@@ -19,20 +20,6 @@ import * as verifyHandlers from "./verify-handlers";
 
 export type * from "./types";
 
-const normalizeEndpointPath = (pathname: string, basePath: string) => {
-	const pathWithoutBase = pathname.startsWith(basePath)
-		? pathname.slice(basePath.length)
-		: pathname;
-	let normalizedPathname = pathWithoutBase.replace(/\/{2,}/g, "/");
-	if (!normalizedPathname.startsWith("/")) {
-		normalizedPathname = `/${normalizedPathname}`;
-	}
-	if (normalizedPathname.length > 1 && normalizedPathname.endsWith("/")) {
-		normalizedPathname = normalizedPathname.slice(0, -1);
-	}
-	return normalizedPathname;
-};
-
 export const captcha = (options: CaptchaOptions) =>
 	({
 		id: "captcha",
@@ -44,9 +31,8 @@ export const captcha = (options: CaptchaOptions) =>
 					? options.endpoints
 					: defaultEndpoints;
 
-				const url = new URL(request.url);
-				const basePath = ctx.options.basePath ?? "/api/auth";
-				const pathname = normalizeEndpointPath(url.pathname, basePath);
+				const basePath = new URL(ctx.baseURL).pathname;
+				const pathname = normalizePathname(request.url, basePath);
 
 				const match = endpoints.some((endpoint) =>
 					endpoint.includes("*")

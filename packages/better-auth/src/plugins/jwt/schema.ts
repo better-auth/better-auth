@@ -22,7 +22,7 @@ export const schema = {
 			// Algorithm/curve metadata for each persisted key. Nullable so
 			// rows created before these columns existed continue to work —
 			// readers take the alg from the stored key when `alg` is null,
-			// and fall back to `options.jwks.keyPairConfig.alg` for RSA keys.
+			// and resolve RSA keys with `getKeyAlg` in `adapter.ts`.
 			//
 			// Required by per-resource signing in oauth-provider: different
 			// protected resources can pin different algorithms, which is only meaningful

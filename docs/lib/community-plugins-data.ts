@@ -55,6 +55,27 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
+		name: "@evensurface/better-auth-referral",
+		url: "https://github.com/evensurface/better-auth-referral",
+		description: "A Better Auth plugin for adding user referrals to your app.",
+		author: {
+			name: "Shivam Gupta",
+			github: "shivamrun",
+			avatar: "https://github.com/shivamrun.png",
+		},
+	},
+	{
+		name: "@evensurface/better-auth-context-dev",
+		url: "https://github.com/evensurface/better-auth-context-dev",
+		description:
+			"Context.dev OAuth plugin for Better Auth with sign-in, account linking, and access to web search, scraping, and other Context.dev features using the user's authorized workspace credits.",
+		author: {
+			name: "Shivam Gupta",
+			github: "shivamrun",
+			avatar: "https://github.com/shivamrun.png",
+		},
+	},
+	{
 		name: "better-auth-attio-plugin",
 		url: "https://github.com/tobimori/better-auth-attio-plugin",
 		description: "Sync your products Better Auth users & workspaces with Attio",
@@ -333,16 +354,6 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "SulimanAbdulrazzaq",
 			github: "SulimanAbdulrazzaq",
 			avatar: "https://github.com/SulimanAbdulrazzaq.png",
-		},
-	},
-	{
-		name: "@marinedotsh/better-auth-referral",
-		url: "https://github.com/marinedotsh/better-auth-referral",
-		description: "A Better Auth plugin for adding user referrals to your app.",
-		author: {
-			name: "Shivam Gupta",
-			github: "shivamrun",
-			avatar: "https://github.com/shivamrun.png",
 		},
 	},
 	{
@@ -647,6 +658,28 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "Rolebook",
 			github: "rolebook-authz",
 			avatar: "https://github.com/rolebook-authz.png",
+		},
+	},
+	{
+		name: "better-nudge",
+		url: "https://github.com/Benoitded/better-nudge",
+		description:
+			"Reminder email sequences written in code, with a dry run by default, one-click unsubscribe, email preferences, and an admin to preview and switch them live.",
+		author: {
+			name: "Benoitded",
+			github: "Benoitded",
+			avatar: "https://github.com/Benoitded.png",
+		},
+	},
+	{
+		name: "@studid/better-auth-studid",
+		url: "https://github.com/andrwagn/better-auth-studid",
+		description:
+			"Sign in with your university. Users log in with their own university account (SAML, eduGAIN, thousands of institutions); the user record gets the institution, the roles (student, staff, faculty) and a stable anonymous ID.",
+		author: {
+			name: "Studid",
+			github: "andrwagn",
+			avatar: "https://github.com/andrwagn.png",
 		},
 	},
 ];

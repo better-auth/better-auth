@@ -17,6 +17,8 @@ import { signJWT } from "../../crypto";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { genericOAuth } from "../generic-oauth";
+import { siwe } from "../siwe";
+import { siweClient } from "../siwe/client";
 import { anonymous } from ".";
 import { anonymousClient } from "./client";
 
@@ -349,6 +351,59 @@ describe("anonymous", async () => {
 
 		expect(linkAccountFn).toHaveBeenCalledTimes(1);
 		expect(linkAccountFn).toHaveBeenCalledWith(expect.any(Object));
+	});
+
+	it("should link the anonymous account on SIWE sign-in", async () => {
+		const onLinkAccount = vi.fn();
+		const domain = "example.com";
+		const nonce = "A1b2C3d4E5f6G7h8J";
+		const { auth, client, sessionSetter } = await getTestInstance(
+			{
+				plugins: [
+					anonymous({ onLinkAccount }),
+					siwe({
+						domain,
+						getNonce: async () => nonce,
+						verifyMessage: async () => true,
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [anonymousClient(), siweClient()] },
+				disableTestUser: true,
+			},
+		);
+		const headers = new Headers();
+		const anonymousUser = await client.signIn.anonymous({
+			fetchOptions: { onSuccess: sessionSetter(headers) },
+		});
+		const anonymousUserId = anonymousUser.data!.user.id;
+
+		await client.siwe.nonce();
+		const { data } = await client.siwe.verify(
+			{
+				message:
+					`${domain} wants you to sign in with your Ethereum account:\n` +
+					"0x000000000000000000000000000000000000dEaD\n\n" +
+					"Sign in.\n\n" +
+					`URI: https://${domain}\n` +
+					"Version: 1\n" +
+					"Chain ID: 1\n" +
+					`Nonce: ${nonce}\n` +
+					"Issued At: 2024-01-01T00:00:00.000Z",
+				signature: "valid_signature",
+			},
+			{ headers },
+		);
+
+		expect(data?.success).toBe(true);
+		expect(onLinkAccount).toHaveBeenCalledOnce();
+		expect(onLinkAccount.mock.calls[0]![0]).toMatchObject({
+			anonymousUser: { user: { id: anonymousUserId } },
+			newUser: { user: { id: data!.user.id } },
+		});
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findUserById(anonymousUserId)).toBeNull();
 	});
 
 	it("should work with generateName", async () => {

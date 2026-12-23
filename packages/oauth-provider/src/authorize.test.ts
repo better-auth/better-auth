@@ -1295,6 +1295,83 @@ describe("oauth authorize - authenticated", async () => {
 			url: expect.stringContaining(`${redirectUri}?code=`),
 		});
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11204
+	 */
+	it("resumes a signed query that outlives codeExpiresIn", async () => {
+		const { auth, customFetchImpl, signInWithTestUser } = await getTestInstance(
+			{
+				baseURL: authServerBaseUrl,
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						codeExpiresIn: 300,
+						signedQueryExpiresIn: 1200,
+					}),
+					jwt(),
+				],
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: false,
+			},
+		});
+
+		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		authUrl.searchParams.set("client_id", oauthClient.client_id);
+		authUrl.searchParams.set("redirect_uri", redirectUri);
+		authUrl.searchParams.set("response_type", "code");
+		authUrl.searchParams.set("scope", "openid");
+		authUrl.searchParams.set("state", "signed-query-expiry");
+		authUrl.searchParams.set("code_challenge", generateRandomString(43));
+		authUrl.searchParams.set("code_challenge_method", "S256");
+
+		const start = Math.ceil(Date.now() / 1000) * 1000;
+		vi.useFakeTimers({ toFake: ["Date"], now: start });
+		try {
+			const response = await customFetchImpl(authUrl, { headers });
+			const consentUrl = new URL(
+				response.headers.get("Location") ?? "",
+				authServerBaseUrl,
+			);
+			expect(consentUrl.pathname).toBe("/consent");
+			const acceptConsent = () =>
+				auth.api.oauth2Consent({
+					headers,
+					body: {
+						accept: true,
+						oauth_query: consentUrl.searchParams.toString(),
+					},
+				});
+
+			const resumedAt = start + 301 * 1000;
+			vi.setSystemTime(resumedAt);
+			await expect(acceptConsent()).resolves.toMatchObject({
+				url: expect.stringContaining(`${redirectUri}?code=`),
+			});
+			const { adapter } = await auth.$context;
+			const codes = await adapter.findMany<{ expiresAt: Date }>({
+				model: "verification",
+			});
+			expect(codes.map((code) => code.expiresAt.getTime())).toEqual([
+				resumedAt + 300 * 1000,
+			]);
+
+			vi.setSystemTime(start + 1201 * 1000);
+			await expect(acceptConsent()).rejects.toMatchObject({
+				body: { error: "invalid_signature" },
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("oauth authorize - consented resources", async () => {

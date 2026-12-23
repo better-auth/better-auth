@@ -353,6 +353,43 @@ describe("createAdapterFactory atomic primitives", () => {
 });
 
 /**
+ * @see https://github.com/better-auth/better-auth/issues/11737
+ */
+describe("createAdapterFactory empty where", () => {
+	it("does not call the inner adapter when delete where is empty", async () => {
+		const innerDelete = vi.fn(async () => {});
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({
+				delete: innerDelete,
+			}),
+		});
+
+		await adapter.delete({
+			model: "user",
+			where: [],
+		});
+
+		expect(innerDelete).not.toHaveBeenCalled();
+	});
+
+	it("still calls the inner adapter when deleteMany where is empty", async () => {
+		const innerDeleteMany = vi.fn(async () => 0);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({
+				deleteMany: innerDeleteMany,
+			}),
+		});
+
+		await adapter.deleteMany({
+			model: "user",
+			where: [],
+		});
+
+		expect(innerDeleteMany).toHaveBeenCalledTimes(1);
+	});
+});
+
+/**
  * HTTP query params arrive as strings. Coercion must happen in the adapter
  * factory before the underlying store sees the where clause — SQL engines
  * often cast silently, which can hide missing coercion in integration tests.
