@@ -1519,7 +1519,9 @@ export const createInternalAdapter = (
 			}
 
 			if (!secondaryStorage || options.verification?.storeInDatabase) {
-				await deleteWithHooks(
+				// `identifier` is not unique. Wipe every matching row so a
+				// leftover OTP/token cannot be replayed after re-issue.
+				await deleteManyWithHooks(
 					[{ field: "identifier", value: storedIdentifier }],
 					"verification",
 					undefined,

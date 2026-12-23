@@ -483,19 +483,21 @@ describe("internal adapter test", async () => {
 
 	it("should delete verification by value with hooks", async () => {
 		await internalAdapter.createVerificationValue({
-			identifier: `test-id-1`,
+			identifier: "delete-by-identifier-hooks",
 			value: "test-id-1",
 			expiresAt: new Date(Date.now() + 1000),
 		});
 
-		await internalAdapter.deleteVerificationByIdentifier("test-id-1");
+		await internalAdapter.deleteVerificationByIdentifier(
+			"delete-by-identifier-hooks",
+		);
 		expect(hookVerificationDeleteBefore).toHaveBeenCalledOnce();
 		expect(hookVerificationDeleteAfter).toHaveBeenCalledOnce();
 	});
 
 	it("should delete verification by identifier with hooks", async () => {
 		const verification = await internalAdapter.createVerificationValue({
-			identifier: `test-id-1`,
+			identifier: "delete-by-created-identifier-hooks",
 			value: "test-id-1",
 			expiresAt: new Date(Date.now() + 1000),
 		});
@@ -505,6 +507,34 @@ describe("internal adapter test", async () => {
 		);
 		expect(hookVerificationDeleteBefore).toHaveBeenCalledOnce();
 		expect(hookVerificationDeleteAfter).toHaveBeenCalledOnce();
+	});
+
+	/**
+	 * Identifier is not unique. Cleanup must remove every matching row so a
+	 * leftover OTP/token cannot be replayed. Hooks run once per deleted row.
+	 */
+	it("deletes every verification row for an identifier", async () => {
+		const identifier = "shared-identifier-cleanup";
+		await internalAdapter.createVerificationValue({
+			identifier,
+			value: "first",
+			expiresAt: new Date(Date.now() + 60_000),
+		});
+		await internalAdapter.createVerificationValue({
+			identifier,
+			value: "second",
+			expiresAt: new Date(Date.now() + 60_000),
+		});
+
+		await internalAdapter.deleteVerificationByIdentifier(identifier);
+
+		const remaining = await authContext.adapter.findMany({
+			model: "verification",
+			where: [{ field: "identifier", value: identifier }],
+		});
+		expect(remaining).toEqual([]);
+		expect(hookVerificationDeleteBefore).toHaveBeenCalledTimes(2);
+		expect(hookVerificationDeleteAfter).toHaveBeenCalledTimes(2);
 	});
 
 	it("should not call adapter.delete for missing verification record (prevents Prisma P2025)", async () => {
