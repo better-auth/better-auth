@@ -197,14 +197,16 @@ export async function setCookieCache(
 		version,
 	} satisfies CookieCachePayload;
 
+	// A browser-session cookie drops `Max-Age`, but its payload keeps the
+	// configured lifetime, which bounds how long a revoked session is served.
+	const configuredMaxAge =
+		ctx.context.authCookies.sessionData.attributes.maxAge;
 	const options = {
 		...ctx.context.authCookies.sessionData.attributes,
-		maxAge: dontRememberMe
-			? undefined
-			: ctx.context.authCookies.sessionData.attributes.maxAge,
+		maxAge: dontRememberMe ? undefined : configuredMaxAge,
 	};
 
-	const expiresAtDate = getDate(options.maxAge || 60, "sec").getTime();
+	const expiresAtDate = getDate(configuredMaxAge || 60, "sec").getTime();
 	const strategy =
 		ctx.context.options.session?.cookieCache?.strategy || "compact";
 
@@ -216,16 +218,20 @@ export async function setCookieCache(
 			sessionData,
 			ctx.context.secretConfig,
 			"better-auth-session",
-			options.maxAge || 60 * 5,
+			configuredMaxAge || 60 * 5,
 		);
 	} else if (strategy === "jwt") {
 		const cookieCacheSigner = ctx.context.sessionConfig.cookieCacheSigner;
 		data = cookieCacheSigner
-			? await cookieCacheSigner.sign(ctx, sessionData, options.maxAge || 60 * 5)
+			? await cookieCacheSigner.sign(
+					ctx,
+					sessionData,
+					configuredMaxAge || 60 * 5,
+				)
 			: await signSecretJWT(
 					sessionData,
 					ctx.context.secret,
-					options.maxAge || 60 * 5,
+					configuredMaxAge || 60 * 5,
 				);
 	} else {
 		// Use compact strategy (base64url + HMAC, no JWT spec overhead)
