@@ -266,6 +266,7 @@ export const createInternalAdapter = (
 		await queueAfterTransactionHook(
 			() => deleteCachedUserSessions(userId, references, revokedAt),
 			{
+				adapter,
 				// Queued with onError so it runs after another hook fails, then rethrown.
 				onError(error) {
 					throw error;
@@ -723,6 +724,7 @@ export const createInternalAdapter = (
 										);
 									},
 									{
+										adapter,
 										onError(error: unknown) {
 											logger.error(
 												"Failed to mirror committed session to secondary storage",
@@ -1244,6 +1246,7 @@ export const createInternalAdapter = (
 				undefined,
 			);
 			await queueAfterTransactionHook(() => refreshUserSessions(user), {
+				adapter,
 				onError(error) {
 					logger.error(
 						"Failed to refresh committed user sessions in secondary storage",
@@ -1272,6 +1275,7 @@ export const createInternalAdapter = (
 				undefined,
 			);
 			await queueAfterTransactionHook(() => refreshUserSessions(user), {
+				adapter,
 				onError(error) {
 					logger.error(
 						"Failed to refresh committed user sessions in secondary storage",

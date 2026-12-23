@@ -3,7 +3,10 @@ import type {
 	BetterAuthOptions,
 	SecretConfig,
 } from "@better-auth/core";
-import { getBetterAuthVersion } from "@better-auth/core/context";
+import {
+	getBetterAuthVersion,
+	registerInstanceAdapter,
+} from "@better-auth/core/context";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import {
@@ -101,6 +104,8 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 	options: Options,
 	getDatabaseType: (database: Options["database"]) => string,
 ): Promise<AuthContext<Options>> {
+	registerInstanceAdapter(adapter);
+
 	// secondaryStorage is a durable server-side session store, so treat it like
 	// a database for session cache defaults.
 	const isStateful = hasServerSessionStore(options);
@@ -440,6 +445,8 @@ Most of the features of Better Auth will not work correctly.`,
 	if (isPromise(initOrPromise)) {
 		await initOrPromise;
 	}
+	// A plugin can replace the adapter during `init`.
+	registerInstanceAdapter(ctx.adapter, adapter);
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);
 	ctx.explicitSchemaCheck = schemaCheckFor(ctx.adapter);
