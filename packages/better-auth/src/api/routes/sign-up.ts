@@ -319,6 +319,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 									);
 								},
 								{
+									adapter: ctx.context.adapter,
 									onError: (error) =>
 										ctx.context.logger.error(
 											"Failed to run onExistingUserSignUp after sign-up",
@@ -420,6 +421,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 							);
 						},
 						{
+							adapter: ctx.context.adapter,
 							onError: (error) =>
 								ctx.context.logger.error(
 									"Failed to send the sign-up verification email",

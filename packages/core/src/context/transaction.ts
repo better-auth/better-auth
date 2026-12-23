@@ -30,6 +30,59 @@ type HookContext = {
 	 */
 	pendingHooks: Array<PendingHook>;
 	isTransactionActive: boolean;
+	/**
+	 * The auth instance `adapter` belongs to. Absent when that is unknown, such as
+	 * for a custom adapter or an entry written by an older copy of core. Such an
+	 * entry applies to every instance.
+	 */
+	owner?: object | undefined;
+	/**
+	 * The entry this one is nested in, so a call back into an outer instance
+	 * finds that instance's own entry.
+	 */
+	parent?: HookContext | undefined;
+};
+
+const ownerOf = (adapter: object) =>
+	__getBetterAuthGlobal().adapterOwners?.get(adapter);
+
+/**
+ * Records which auth instance an adapter belongs to, so a nested call to another
+ * instance does not use it. `owner` is the adapter the instance started with,
+ * for a plugin that replaces the adapter during `init`.
+ *
+ * The first registration wins: instances given the same adapter object share it.
+ *
+ * @internal
+ */
+export const registerInstanceAdapter = (
+	adapter: object,
+	owner: object = adapter,
+): void => {
+	const betterAuthGlobal = __getBetterAuthGlobal();
+	betterAuthGlobal.adapterOwners ??= new WeakMap();
+	const owners = betterAuthGlobal.adapterOwners;
+	if (!owners.has(adapter)) {
+		owners.set(adapter, owners.get(owner) ?? owner);
+	}
+};
+
+/**
+ * The entry that applies to `adapter`: the current one, unless it belongs to
+ * another auth instance. Then it is the closest outer entry of the same
+ * instance, if there is one.
+ */
+const findEntry = (
+	store: HookContext | undefined,
+	adapter: object | undefined,
+): HookContext | undefined => {
+	const owner = adapter && ownerOf(adapter);
+	if (!owner || !store?.owner) return store;
+	let entry: HookContext | undefined = store;
+	while (entry && entry.owner !== owner) {
+		entry = entry.parent;
+	}
+	return entry;
 };
 
 const ensureAsyncStorage = async () => {
@@ -53,6 +106,10 @@ export const getCurrentDBAdapterAsyncLocalStorage = async () => {
 	return ensureAsyncStorage();
 };
 
+/**
+ * Returns the adapter of the current transaction or request, or `fallback` when
+ * there is none for the auth instance `fallback` belongs to.
+ */
 export const getCurrentAdapter = async <
 	Options extends BetterAuthOptions = BetterAuthOptions,
 >(
@@ -60,9 +117,9 @@ export const getCurrentAdapter = async <
 ): Promise<DBTransactionAdapter<Options>> => {
 	return ensureAsyncStorage()
 		.then((als) => {
-			const store = als.getStore();
+			const entry = findEntry(als.getStore(), fallback);
 			return (
-				(store?.adapter as DBTransactionAdapter<Options> | undefined) ||
+				(entry?.adapter as DBTransactionAdapter<Options> | undefined) ||
 				fallback
 			);
 		})
@@ -92,6 +149,8 @@ export const runWithAdapter = async <
 						adapter: adapter as unknown as StoredAdapter,
 						pendingHooks,
 						isTransactionActive: false,
+						owner: ownerOf(adapter),
+						parent: als.getStore(),
 					},
 					fn,
 				);
@@ -119,7 +178,8 @@ export const runWithAdapter = async <
 /**
  * Runs `fn` in a transaction on `adapter`, joining the current one when
  * already inside it, then runs the hooks queued with
- * `queueAfterTransactionHook` once the work commits.
+ * `queueAfterTransactionHook` once the work commits. A transaction of another
+ * auth instance is not joined.
  *
  * When the adapter has no real transaction (`transaction: false`), writes are
  * applied as they happen and cannot roll back, so queued hooks also run when
@@ -145,8 +205,11 @@ export const runWithTransaction = async <
 		.then(async (als) => {
 			called = true;
 			const store = als.getStore();
-			if (store?.isTransactionActive) {
-				return fn();
+			const entry = findEntry(store, adapter);
+			if (entry?.isTransactionActive) {
+				if (entry === store) return fn();
+				// Called back from another instance: rejoin this instance's transaction.
+				return als.run({ ...entry, parent: store }, fn);
 			}
 			// Settle the schema verdict before this transaction holds the
 			// connection a single-connection store would need for the lookup.
@@ -166,6 +229,8 @@ export const runWithTransaction = async <
 							adapter: trx as unknown as StoredAdapter,
 							pendingHooks,
 							isTransactionActive: true,
+							owner: ownerOf(adapter),
+							parent: store,
 						},
 						fn,
 					);
@@ -250,6 +315,11 @@ export const queueAfterTransactionHook = async (
 	options?: {
 		/** Handles a queued hook failure after the surrounding work has committed. */
 		onError?: (error: unknown) => void | Promise<void>;
+		/**
+		 * The adapter the hook's work was written with. When the current transaction
+		 * belongs to another auth instance, the hook does not wait for it.
+		 */
+		adapter?: object;
 	},
 ): Promise<void> => {
 	const executeHook = async () => {
@@ -267,10 +337,10 @@ export const queueAfterTransactionHook = async (
 		return executeHook();
 	}
 
-	const store = storage.getStore();
-	if (!store?.isTransactionActive) return executeHook();
+	const entry = findEntry(storage.getStore(), options?.adapter);
+	if (!entry?.isTransactionActive) return executeHook();
 	// Callable for older copies, with `run` and `handled` for 1.7.28.
-	store.pendingHooks.push(
+	entry.pendingHooks.push(
 		Object.assign(executeHook, {
 			run: executeHook,
 			handled: !!options?.onError,
