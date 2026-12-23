@@ -11,7 +11,7 @@ import { prismaAdapter } from "better-auth/adapters/prisma";
 import { organization, twoFactor, username } from "better-auth/plugins";
 import Database from "better-sqlite3";
 import prompts from "prompts";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generate } from "../src/commands/generate";
 import { generateSchema } from "../src/generators";
 import { generateDrizzleSchema } from "../src/generators/drizzle";
@@ -3195,5 +3195,93 @@ describe("generate: declined confirmation", () => {
 
 		expect(exit).toHaveBeenCalledWith(130);
 		expect(fs.readdirSync(cwd)).toEqual([]);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13586
+ */
+describe("generate: default output path with --cwd", () => {
+	let cwd: string;
+
+	const runGenerate = async (options: BetterAuthOptions, args: string[]) => {
+		vi.spyOn(config, "getConfig").mockImplementation(async () => options);
+		vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new Error("exit");
+		});
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		await expect(
+			generate.parseAsync(["node", "generate", "--cwd", cwd, "--yes", ...args]),
+		).rejects.toThrow("exit");
+		return log;
+	};
+
+	beforeEach(() => {
+		cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ba-generate-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+
+	it("keeps the models of an existing Prisma schema", async () => {
+		const schemaPath = path.join(cwd, "prisma", "schema.prisma");
+		fs.mkdirSync(path.dirname(schemaPath));
+		fs.writeFileSync(
+			schemaPath,
+			`generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Post {
+  id    String @id
+  title String
+}
+`,
+		);
+
+		const log = await runGenerate({}, ["--adapter", "prisma"]);
+
+		const schema = fs.readFileSync(schemaPath, "utf-8");
+		expect(schema).toContain("model Post");
+		expect(schema).toContain("model User");
+		expect(log).toHaveBeenCalledWith("🚀 Schema was overwritten successfully!");
+	});
+
+	it("detects an existing Drizzle schema", async () => {
+		fs.writeFileSync(path.join(cwd, "auth-schema.ts"), "// existing\n");
+
+		const log = await runGenerate({}, [
+			"--adapter",
+			"drizzle",
+			"--dialect",
+			"postgresql",
+		]);
+
+		expect(log).toHaveBeenCalledWith("🚀 Schema was overwritten successfully!");
+	});
+
+	it("passes the resolved path to an adapter with its own createSchema", async () => {
+		const createSchema = vi.fn(async (_options, file) => ({
+			code: "// generated",
+			path: file ?? "./auth-schema.ts",
+		}));
+
+		await runGenerate(
+			{
+				database: () =>
+					({ id: "drizzle", createSchema }) as unknown as DBAdapter,
+			},
+			[],
+		);
+
+		const schemaPath = path.join(cwd, "auth-schema.ts");
+		expect(createSchema).toHaveBeenCalledWith(expect.anything(), schemaPath);
+		expect(fs.readFileSync(schemaPath, "utf-8")).toBe("// generated");
 	});
 });
