@@ -585,10 +585,10 @@ importers:
         version: 1.0.7(tailwindcss@4.3.1)
       typesense:
         specifier: ^3.0.6
-        version: 3.0.6(@babel/runtime@7.29.10)(debug@4.4.3(supports-color@9.4.0))(supports-color@10.2.2)
+        version: 3.0.6(@babel/runtime@7.29.10)(debug@4.4.3(supports-color@9.4.0))(supports-color@9.4.0)
       typesense-fumadocs-adapter:
         specifier: ^0.4.3
-        version: 0.4.3(6ff1261985dfc43240475990995649c8)
+        version: 0.4.3(5a78c15c417938fe35ea3c347f7c5c25)
       unist-util-visit:
         specifier: ^5.1.0
         version: 5.1.0
@@ -8378,8 +8378,8 @@ packages:
     resolution: {integrity: sha512-NZKeq9AfyQvEeNlN0zSYAaWrmBffJh3IELMZfRpJVWgrpEbtEpnjvzqBPf+mxoI287JohRDoa+/nsfqqiZmF6g==}
     engines: {node: '>= 6.0.0'}
 
-  axios@1.21.1:
-    resolution: {integrity: sha512-6eI5Q/Y4u/Um9dDlsRoq5pY2rxnUTv+L4PpLitnbk/i4jb3MxLZ5CsN5Ih3IysbeRYK4pR+P7qfMsOQl9fwwFQ==}
+  axios@1.23.0:
+    resolution: {integrity: sha512-S/cGPf+AbgUwF3JU0/oGMEcYCKIcO7srHhHN+Y72g1cP/3pk/S0a7jF8plEXjc+d4QxmTshmK3m7tvSYnEYuCQ==}
 
   axobject-query@4.1.0:
     resolution: {integrity: sha512-qIj0G9wZbMGNLjLmg1PT6v2mE9AH2zlnADJD/2tC6E00hgmhUOfEB6greHPAfLRSufHqROIUTkw6E+M3lH0PTQ==}
@@ -13164,10 +13164,6 @@ packages:
   proxy-addr@2.0.8:
     resolution: {integrity: sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==}
     engines: {node: '>= 0.10'}
-
-  proxy-from-env@2.1.0:
-    resolution: {integrity: sha512-cJ+oHTW1VAEa8cJslgmUZrc+sjRKgAKl3Zyse6+PV38hZe/V6Z14TbCuXcan9F9ghlz4QrFr2c92TNF82UkYHA==}
-    engines: {node: '>=10'}
 
   ps-list@8.1.1:
     resolution: {integrity: sha512-OPS9kEJYVmiO48u/B9qneqhkMvgCxT+Tm28VCEJpheTpl8cJ0ffZRRNgS5mrQRTrX5yRTpaJ+hRDeefXYmmorQ==}
@@ -22967,9 +22963,9 @@ snapshots:
 
   acorn@8.19.0: {}
 
-  agent-base@6.0.2(supports-color@10.2.2):
+  agent-base@6.0.2(supports-color@9.4.0):
     dependencies:
-      debug: 4.4.3(supports-color@10.2.2)
+      debug: 4.4.3(supports-color@9.4.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -23162,12 +23158,11 @@ snapshots:
 
   aws-ssl-profiles@1.1.2: {}
 
-  axios@1.21.1(debug@4.4.3(supports-color@9.4.0))(supports-color@10.2.2):
+  axios@1.23.0(debug@4.4.3(supports-color@9.4.0))(supports-color@9.4.0):
     dependencies:
       follow-redirects: 1.16.3(debug@4.4.3(supports-color@9.4.0))
       form-data: 4.0.6
-      https-proxy-agent: 5.0.1(supports-color@10.2.2)
-      proxy-from-env: 2.1.0
+      https-proxy-agent: 5.0.1(supports-color@9.4.0)
     transitivePeerDependencies:
       - debug
       - supports-color
@@ -25794,10 +25789,10 @@ snapshots:
 
   http-shutdown@1.2.2: {}
 
-  https-proxy-agent@5.0.1(supports-color@10.2.2):
+  https-proxy-agent@5.0.1(supports-color@9.4.0):
     dependencies:
-      agent-base: 6.0.2(supports-color@10.2.2)
-      debug: 4.4.3(supports-color@10.2.2)
+      agent-base: 6.0.2(supports-color@9.4.0)
+      debug: 4.4.3(supports-color@9.4.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -29130,8 +29125,6 @@ snapshots:
       forwarded: 0.2.0
       ipaddr.js: 1.9.1
 
-  proxy-from-env@2.1.0: {}
-
   ps-list@8.1.1: {}
 
   ps-list@9.0.0: {}
@@ -31092,19 +31085,19 @@ snapshots:
 
   typescript@6.0.3: {}
 
-  typesense-fumadocs-adapter@0.4.3(6ff1261985dfc43240475990995649c8):
+  typesense-fumadocs-adapter@0.4.3(5a78c15c417938fe35ea3c347f7c5c25):
     dependencies:
       fumadocs-core: 16.12.0(@mdx-js/mdx@3.1.1(supports-color@9.4.0))(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.17)(lucide-react@1.28.0(react@19.3.1))(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@25.9.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(supports-color@9.4.0)(zod@4.6.7)
       fumadocs-ui: 16.12.0(@types/mdx@2.0.14)(@types/react-dom@19.2.3(@types/react@19.2.17))(@types/react@19.2.17)(fumadocs-core@16.12.0(@mdx-js/mdx@3.1.1(supports-color@9.4.0))(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.17)(lucide-react@1.28.0(react@19.3.1))(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@25.9.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(supports-color@9.4.0)(zod@4.6.7))(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@25.9.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.1)
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
       typescript: 6.0.3
-      typesense: 3.0.6(@babel/runtime@7.29.10)(debug@4.4.3(supports-color@9.4.0))(supports-color@10.2.2)
+      typesense: 3.0.6(@babel/runtime@7.29.10)(debug@4.4.3(supports-color@9.4.0))(supports-color@9.4.0)
 
-  typesense@3.0.6(@babel/runtime@7.29.10)(debug@4.4.3(supports-color@9.4.0))(supports-color@10.2.2):
+  typesense@3.0.6(@babel/runtime@7.29.10)(debug@4.4.3(supports-color@9.4.0))(supports-color@9.4.0):
     dependencies:
       '@babel/runtime': 7.29.10
-      axios: 1.21.1(debug@4.4.3(supports-color@9.4.0))(supports-color@10.2.2)
+      axios: 1.23.0(debug@4.4.3(supports-color@9.4.0))(supports-color@9.4.0)
       loglevel: 1.9.2
       tslib: 2.8.1
     transitivePeerDependencies:
