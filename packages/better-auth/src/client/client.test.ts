@@ -36,6 +36,64 @@ vi.mock("@lynx-js/react", () => ({
 	useSyncExternalStore: vi.fn(),
 }));
 
+it("preserves optional auth fields in a plugin redirect response", async () => {
+	const client = createReactClient({
+		baseURL: "http://localhost:3000",
+		plugins: [testClientPlugin()],
+		fetchOptions: {
+			customFetchImpl: async () =>
+				Response.json({
+					redirect: false,
+					url: "https://example.com/authorize",
+				}),
+		},
+	});
+	const { data, error } = await client.testOptionalAuthFields();
+
+	expect(error).toBeNull();
+	expect(data).toEqual({
+		redirect: false,
+		url: "https://example.com/authorize",
+	});
+	type PluginResponse = NonNullable<typeof data>;
+	expectTypeOf<{}>().toExtend<Pick<PluginResponse, "user" | "session">>();
+	expectTypeOf<
+		NonNullable<PluginResponse["user"]>["id"]
+	>().toEqualTypeOf<string>();
+});
+
+it("refines auth fields in plugin responses with a string index signature", async () => {
+	const client = createReactClient({
+		baseURL: "http://localhost:3000",
+		plugins: [testClientPlugin()],
+		fetchOptions: {
+			customFetchImpl: async () =>
+				Response.json({
+					redirect: false,
+					user: { id: "user-1" },
+					session: { id: "session-1" },
+				}),
+		},
+	});
+	const { data, error } = await client.testIndexedAuthFields();
+
+	expect(error).toBeNull();
+	expect(data).toEqual({
+		redirect: false,
+		user: { id: "user-1" },
+		session: { id: "session-1" },
+	});
+	type PluginResponse = NonNullable<typeof data>;
+	expectTypeOf<PluginResponse["redirect"]>().toEqualTypeOf<boolean>();
+	expectTypeOf<PluginResponse["custom"]>().toEqualTypeOf<unknown>();
+	expectTypeOf<
+		NonNullable<PluginResponse["user"]>["id"]
+	>().toEqualTypeOf<string>();
+	expectTypeOf<
+		NonNullable<PluginResponse["session"]>["id"]
+	>().toEqualTypeOf<string>();
+});
+
 describe("run time proxy", async () => {
 	afterEach(() => {
 		vi.useRealTimers();
