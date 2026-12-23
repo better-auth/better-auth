@@ -201,6 +201,21 @@ export const auth = betterAuth({
   or run our latest CLI version `npx auth@latest generate` to generate a new Prisma schema with the relations.
 </Callout>
 
+## Transactions
+
+[Transactions](/docs/concepts/database#transactions) are off by default. Check that your database and driver support interactive transactions, then set `transaction` to `true`:
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  database: prismaAdapter(prisma, {
+    provider: "postgresql",
+    transaction: true, // [!code highlight]
+  }),
+});
+```
+
+Cloudflare D1 doesn't support interactive transactions, so leave this off there.
+
 ## String filters
 
 `contains`, `starts_with`, and `ends_with` match a substring, prefix, or suffix of the field.
