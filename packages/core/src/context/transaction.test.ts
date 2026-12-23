@@ -798,6 +798,25 @@ describe("runWithTransaction", () => {
 			expect(a.getTransactionCalls()).toBe(0);
 			expect(pendingHooks).toHaveLength(1);
 		});
+
+		it("does not reach past another instance to an entry without an owner", async () => {
+			const a = createInstance();
+			const b = createInstance();
+			const custom = createTransactionHarness();
+
+			await runWithTransaction(custom.adapter, async () => {
+				await runWithAdapter(b.adapter, async () => {
+					expect(await getCurrentAdapter(a.adapter)).toBe(a.adapter);
+					await runWithTransaction(a.adapter, async () => {
+						expect(await getCurrentAdapter(a.adapter)).toBe(
+							a.transactionAdapter,
+						);
+					});
+				});
+			});
+
+			expect(a.getTransactionCalls()).toBe(1);
+		});
 	});
 
 	it("does not retry an immediately executed hook when it fails", async () => {

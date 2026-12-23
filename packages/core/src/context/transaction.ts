@@ -32,8 +32,8 @@ type HookContext = {
 	isTransactionActive: boolean;
 	/**
 	 * The auth instance `adapter` belongs to. Absent when that is unknown, such as
-	 * for a custom adapter or an entry written by an older copy of core. Such an
-	 * entry applies to every instance.
+	 * for a custom adapter or an entry written by an older copy of core. While such
+	 * an entry is the current one, it applies to every instance.
 	 */
 	owner?: object | undefined;
 	/**
