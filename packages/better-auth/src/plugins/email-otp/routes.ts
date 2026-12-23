@@ -488,11 +488,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 			if (user.user.emailVerified) {
-				/**
-				 * Nothing left to verify, so mirror core `/verify-email`: no update, no
-				 * hooks and no session. Otherwise a leftover code would sign the account
-				 * in without a password, even where `/sign-in/email-otp` is disabled.
-				 */
+				// A leftover code must not sign in an account that is already verified.
 				return ctx.json({
 					status: true,
 					token: null,
