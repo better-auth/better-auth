@@ -387,17 +387,12 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 							BASE_ERROR_CODES.FAILED_TO_CREATE_SESSION,
 						);
 					}
-					const updatedUser = await ctx.context.internalAdapter.updateUser(
-						session.user.id,
-						{
-							twoFactorEnabled: true,
-						},
-					);
-					const newSession = await replaceSession(
-						ctx,
-						session.session,
-						updatedUser,
-					);
+					const { session: newSession, user: updatedUser } =
+						await replaceSession(ctx, session.session, () =>
+							ctx.context.internalAdapter.updateUser(session.user.id, {
+								twoFactorEnabled: true,
+							}),
+						);
 					return ctx.json({
 						token: newSession.token,
 						user: parseUserOutput(ctx.context.options, updatedUser),

@@ -190,7 +190,18 @@ export interface InternalAdapter<
 		session: Partial<Session> & Record<string, any>,
 	): Promise<Session | null>;
 
-	deleteSession(token: string): Promise<void>;
+	deleteSession(
+		token: string,
+		storageOptions?:
+			| {
+					/**
+					 * Remove the secondary-storage copy only after the current
+					 * transaction commits, so a rollback keeps the session usable.
+					 */
+					deferSecondaryStorageWrites?: boolean | undefined;
+			  }
+			| undefined,
+	): Promise<void>;
 
 	deleteAccounts(userId: string): Promise<void>;
 
