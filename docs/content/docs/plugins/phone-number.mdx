@@ -297,7 +297,7 @@ Then, you can reset the password by calling `resetPassword` on the client with t
 
 If the new password is rejected, the user can try again with the same OTP. If the reset fails after that, they may need a new one. See [Failed Password Resets](/docs/authentication/email-password#failed-password-resets).
 
-With a custom [`verifyOTP`](#verifyotp), your provider usually spends the code when it checks it. If the password is rejected or the reset fails after that, the user needs a new code.
+With a custom [`verifyOTP`](#verifyotp), your provider usually spends the code when it checks it. If the reset fails after that for any reason, the user needs a new code.
 
 ## Options
 

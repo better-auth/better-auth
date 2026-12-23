@@ -145,7 +145,7 @@ export const auth = betterAuth({
 
 ## Transactions
 
-A transaction groups multiple writes into a single atomic operation, so either all of them are saved or none are. Better Auth uses transactions to keep related data consistent, for example when creating a user together with their account.
+A transaction groups multiple writes into a single atomic operation, so either all of them are saved or none are. When transactions are enabled, Better Auth uses them to keep related data consistent, for example when creating a user together with their account.
 
 Support and defaults vary by database adapter. See your adapter's documentation for how to enable them.
 
