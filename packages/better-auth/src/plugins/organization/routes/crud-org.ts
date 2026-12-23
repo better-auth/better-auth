@@ -1,4 +1,5 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, requestOnlySessionMiddleware } from "../../../api";
@@ -180,12 +181,30 @@ export const createOrganization = <O extends OrganizationOptions>(
 				}
 			}
 
-			const organization = await adapter.createOrganization({
-				organization: {
-					...orgData,
-					createdAt: new Date(),
-				},
-			});
+			const organization = await adapter
+				.createOrganization({
+					organization: {
+						...orgData,
+						createdAt: new Date(),
+					},
+				})
+				.catch(async (error: unknown): Promise<never> => {
+					// A concurrent create with the same slug can pass the lookup above
+					// and lose on the unique constraint instead.
+					if (
+						isUniqueViolation(error) &&
+						typeof orgData.slug === "string" &&
+						(await adapter
+							.findOrganizationBySlug(orgData.slug)
+							.catch(() => null))
+					) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.ORGANIZATION_ALREADY_EXISTS,
+						);
+					}
+					throw error;
+				});
 
 			let member:
 				| (Member & InferAdditionalFieldsFromPluginOptions<"member", O, false>)
