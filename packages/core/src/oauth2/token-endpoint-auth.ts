@@ -34,10 +34,13 @@ export type TokenEndpointSecretAuthentication = "basic" | "post";
 
 /**
  * The endpoint a client-authenticated request goes to: the token endpoint, or
- * the pushed authorization request endpoint (RFC 9126), which authenticates
- * the client the same way.
+ * the pushed authorization request endpoint (RFC 9126) or revocation endpoint
+ * (RFC 7009), which authenticate the client the same way.
  */
-export type TokenEndpointType = "token" | "pushed_authorization_request";
+export type TokenEndpointType =
+	| "token"
+	| "pushed_authorization_request"
+	| "revocation";
 
 /**
  * Mutable token request state passed to a custom authentication strategy.
@@ -49,9 +52,9 @@ export interface TokenEndpointRequestContext {
 	tokenEndpoint: string;
 	grantType: ClientAssertionGrantType;
 	/**
-	 * Which endpoint this request goes to. For a pushed authorization request,
-	 * `tokenEndpoint` holds the token endpoint URL, or the pushed authorization
-	 * request endpoint URL when the caller passes no token endpoint.
+	 * Which endpoint this request goes to. For a pushed authorization or
+	 * revocation request, `tokenEndpoint` holds the token endpoint URL, or the
+	 * URL of the endpoint itself when the caller passes no token endpoint.
 	 */
 	endpointType: TokenEndpointType;
 	/**

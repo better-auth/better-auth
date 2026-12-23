@@ -25,6 +25,7 @@ import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
+import { revokeUserAccountTokens } from "../../oauth2/revoke-account-tokens";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
 	decryptOAuthToken,
@@ -536,6 +537,11 @@ export const unlinkAccount = createAuthEndpoint(
 		if (!accountExist) {
 			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.ACCOUNT_NOT_FOUND);
 		}
+		await revokeUserAccountTokens(
+			ctx.context,
+			ctx.context.session.user.id,
+			accountExist.id,
+		);
 		await ctx.context.internalAdapter.deleteAccount(accountExist.id);
 		return ctx.json({
 			status: true,

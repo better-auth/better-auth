@@ -138,6 +138,17 @@ export interface OAuthRefreshContext {
 	request?: Request | undefined;
 }
 
+/** Token kinds defined by RFC 7009 for the `token_type_hint` parameter. */
+export type OAuthTokenTypeHint = "access_token" | "refresh_token";
+
+/** Extra data passed to a provider's `revokeToken`. */
+export interface OAuthRevokeTokenOptions {
+	/** The kind of token being revoked. */
+	tokenTypeHint?: OAuthTokenTypeHint | undefined;
+	/** Aborted when Better Auth stops waiting for the revocation. */
+	signal?: AbortSignal | undefined;
+}
+
 export interface OAuthProvider<
 	T extends object = object,
 	O extends object = Partial<ProviderOptions>,
@@ -239,7 +250,15 @@ export interface OAuthProvider<
 				ctx?: OAuthRefreshContext,
 		  ) => Promise<OAuth2Tokens>)
 		| undefined;
-	revokeToken?: ((token: string) => Promise<void>) | undefined;
+	/**
+	 * Revokes a token at the provider. Reject when the revocation fails.
+	 *
+	 * Called for stored account tokens when `account.revokeTokensOnUnlink` is
+	 * enabled.
+	 */
+	revokeToken?:
+		| ((token: string, options?: OAuthRevokeTokenOptions) => Promise<void>)
+		| undefined;
 	/**
 	 * Builds an OpenID Connect RP-Initiated Logout URL for this provider.
 	 * Returns `null` when provider logout is unavailable or disabled.

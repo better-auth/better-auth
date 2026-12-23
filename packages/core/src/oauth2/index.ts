@@ -75,6 +75,8 @@ export type {
 	OAuthMappedUser,
 	OAuthProvider,
 	OAuthRefreshContext,
+	OAuthRevokeTokenOptions,
+	OAuthTokenTypeHint,
 	ProviderOptions,
 } from "./oauth-provider";
 export { pushAuthorizationRequest } from "./pushed-authorization-request";
@@ -82,6 +84,7 @@ export {
 	refreshAccessToken,
 	refreshAccessTokenRequest,
 } from "./refresh-access-token";
+export { revokeToken } from "./revoke-token";
 export type {
 	TokenEndpointAuth,
 	TokenEndpointAuthMethod,

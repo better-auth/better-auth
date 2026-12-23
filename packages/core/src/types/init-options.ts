@@ -1325,6 +1325,20 @@ export type BetterAuthOptions = {
 				 */
 				encryptOAuthTokens?: boolean;
 				/**
+				 * Revoke the stored access and refresh tokens at the provider when a
+				 * user unlinks an account, or when a user is deleted through an API
+				 * endpoint.
+				 *
+				 * The refresh token is revoked first, then the access token, before the
+				 * account is deleted and its delete hooks run. A failed or slow
+				 * revocation is logged and does not stop the deletion. Accounts are
+				 * skipped when their provider does not support revocation. Google does,
+				 * and so do generic OAuth providers with a `revocationUrl`.
+				 *
+				 * @default false
+				 */
+				revokeTokensOnUnlink?: boolean;
+				/**
 				 * Skip state cookie check
 				 *
 				 * ⚠︎ this has security implications and should only be enabled if you know what you are doing.

@@ -7,6 +7,7 @@ import {
 	createAuthorizationURL,
 	getPrimaryClientId,
 	refreshAccessToken,
+	revokeToken,
 	validateAuthorizationCode,
 } from "../oauth2";
 import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
@@ -231,6 +232,13 @@ export const google = (options: GoogleOptions) => {
 							options.tokenEndpoint ?? "https://oauth2.googleapis.com/token",
 					});
 				},
+		// https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke
+		revokeToken: (token, revokeOptions) =>
+			revokeToken({
+				token,
+				revocationEndpoint: "https://oauth2.googleapis.com/revoke",
+				signal: revokeOptions?.signal,
+			}),
 		idToken: {
 			// https://developers.google.com/identity/sign-in/web/backend-auth#verify-the-integrity-of-the-id-token
 			jwks: (header) => getGooglePublicKey(header.kid!, options.jwksEndpoint),

@@ -23,6 +23,7 @@ import {
 	setSessionCookie,
 } from "../../cookies";
 import { mergeSchema, parseUserOutput } from "../../db/schema";
+import { revokeUserAccountTokens } from "../../oauth2/revoke-account-tokens";
 import type { Session, User } from "../../types";
 import { PACKAGE_VERSION } from "../../version";
 import { ANONYMOUS_ERROR_CODES } from "./error-codes";
@@ -280,6 +281,7 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 						);
 					}
 
+					await revokeUserAccountTokens(ctx.context, session.user.id);
 					try {
 						await ctx.context.internalAdapter.deleteUserSessions(
 							session.user.id,

@@ -113,6 +113,14 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 */
 	tokenUrl?: string | undefined;
 	/**
+	 * URL for the OAuth 2.0 token revocation endpoint (RFC 7009).
+	 *
+	 * Used when `account.revokeTokensOnUnlink` is enabled. Requests use the same
+	 * client authentication as the token endpoint. This is not read from the
+	 * discovery document.
+	 */
+	revocationUrl?: string | undefined;
+	/**
 	 * URL for the user info endpoint.
 	 * Optional if using discoveryUrl.
 	 */
@@ -310,10 +318,10 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 */
 	discoveryHeaders?: Record<string, string> | undefined;
 	/**
-	 * Custom headers to include in token endpoint requests: the authorization
-	 * code exchange, token refresh, and pushed authorization requests. A custom
-	 * `getToken` replaces the default code exchange, so it must add these
-	 * headers itself.
+	 * Custom headers to include in token endpoint requests (the authorization
+	 * code exchange and token refresh), pushed authorization requests, and token
+	 * revocation requests. A custom `getToken` replaces the default code
+	 * exchange, so it must add these headers itself.
 	 * Useful for providers like Qonto that require specific headers (e.g., X-Qonto-Staging-Token for local development).
 	 *
 	 * `Authorization` is not allowed in any letter case, and initialization fails
