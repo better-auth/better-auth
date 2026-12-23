@@ -375,21 +375,26 @@ Ingest events on your server with the Polar SDK, using the core client from your
 import { ingestEvents } from "@polar-sh/sdk/2026-10/services/events";
 import { auth, polarClient } from "@/lib/auth";
 
-const session = await auth.api.getSession({ headers: request.headers });
-if (!session) throw new Error("Unauthorized");
+// For example, in a route handler
+export async function POST(request: Request) {
+  const session = await auth.api.getSession({ headers: request.headers });
+  if (!session) return new Response("Unauthorized", { status: 401 });
 
-await ingestEvents(polarClient)({
-  events: [
-    {
-      name: "file-uploads",
-      // With `createCustomerOnSignUp`, the external customer ID is the user ID
-      external_customer_id: session.user.id,
-      metadata: {
-        uploadedFiles: 12,
+  await ingestEvents(polarClient)({
+    events: [
+      {
+        name: "file-uploads",
+        // With `createCustomerOnSignUp`, the external customer ID is the user ID
+        external_customer_id: session.user.id,
+        metadata: {
+          uploadedFiles: 12,
+        },
       },
-    },
-  ],
-});
+    ],
+  });
+
+  return Response.json({ ok: true });
+}
 ```
 
 ## Webhooks Plugin
