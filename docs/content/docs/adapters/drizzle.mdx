@@ -123,6 +123,21 @@ Do not keep both singular and plural aliases for the same foreign key (for
 example, both `user` and `users`). Drizzle treats those as separate relations
 and cannot infer which reverse relation a join should use.
 
+## Transactions
+
+[Transactions](/docs/concepts/database#transactions) are off by default. Check that your database and driver support interactive transactions, then set `transaction` to `true`:
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  database: drizzleAdapter(db, {
+    provider: "pg",
+    transaction: true, // [!code highlight]
+  }),
+});
+```
+
+Cloudflare D1 doesn't support interactive transactions, so leave this off there.
+
 ## Modifying Table Names
 
 The Drizzle adapter expects the schema you define to match the table names. For example, if your Drizzle schema maps the `user` table to `users`, you need to manually pass the schema and map it to the user table.
