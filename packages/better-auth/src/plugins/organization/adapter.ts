@@ -671,10 +671,36 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			membersLimit?: number | undefined;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
+			// Documented default when `membershipLimit` is omitted. A function
+			// limit is per user and is applied when members are added, so this
+			// read keeps the adapter page size unless `membersLimit` is passed.
+			// `membershipLimit || 100` on member and invitation writes treats a
+			// non-positive number as unset, so this read does the same.
+			const defaultMemberReadLimit = 100;
+			const explicitMembersLimit =
+				typeof membersLimit === "number" && Number.isFinite(membersLimit)
+					? membersLimit
+					: undefined;
+			const numericMembershipLimit =
+				typeof options?.membershipLimit === "number" &&
+				Number.isFinite(options.membershipLimit) &&
+				options.membershipLimit > 0
+					? options.membershipLimit
+					: undefined;
+			const memberReadLimit =
+				explicitMembersLimit !== undefined
+					? explicitMembersLimit
+					: typeof options?.membershipLimit === "function"
+						? undefined
+						: (numericMembershipLimit ?? defaultMemberReadLimit);
+			// An explicit `0` must not be handed to the adapter. MongoDB skips
+			// `$limit` when the value is not positive, including with `joins: true`,
+			// and then loads every member.
+			const skipMembers = explicitMembersLimit === 0;
 			const result = await adapter.findOne<
 				InferOrganization<O, false> & {
 					invitation: InferInvitation<O>[];
-					member: InferMember<O>[];
+					member: InferMember<O>[] | undefined;
 					team: InferTeam<O>[] | undefined;
 				}
 			>({
@@ -682,7 +708,14 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				where: [{ field: isSlug ? "slug" : "id", value: organizationId }],
 				join: {
 					invitation: true,
-					member: membersLimit ? { limit: membersLimit } : true,
+					...(skipMembers
+						? {}
+						: {
+								member:
+									memberReadLimit !== undefined
+										? { limit: memberReadLimit }
+										: true,
+							}),
 					...(includeTeams ? { team: true } : {}),
 				},
 			});
@@ -692,23 +725,23 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 			const {
 				invitation: invitations,
-				member: members,
+				member: loadedMembers,
 				team: teams,
 				...org
 			} = result;
-			const userIds = members.map((member) => member.userId);
+			const members = skipMembers ? [] : (loadedMembers ?? []);
+			const userIds = [...new Set(members.map((member) => member.userId))];
+			// Cover every returned member. The previous lookup used
+			// `membershipLimit` (or 100), so a larger `membersLimit` could load
+			// member rows whose users were never fetched.
 			const users =
 				userIds.length > 0
 					? await adapter.findMany<User>({
 							model: "user",
 							where: [{ field: "id", value: userIds, operator: "in" }],
-							limit:
-								(typeof options?.membershipLimit === "number"
-									? options.membershipLimit
-									: 100) || 100,
+							limit: userIds.length,
 						})
 					: [];
-
 			const userMap = new Map(users.map((user) => [user.id, user]));
 			const membersWithUsers = members.map((member) => {
 				const user = userMap.get(member.userId);
