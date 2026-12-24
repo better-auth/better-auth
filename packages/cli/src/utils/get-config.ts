@@ -312,19 +312,24 @@ const isServerOnlyError = (e: unknown): boolean =>
 	);
 
 /**
+ * jiti writes stack frames as `C:/app/auth.ts`, while `cwd` and Node's own
+ * frames can use `c:\app`.
+ */
+const normalizeWindowsPaths = (value: string) =>
+	value
+		.replace(/\\/g, "/")
+		.replace(/\b[a-z]:\//g, (drive) => drive.toUpperCase());
+
+/**
  * The first stack frame in the project outside node_modules, so a config that
  * throws can point at the user's own line.
  */
 export function findProjectFrame(error: unknown, cwd: string) {
 	if (!(error instanceof Error)) return;
-	// jiti writes frames as `C:/app/auth.ts`, even when `cwd` is `c:\app`.
-	const root = cwd
-		.replace(/\\/g, "/")
-		.replace(/^[a-z]:/, (drive) => drive.toUpperCase());
-	const prefix = `${root}/`;
+	const prefix = `${normalizeWindowsPaths(cwd)}/`;
 	return error.stack
 		?.split("\n")
-		.map((line) => line.trim().replace(/\\/g, "/"))
+		.map((line) => normalizeWindowsPaths(line.trim()))
 		.find(
 			(line) =>
 				line.startsWith("at ") &&

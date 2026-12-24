@@ -26,14 +26,18 @@ export const tmpdirTest = test.extend<TmpDirFixture>({
 let tmpDir = ".";
 
 describe("findProjectFrame", () => {
-	it.each(["C:\\app", "c:\\app"])(
-		"finds the config line on Windows when cwd is %s",
-		(cwd) => {
+	it.each([
+		["C:\\app", "C:/app/src/auth.ts"],
+		["c:\\app", "C:/app/src/auth.ts"],
+		["c:\\app", "c:\\app\\src\\auth.ts"],
+	])(
+		"finds the config line on Windows when cwd is %s and the frame is %s",
+		(cwd, file) => {
 			const error = new Error("DATABASE_URL is not set");
 			error.stack = [
 				"Error: DATABASE_URL is not set",
 				"    at connect (C:/app/node_modules/pg/index.js:1:1)",
-				"    at C:/app/src/auth.ts:3:9",
+				`    at ${file}:3:9`,
 			].join("\n");
 
 			expect(findProjectFrame(error, cwd)).toBe("at src/auth.ts:3:9");
