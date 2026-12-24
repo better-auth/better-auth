@@ -519,7 +519,7 @@ import { customSession } from "better-auth/plugins";
 export const auth = betterAuth({
     plugins: [
         customSession(async ({ user, session }) => {
-            const roles = findUserRoles(session.session.userId);
+            const roles = findUserRoles(session.userId);
             return {
                 roles,
                 user: {
