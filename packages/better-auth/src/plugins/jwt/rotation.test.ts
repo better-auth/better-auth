@@ -8,6 +8,26 @@ describe("jwt rotation", async () => {
 		vi.useRealTimers();
 	});
 
+	it("stops signing with an explicit key at its expiration instant", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const options = { jwks: { rotationInterval: 60, gracePeriod: 0 } };
+		const { auth } = await getTestInstance({ plugins: [jwt(options)] });
+		const ctx = { context: await auth.$context } as GenericEndpointContext;
+		const key = await createJwk(ctx, options);
+		expect(key.expiresAt).toBeInstanceOf(Date);
+		vi.setSystemTime(key.expiresAt!);
+		expect((await auth.api.getJwks()).keys.map((jwk) => jwk.kid)).not.toContain(
+			key.id,
+		);
+		await expect(
+			signJWT(ctx, {
+				options,
+				signingKeyId: key.id,
+				payload: { sub: "user" },
+			}),
+		).rejects.toThrow("requested signing key is expired");
+	});
+
 	it("should rotate keys when expired", async () => {
 		vi.useFakeTimers();
 		const storage: Jwk[] = [];
