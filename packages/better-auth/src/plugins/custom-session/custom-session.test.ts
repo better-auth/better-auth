@@ -105,6 +105,41 @@ describe("Custom Session Plugin Tests", async () => {
 		}
 	});
 
+	it("supports deferred session refresh", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			session: { deferSessionRefresh: true, updateAge: 0 },
+			plugins: [customSession(async ({ user }) => ({ customName: user.name }))],
+		});
+		const { headers } = await signInWithTestUser();
+		const context = await auth.$context;
+		const update = vi.spyOn(context.internalAdapter, "updateSession");
+
+		const read = await client.getSession({ fetchOptions: { headers } });
+		expect(read.data).toEqual({ customName: "test user", needsRefresh: true });
+		expect(update).not.toHaveBeenCalled();
+
+		const refreshed = await client.$fetch("/get-session", {
+			method: "POST",
+			body: {},
+			headers,
+		});
+		expect(refreshed.error).toBeNull();
+		expect(refreshed.data).toEqual({ customName: "test user" });
+		expect(update).toHaveBeenCalledOnce();
+	});
+
+	it("rejects POST when deferred session refresh is disabled", async () => {
+		const { client, signInWithTestUser } = await getTestInstance({
+			plugins: [customSession(async (session) => session)],
+		});
+		const { headers } = await signInWithTestUser();
+		const result = await client.$fetch("/get-session", {
+			method: "POST",
+			headers,
+		});
+		expect(result.error?.status).toBe(405);
+	});
+
 	it("should return set cookie headers as separate entries", async () => {
 		const { headers } = await signInWithTestUser();
 		await client.getSession({

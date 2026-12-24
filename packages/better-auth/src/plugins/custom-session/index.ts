@@ -71,8 +71,10 @@ export const customSession = <
 			getSession: createAuthEndpoint(
 				"/get-session",
 				{
-					method: "GET",
+					method: ["GET", "POST"],
 					query: getSessionQuerySchema,
+					// Match the core endpoint, whose POST only triggers a refresh.
+					disableBody: true,
 					metadata: {
 						CUSTOM_SESSION: true,
 						openapi: {
@@ -100,7 +102,7 @@ export const customSession = <
 				async (ctx): Promise<Returns | null> => {
 					const { headers, response } = await getSession<O>()({
 						...ctx,
-						method: "GET",
+						method: ctx.method,
 						asResponse: false,
 						headers: ctx.headers,
 						returnHeaders: true,
@@ -120,6 +122,13 @@ export const customSession = <
 					headers.delete("set-cookie");
 					headers.forEach((value, name) => ctx.setHeader(name, value));
 
+					// The client sends the deferred refresh only when it sees this flag.
+					if (sessionPayload && response && "needsRefresh" in response) {
+						return ctx.json({
+							...sessionPayload,
+							needsRefresh: response.needsRefresh,
+						});
+					}
 					return ctx.json(sessionPayload);
 				},
 			),
