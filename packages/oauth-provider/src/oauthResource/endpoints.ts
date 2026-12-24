@@ -19,31 +19,6 @@ const linkModel = (opts: OAuthOptions<Scope[]>) =>
 const clientModel = (opts: OAuthOptions<Scope[]>) =>
 	opts.schema?.oauthClient?.modelName ?? "oauthClient";
 
-/**
- * Decode a URL path-segment parameter.
- *
- * better-call's router (better-call@1.3.5) does NOT decode path params —
- * `tryDecode` is wired into cookie parsing only. So a raw HTTP caller hitting
- * `/admin/oauth2/resources/https%3A%2F%2Fapi.example.com` lands here with
- * `ctx.params.identifier === "https%3A%2F%2Fapi.example.com"`, which never
- * matches the stored `https://api.example.com` row. Decode every path
- * segment that holds a URI-valued identifier so the admin handlers behave
- * identically to in-process `auth.api.*` calls (which pass already-decoded
- * JS strings).
- *
- * Falls back to the raw string when decode fails so a malformed identifier
- * surfaces as a clean NOT_FOUND from the row lookup rather than a 500.
- *
- * @internal
- */
-function decodePathParam(value: string): string {
-	try {
-		return decodeURIComponent(value);
-	} catch {
-		return value;
-	}
-}
-
 // `validateIdentifier` is shared with the seed path — see
 // {@link assertIdentifierValid} in `../resources.ts`.
 
@@ -137,7 +112,7 @@ export async function getResourceByIdentifierEndpoint(
 	ctx: GenericEndpointContext & { params: { identifier: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const identifier = decodePathParam(ctx.params.identifier);
+	const identifier = ctx.params.identifier;
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "read", identifier);
 	const row = await ctx.context.adapter.findOne<OAuthResource>({
@@ -160,7 +135,7 @@ export async function updateResourceEndpoint(
 	},
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const identifier = decodePathParam(ctx.params.identifier);
+	const identifier = ctx.params.identifier;
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "update", identifier);
 
@@ -224,7 +199,7 @@ export async function deleteResourceEndpoint(
 	ctx: GenericEndpointContext & { params: { identifier: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const identifier = decodePathParam(ctx.params.identifier);
+	const identifier = ctx.params.identifier;
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "delete", identifier);
 
@@ -266,8 +241,8 @@ export async function linkClientResourceEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const session = await getSessionFromCtx(ctx);
-	const resourceId = decodePathParam(ctx.params.identifier);
-	const clientId = decodePathParam(ctx.params.client_id);
+	const resourceId = ctx.params.identifier;
+	const clientId = ctx.params.client_id;
 	await assertResourcePrivileges(ctx, session, opts, "link", resourceId);
 
 	// Confirm both ends exist so the FK cascade doesn't surface as a
@@ -325,8 +300,8 @@ export async function unlinkClientResourceEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const session = await getSessionFromCtx(ctx);
-	const resourceId = decodePathParam(ctx.params.identifier);
-	const clientId = decodePathParam(ctx.params.client_id);
+	const resourceId = ctx.params.identifier;
+	const clientId = ctx.params.client_id;
 	await assertResourcePrivileges(ctx, session, opts, "unlink", resourceId);
 
 	await ctx.context.adapter.deleteMany({
