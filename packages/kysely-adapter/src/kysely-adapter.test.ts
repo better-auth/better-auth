@@ -100,6 +100,121 @@ describe("kysely-adapter", () => {
 		expect(session?.user.email).toBe("ada@example.com");
 	});
 
+	describe("a select that leaves out a column the query needs", () => {
+		// Users are inserted newest first and their sessions are in the opposite order.
+		const seededAdapter = () => {
+			const sqlite = new DatabaseSync(":memory:");
+			sqlite.exec(`
+				CREATE TABLE user (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					email TEXT NOT NULL,
+					emailVerified INTEGER NOT NULL,
+					image TEXT,
+					createdAt TEXT NOT NULL,
+					updatedAt TEXT NOT NULL
+				);
+				CREATE TABLE session (
+					id TEXT PRIMARY KEY,
+					token TEXT NOT NULL,
+					userId TEXT NOT NULL,
+					expiresAt TEXT NOT NULL,
+					ipAddress TEXT,
+					userAgent TEXT,
+					createdAt TEXT NOT NULL,
+					updatedAt TEXT NOT NULL
+				);
+				INSERT INTO user VALUES
+					('id-2', 'second', 'b@example.com', 0, NULL, '2026-01-02', '2026-01-02'),
+					('id-1', 'first', 'a@example.com', 0, NULL, '2026-01-01', '2026-01-01');
+				INSERT INTO session VALUES
+					('s-1', 't-1', 'id-1', '2027-01-01', NULL, NULL, '2026-02-02', '2026-02-02'),
+					('s-2', 't-2', 'id-2', '2027-01-01', NULL, NULL, '2026-02-01', '2026-02-01');
+			`);
+			const db = new Kysely<unknown>({
+				dialect: new NodeSqliteDialect({ database: sqlite }),
+			});
+			const adapter = kyselyAdapter(db, { type: "sqlite" })({
+				advanced: { database: { joins: true } },
+			});
+			return { adapter, db };
+		};
+
+		it("findMany sorts by a field that is not selected", async ({
+			onTestFinished,
+		}) => {
+			const { adapter, db } = seededAdapter();
+			onTestFinished(() => db.destroy());
+
+			const users = await adapter.findMany({
+				model: "user",
+				select: ["name"],
+				sortBy: { field: "createdAt", direction: "asc" },
+			});
+
+			expect(users).toEqual([{ name: "first" }, { name: "second" }]);
+		});
+
+		it("findMany with a join sorts by the queried model's field", async ({
+			onTestFinished,
+		}) => {
+			const { adapter, db } = seededAdapter();
+			onTestFinished(() => db.destroy());
+
+			const users = await adapter.findMany<{ name: string }>({
+				model: "user",
+				select: ["name"],
+				sortBy: { field: "createdAt", direction: "asc" },
+				join: { session: true },
+			});
+
+			expect(users.map((user) => user.name)).toEqual(["first", "second"]);
+			expect(users[0]).not.toHaveProperty("createdAt");
+		});
+
+		it("findMany with a join keeps rows when id is not selected", async ({
+			onTestFinished,
+		}) => {
+			const { adapter, db } = seededAdapter();
+			onTestFinished(() => db.destroy());
+
+			const sessions = await adapter.findMany({
+				model: "session",
+				where: [{ field: "token", value: "t-1" }],
+				select: ["token"],
+				join: { user: true },
+			});
+
+			expect(sessions).toEqual([
+				{
+					token: "t-1",
+					userId: "id-1",
+					user: expect.objectContaining({ name: "first" }),
+				},
+			]);
+		});
+
+		it("findOne with a join finds the row when id is not selected", async ({
+			onTestFinished,
+		}) => {
+			const { adapter, db } = seededAdapter();
+			onTestFinished(() => db.destroy());
+
+			const session = await adapter.findOne({
+				model: "session",
+				where: [{ field: "token", value: "t-1" }],
+				select: ["token"],
+				join: { user: true },
+			});
+
+			expect(session).toEqual({
+				token: "t-1",
+				userId: "id-1",
+				user: expect.objectContaining({ name: "first" }),
+			});
+		});
+	});
+
 	it("consumeOne deletes only the selected row for non-unique predicates", async () => {
 		const selectQuery = {
 			select: vi.fn(() => selectQuery),
