@@ -175,7 +175,9 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	adapter,
 	options,
 	file,
+	cwd,
 }) => {
+	const projectDir = cwd ?? process.cwd();
 	const provider: "sqlite" | "postgresql" | "mysql" | "mongodb" =
 		adapter.options?.provider || "postgresql";
 	const tables = getAuthTables(options);
@@ -226,11 +228,11 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	if (schemaPrismaExist) {
 		schemaPrisma = await fs.readFile(resolvedFilePath, "utf-8");
 	} else {
-		schemaPrisma = getNewPrisma(provider, process.cwd());
+		schemaPrisma = getNewPrisma(provider, projectDir, resolvedFilePath);
 	}
 
 	// Update generator and datasource blocks for Prisma v7+ in existing schemas
-	const prismaVersion = getPrismaVersion(process.cwd());
+	const prismaVersion = getPrismaVersion(projectDir);
 	if (prismaVersion && prismaVersion >= 7 && schemaPrismaExist) {
 		schemaPrisma = produceSchema(schemaPrisma, (builder) => {
 			const generator: any = builder.findByType("generator", {
@@ -852,7 +854,11 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	};
 };
 
-const getNewPrisma = (provider: string, cwd?: string) => {
+const getNewPrisma = (
+	provider: string,
+	cwd?: string,
+	schemaFilePath?: string,
+) => {
 	const prismaVersion = getPrismaVersion(cwd);
 	const isV7 = prismaVersion && prismaVersion >= 7;
 	// Use "prisma-client" for Prisma v7+, otherwise use "prisma-client-js"
@@ -860,8 +866,20 @@ const getNewPrisma = (provider: string, cwd?: string) => {
 
 	// In Prisma v7+, the url is configured in prisma.config.ts instead of the schema
 	if (isV7) {
+		// Prisma v7's `prisma-client` generator requires an explicit `output`.
+		// Resolve it relative to the schema file, as Prisma expects.
+		const projectDir = cwd ?? process.cwd();
+		const schemaDir = path.dirname(
+			path.resolve(projectDir, schemaFilePath ?? "prisma/schema.prisma"),
+		);
+		const output =
+			path
+				.relative(schemaDir, path.resolve(projectDir, "src/generated/prisma"))
+				.split(path.sep)
+				.join("/") || ".";
 		return `generator client {
     provider = "${clientProvider}"
+    output   = "${output}"
   }
 
   datasource db {

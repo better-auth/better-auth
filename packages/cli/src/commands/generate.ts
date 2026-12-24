@@ -196,6 +196,7 @@ async function generateAction(opts: any) {
 	const schema = await generateSchema({
 		adapter,
 		file: resolvedOutputPath ?? options.output,
+		cwd,
 		options: config,
 	});
 
