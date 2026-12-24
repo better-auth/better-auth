@@ -336,6 +336,115 @@ describe("SCIM role projection", () => {
 		).rejects.toThrow("SCIM role mapping failed");
 	});
 
+	it("asks roles.exists once per distinct role in a Group membership chunk", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			organization: [] as { id: string }[],
+			member: [] as { id: string }[],
+			scimConnection: [] as { id: string }[],
+			scimCredential: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as { id: string; userId: string }[],
+			scimUser: [] as SCIMUserRow[],
+			scimGroup: [] as SCIMGroupRow[],
+			scimGroupMember: [] as SCIMGroupMemberRow[],
+			scimProjectionGrant: [] as ProjectionGrantRow[],
+		};
+		const existsCalls: RoleExistsInput[] = [];
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			database: memoryAdapter(data),
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+							provisioningDomainId: "workspace-acme",
+						},
+					],
+					projection: {
+						roles: {
+							map: ({ source }: RoleMapInput) =>
+								source.externalId === "finance-admins"
+									? ["billing-manager", "missing-role"]
+									: [],
+							exists: (input: RoleExistsInput) => {
+								existsCalls.push(input);
+								return input.role === "billing-manager";
+							},
+						},
+						reconcileUser: () => {},
+					},
+				}),
+			],
+		});
+		const authorization = { authorization: "Bearer test-scim-token" };
+		const memberIds: string[] = [];
+		for (const userName of [
+			"ada@example.com",
+			"grace@example.com",
+			"linus@example.com",
+		]) {
+			const createdUser = await auth.api.createSCIMUser({
+				body: {
+					schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+					userName,
+				},
+				headers: authorization,
+			});
+			memberIds.push(createdUser.id);
+		}
+		expect(existsCalls).toEqual([]);
+
+		const createdGroup = await auth.api.createSCIMGroup({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+				externalId: "finance-admins",
+				displayName: "Finance administrators",
+				members: memberIds.map((value) => ({ value })),
+			},
+			headers: authorization,
+		});
+
+		expect(existsCalls).toEqual([
+			{
+				connectionId: "workforce",
+				provisioningDomainId: "workspace-acme",
+				role: "billing-manager",
+			},
+			{
+				connectionId: "workforce",
+				provisioningDomainId: "workspace-acme",
+				role: "missing-role",
+			},
+		]);
+		expect(data.scimProjectionGrant).toHaveLength(memberIds.length);
+		expect(
+			data.scimProjectionGrant.map((grant) => ({
+				scimUserId: grant.scimUserId,
+				role: grant.role,
+				sourceId: grant.sourceId,
+			})),
+		).toEqual(
+			memberIds.map((scimUserId) => ({
+				scimUserId,
+				role: "billing-manager",
+				sourceId: createdGroup.id,
+			})),
+		);
+	});
+
 	it("reconciles complete User lifecycle state without Groups", async () => {
 		const data = {
 			user: [] as User[],
