@@ -571,9 +571,16 @@ export interface OrganizationOptions {
 				 */
 
 				/**
-				 * A callback that runs before an invitation is created
+				 * A callback that runs before an invitation is created, and before a
+				 * pending invitation is resent with `resend: true`
 				 *
 				 * You can return a `data` object to override the default data.
+				 *
+				 * On a resend, `invitation` is the stored invitation (with its `id`
+				 * and its `teamIds`, empty unless teams are enabled) plus the new
+				 * `expiresAt`, `inviterId` is the id of the user resending it, and
+				 * only `expiresAt` from the returned `data` is used.
+				 * `afterCreateInvitation` does not run on a resend.
 				 *
 				 * @example
 				 * ```ts

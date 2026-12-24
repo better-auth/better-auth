@@ -1,5 +1,6 @@
 import type { BetterAuthOptions, GenerateIdFn } from "@better-auth/core";
-import { describe, expect, it, vi } from "vitest";
+import { APIError } from "@better-auth/core/error";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { createAccessControl } from "../../access";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "../access";
@@ -1474,6 +1475,175 @@ describe("creator-role invitations are limited to the creator role", async () =>
 			fetchOptions: { headers: ownerHeaders },
 		});
 		expect(byOwner.data?.id).toBe(ownerInvitationId);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13369
+ */
+describe("resending an invitation runs beforeCreateInvitation", async () => {
+	const INVITEE = "sam@acme.example";
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function setup(
+		beforeCreateInvitation: NonNullable<
+			NonNullable<
+				OrganizationOptions["organizationHooks"]
+			>["beforeCreateInvitation"]
+		>,
+		{ withTeams = false }: { withTeams?: boolean } = {},
+	) {
+		const sendInvitationEmail = vi.fn(async () => {});
+		const hook = vi.fn(beforeCreateInvitation);
+		const helpers = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						sendInvitationEmail,
+						organizationHooks: { beforeCreateInvitation: hook },
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+		const { client, signInWithTestUser } = helpers;
+		const { headers, user } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Acme",
+			slug: "acme-resend-hook",
+			fetchOptions: { headers },
+		});
+		const orgId = org.data!.id;
+		const teamIds: string[] = [];
+		if (withTeams) {
+			for (const name of ["Team A", "Team B"]) {
+				const team = await client.organization.createTeam({
+					name,
+					organizationId: orgId,
+					fetchOptions: { headers },
+				});
+				teamIds.push(team.data!.id);
+			}
+		}
+		const invite = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE,
+			role: "member",
+			...(withTeams ? { teamId: teamIds } : {}),
+			fetchOptions: { headers },
+		});
+		expect(invite.data?.id).toBeDefined();
+		hook.mockClear();
+		sendInvitationEmail.mockClear();
+
+		const resend = () =>
+			client.organization.inviteMember({
+				organizationId: orgId,
+				email: INVITEE,
+				role: "member",
+				resend: true,
+				fetchOptions: { headers },
+			});
+		const storedInvitation = () =>
+			helpers.db.findOne<{ expiresAt: Date; role: string }>({
+				model: "invitation",
+				where: [{ field: "id", value: invite.data!.id }],
+			});
+
+		return {
+			...helpers,
+			orgId,
+			user,
+			teamIds,
+			invitation: invite.data!,
+			hook,
+			sendInvitationEmail,
+			resend,
+			storedInvitation,
+		};
+	}
+
+	it("lets the hook refuse a resend before anything is written or sent", async () => {
+		const { invitation, hook, sendInvitationEmail, resend, storedInvitation } =
+			await setup(async () => {});
+		hook.mockImplementationOnce(async () => {
+			throw new APIError("FORBIDDEN", { message: "Refused by the app" });
+		});
+		// Move the clock so an extended expiry would differ from the stored one.
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+
+		const result = await resend();
+
+		expect(result.data).toBeNull();
+		expect(result.error?.status).toBe(403);
+		expect(hook).toHaveBeenCalledOnce();
+		expect(sendInvitationEmail).not.toHaveBeenCalled();
+		const stored = await storedInvitation();
+		expect(new Date(stored!.expiresAt).getTime()).toBe(
+			new Date(invitation.expiresAt).getTime(),
+		);
+	});
+
+	it("passes the stored invitation to the hook and resends when it allows", async () => {
+		const { orgId, user, invitation, hook, sendInvitationEmail, resend } =
+			await setup(async () => {});
+
+		const result = await resend();
+
+		expect(result.data?.id).toBe(invitation.id);
+		expect(hook).toHaveBeenCalledOnce();
+		const { invitation: hookInvitation } = hook.mock.calls[0]![0];
+		expect(hookInvitation).toMatchObject({
+			id: invitation.id,
+			email: INVITEE,
+			role: "member",
+			organizationId: orgId,
+			inviterId: user.id,
+			teamIds: [],
+		});
+		expect(new Date(hookInvitation.expiresAt).getTime()).toBe(
+			new Date(result.data!.expiresAt).getTime(),
+		);
+		expect(sendInvitationEmail).toHaveBeenCalledOnce();
+	});
+
+	it("passes the invitation's teams to the hook", async () => {
+		const { teamIds, hook, resend } = await setup(async () => {}, {
+			withTeams: true,
+		});
+
+		await resend();
+
+		expect(hook.mock.calls[0]![0].invitation).toMatchObject({
+			teamIds,
+			teamId: teamIds[0],
+		});
+	});
+
+	it("applies only an expiresAt the hook returns", async () => {
+		const sevenDays = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7);
+		const { hook, resend, storedInvitation } = await setup(async () => {});
+		hook.mockImplementationOnce(async ({ invitation }) => ({
+			data: { ...invitation, role: "admin", expiresAt: sevenDays },
+		}));
+
+		const result = await resend();
+
+		expect(new Date(result.data!.expiresAt).getTime()).toBe(
+			sevenDays.getTime(),
+		);
+		const stored = await storedInvitation();
+		expect(new Date(stored!.expiresAt).getTime()).toBe(sevenDays.getTime());
+		expect(stored!.role).toBe("member");
 	});
 });
 
