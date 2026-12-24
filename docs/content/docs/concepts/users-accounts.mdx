@@ -664,7 +664,7 @@ export const auth = betterAuth({
 });
 ```
 
-Better Auth then revokes the refresh token and the access token when a user unlinks an account, and for every linked account when a user is deleted through `deleteUser`, the admin plugin's `removeUser`, or the anonymous plugin's `deleteAnonymousUser`.
+Better Auth then revokes the refresh token and the access token when a user unlinks an account, and for every linked account when a user is deleted through `deleteUser`, the admin plugin's `removeUser`, or the anonymous plugin's `deleteAnonymousUser`. This includes the anonymous user that the plugin deletes after it links to a new account.
 
 * Revocation works for Google and for [Generic OAuth](/docs/plugins/generic-oauth) providers with a `revocationUrl`. Accounts from other providers are deleted without it.
 * Each token has five seconds to be revoked. A failure is logged with the provider ID and the reason, and the account is still deleted.

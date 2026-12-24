@@ -416,6 +416,8 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 						) {
 							return;
 						}
+						// After `onLinkAccount`, which can move accounts to the new user.
+						await revokeUserAccountTokens(ctx.context, session.user.id);
 						try {
 							await ctx.context.internalAdapter.deleteUser(session.user.id);
 						} catch (error) {

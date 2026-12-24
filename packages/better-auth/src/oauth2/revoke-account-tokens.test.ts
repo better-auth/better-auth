@@ -14,6 +14,7 @@ import {
 import { symmetricEncrypt } from "../crypto";
 import { admin } from "../plugins/admin";
 import { adminClient } from "../plugins/admin/client";
+import type { AnonymousOptions } from "../plugins/anonymous";
 import { anonymous } from "../plugins/anonymous";
 import type { GenericOAuthConfig } from "../plugins/generic-oauth";
 import { genericOAuth } from "../plugins/generic-oauth";
@@ -69,11 +70,13 @@ const acme = {
 
 async function setup({
 	account = { revokeTokensOnUnlink: true },
+	anonymousOptions,
 	config = acme,
 	databaseHooks,
 	user,
 }: {
 	account?: BetterAuthOptions["account"];
+	anonymousOptions?: AnonymousOptions;
 	config?: GenericOAuthConfig;
 	databaseHooks?: BetterAuthOptions["databaseHooks"];
 	user?: BetterAuthOptions["user"];
@@ -88,7 +91,11 @@ async function setup({
 				google: { clientId: "google-id", clientSecret: "google-secret" },
 				github: { clientId: "github-id", clientSecret: "github-secret" },
 			},
-			plugins: [genericOAuth({ config: [config] }), admin(), anonymous()],
+			plugins: [
+				genericOAuth({ config: [config] }),
+				admin(),
+				anonymous(anonymousOptions),
+			],
 			logger: {
 				level: "debug",
 				log: (level, message, ...args) => {
@@ -766,6 +773,72 @@ describe("account.revokeTokensOnUnlink", () => {
 				ACCESS_TOKEN,
 			]);
 			expect(await t.providerIds()).toEqual([]);
+		});
+
+		describe("anonymous user that links to a new user", () => {
+			async function linkAnonymousUser(anonymousOptions?: AnonymousOptions) {
+				const t = await setup({ anonymousOptions });
+				onRevoke(ACME_REVOKE_URL);
+				await t.context.internalAdapter.updateUser(t.userId, {
+					isAnonymous: true,
+				});
+				await t.addAccount("acme");
+
+				const signedUp = await t.client.signUp.email(
+					{ name: "New", email: "new@test.com", password: "password123" },
+					{ headers: t.headers },
+				);
+				const newUserId = signedUp.data!.user.id;
+				expect(newUserId).not.toBe(t.userId);
+				return { ...t, newUserId };
+			}
+
+			it("revokes its tokens when it is deleted", async () => {
+				const t = await linkAnonymousUser();
+
+				expect(requests.map((r) => r.body.token)).toEqual([
+					REFRESH_TOKEN,
+					ACCESS_TOKEN,
+				]);
+				expect(await t.providerIds()).toEqual([]);
+				expect(
+					await t.context.internalAdapter.findUserById(t.userId),
+				).toBeNull();
+			});
+
+			it("keeps the tokens of an account that onLinkAccount moves", async () => {
+				const t = await linkAnonymousUser({
+					onLinkAccount: async ({ anonymousUser, newUser, ctx }) => {
+						await ctx.context.adapter.updateMany({
+							model: "account",
+							where: [
+								{ field: "userId", value: anonymousUser.user.id },
+								{ field: "providerId", value: "acme" },
+							],
+							update: { userId: newUser.user.id },
+						});
+					},
+				});
+
+				expect(requests).toEqual([]);
+				const accounts = await t.context.internalAdapter.findAccounts(
+					t.newUserId,
+				);
+				expect(accounts.map((a) => a.providerId).sort()).toEqual([
+					"acme",
+					"credential",
+				]);
+				expect(
+					await t.context.internalAdapter.findUserById(t.userId),
+				).toBeNull();
+			});
+
+			it("revokes nothing when disableDeleteAnonymousUser keeps it", async () => {
+				const t = await linkAnonymousUser({ disableDeleteAnonymousUser: true });
+
+				expect(requests).toEqual([]);
+				expect(await t.providerIds()).toEqual(["acme", "credential"]);
+			});
 		});
 	});
 
