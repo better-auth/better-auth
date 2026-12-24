@@ -696,7 +696,12 @@ describe("get-migration: unsafe schema changes on populated tables", () => {
 		expect(rows.every((row) => row.plan === "free")).toBe(true);
 	});
 
-	it("adds an enum column without a SQL default on MySQL", async () => {
+	// MySQL rejects a literal default on `text` but accepts one on `varchar`.
+	it.each([
+		{ options: {}, column: "text" },
+		{ options: { index: true }, column: "varchar(255) default 'user'" },
+		{ options: { sortable: true }, column: "varchar(255) default 'user'" },
+	])("adds an enum column as $column on MySQL", async ({ options, column }) => {
 		const db = new Kysely<Record<string, Record<string, unknown>>>({
 			dialect: {
 				createAdapter: () => new MysqlAdapter(),
@@ -732,13 +737,14 @@ describe("get-migration: unsafe schema changes on populated tables", () => {
 						type: ["user", "admin"],
 						required: false,
 						defaultValue: "user",
+						...options,
 					},
 				},
 			},
 		});
 
 		expect(await compileMigrations()).toContain(
-			"alter table `user` add column `role` text;",
+			`alter table \`user\` add column \`role\` ${column};`,
 		);
 	});
 });
