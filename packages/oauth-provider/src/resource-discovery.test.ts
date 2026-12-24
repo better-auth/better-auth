@@ -1818,6 +1818,67 @@ describe("canonical client metadata document registration", () => {
 		});
 		expect(links.map((link) => link.resourceId)).toEqual([originalResource]);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12787
+	 */
+	it("refreshes a client whose default resource link comes after 100 other links", async () => {
+		const otherResources = Array.from(
+			{ length: 100 },
+			(_, i) => `https://api.example.com/other-${String(i).padStart(3, "0")}`,
+		);
+		const defaultResource = "https://api.example.com/zz-default";
+		const instance = await boot({
+			resources: [...otherResources, defaultResource],
+			clientRegistrationDefaultResources: [defaultResource],
+		});
+		const clientId = "https://client.example.com/many-links.json";
+		const endpointContext = {
+			context: instance.ctx,
+		} as unknown as GenericEndpointContext;
+		const metadata = {
+			client_id: clientId,
+			redirect_uris: ["https://client.example.com/callback"],
+			token_endpoint_auth_method: "none" as const,
+		};
+		const created = await registerClientMetadataDocument(
+			endpointContext,
+			instance.opts,
+			{
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				metadata: { ...metadata, client_name: "Before Refresh" },
+			},
+		);
+		for (const resourceId of otherResources) {
+			await instance.ctx.adapter.create<OAuthClientResource>({
+				model: "oauthClientResource",
+				data: { clientId, resourceId, createdAt: new Date() },
+			});
+		}
+
+		const refreshed = await registerClientMetadataDocument(
+			endpointContext,
+			instance.opts,
+			{
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				existingClient: created.client,
+				metadata: { ...metadata, client_name: "After Refresh" },
+			},
+		);
+
+		expect(refreshed.client.name).toBe("After Refresh");
+		const defaultLinks =
+			await instance.ctx.adapter.findMany<OAuthClientResource>({
+				model: "oauthClientResource",
+				where: [
+					{ field: "clientId", value: clientId },
+					{ field: "resourceId", value: defaultResource },
+				],
+			});
+		expect(defaultLinks).toHaveLength(1);
+	});
 });
 
 describe("canonical dynamic client registration", () => {
