@@ -18,15 +18,16 @@ export const auth = betterAuth({
     user: {
       create: {
         before: async (user, ctx) => {
-          const isAllowedToSignUp = await isAllowedToSignUp(user, ctx); // [!code highlight] // check if the user is allowed to sign up
-          if (!isAllowedToSignUp) {
+          // `isAllowedToSignUp` is your own function that checks if the user is allowed to sign up
+          const allowed = await isAllowedToSignUp(user, ctx); // [!code highlight]
+          if (!allowed) {
             throw new APIError("BAD_REQUEST", {
               message: "Signup is disabled",
-			});
-          },
+            });
+          }
         },
       },
-	},
+    },
   }
 });
 ```
