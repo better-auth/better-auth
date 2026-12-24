@@ -1,8 +1,9 @@
 import type { AuthContext } from "@better-auth/core";
 import type { User } from "../../types";
+import type { UnsavedUser } from "./types";
 
 export function createSaveUser(ctx: AuthContext) {
-	return async (user: User): Promise<User> => {
+	return async (user: UnsavedUser): Promise<User> => {
 		return ctx.internalAdapter.createUser(user, { method: "test" });
 	};
 }

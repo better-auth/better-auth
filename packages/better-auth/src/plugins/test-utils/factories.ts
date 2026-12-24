@@ -1,9 +1,12 @@
 import type { AuthContext } from "@better-auth/core";
 import { generateRandomString } from "../../crypto";
 import type { User } from "../../types";
+import type { UnsavedUser } from "./types";
 
 export function createUserFactory(ctx: AuthContext) {
-	return (overrides: Partial<User> & Record<string, unknown> = {}): User => {
+	return (
+		overrides: Partial<User> & Record<string, unknown> = {},
+	): UnsavedUser => {
 		const generatedId = ctx.generateId({ model: "user" });
 		// `false` means the database assigns the id, so none is supplied here.
 		const id =
@@ -21,7 +24,7 @@ export function createUserFactory(ctx: AuthContext) {
 			createdAt: overrides.createdAt || now,
 			updatedAt: overrides.updatedAt || now,
 			...overrides,
-		} as User;
+		} as UnsavedUser;
 	};
 }
 

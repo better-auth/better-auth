@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { beforeEach, describe, expect, it } from "vitest";
+import { betterAuth } from "../../auth/full";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { emailOTP } from "../email-otp";
 import { organization } from "../organization";
@@ -93,11 +95,11 @@ describe("testUtils plugin", async () => {
 			expect(savedUser.email).toBe(user.email);
 
 			// Verify user exists via getAuthHeaders
-			const headers = await test.getAuthHeaders({ userId: user.id });
+			const headers = await test.getAuthHeaders({ userId: savedUser.id });
 			expect(headers.get("cookie")).toContain("session_token");
 
 			// Delete user
-			await test.deleteUser(user.id);
+			await test.deleteUser(savedUser.id);
 		});
 	});
 
@@ -108,10 +110,11 @@ describe("testUtils plugin", async () => {
 		const test = (await auth.$context).test;
 
 		it("should login and return session, user, headers, cookies, token", async () => {
-			const user = test.createUser({
-				email: `test-login-${Date.now()}@example.com`,
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `test-login-${Date.now()}@example.com`,
+				}),
+			);
 
 			const result = await test.login({ userId: user.id });
 
@@ -137,10 +140,11 @@ describe("testUtils plugin", async () => {
 		});
 
 		it("should get auth headers for a user", async () => {
-			const user = test.createUser({
-				email: `test-headers-${Date.now()}@example.com`,
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `test-headers-${Date.now()}@example.com`,
+				}),
+			);
 
 			const headers = await test.getAuthHeaders({ userId: user.id });
 
@@ -156,10 +160,11 @@ describe("testUtils plugin", async () => {
 		});
 
 		it("should get cookies array for browser testing", async () => {
-			const user = test.createUser({
-				email: `test-cookies-${Date.now()}@example.com`,
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `test-cookies-${Date.now()}@example.com`,
+				}),
+			);
 
 			const cookies = await test.getCookies({ userId: user.id });
 
@@ -179,10 +184,11 @@ describe("testUtils plugin", async () => {
 		});
 
 		it("should allow custom domain for cookies", async () => {
-			const user = test.createUser({
-				email: `test-domain-${Date.now()}@example.com`,
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `test-domain-${Date.now()}@example.com`,
+				}),
+			);
 
 			const cookies = await test.getCookies({
 				userId: user.id,
@@ -326,10 +332,11 @@ describe("testUtils plugin", async () => {
 		});
 
 		it("should save and delete organization", async () => {
-			const user = test.createUser({
-				email: `test-org-${Date.now()}@example.com`,
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `test-org-${Date.now()}@example.com`,
+				}),
+			);
 
 			const org = test.createOrganization!({
 				name: "Test Org for Delete",
@@ -347,10 +354,11 @@ describe("testUtils plugin", async () => {
 		});
 
 		it("should add member to organization", async () => {
-			const user = test.createUser({
-				email: `test-member-${Date.now()}@example.com`,
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `test-member-${Date.now()}@example.com`,
+				}),
+			);
 
 			const org = test.createOrganization!();
 			await test.saveOrganization!(org);
@@ -372,13 +380,25 @@ describe("testUtils plugin", async () => {
 	});
 
 	describe("advanced.database.generateId: false", async () => {
-		const { auth } = await getTestInstance(
-			{
-				advanced: { database: { generateId: false } },
-				plugins: [testUtils(), organization()],
-			},
-			{ disableTestUser: true },
-		);
+		// Every id column has a database default, like a Postgres `uuid` column.
+		const idColumn = "id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16))))";
+		const database = new DatabaseSync(":memory:");
+		database.exec(`
+			CREATE TABLE user (${idColumn}, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, emailVerified INTEGER NOT NULL, image TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+			CREATE TABLE session (${idColumn}, expiresAt TEXT NOT NULL, token TEXT NOT NULL UNIQUE, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, ipAddress TEXT, userAgent TEXT, userId TEXT NOT NULL, activeOrganizationId TEXT);
+			CREATE TABLE account (${idColumn}, accountId TEXT NOT NULL, providerId TEXT NOT NULL, userId TEXT NOT NULL, accessToken TEXT, refreshToken TEXT, idToken TEXT, accessTokenExpiresAt TEXT, refreshTokenExpiresAt TEXT, scope TEXT, password TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+			CREATE TABLE verification (${idColumn}, identifier TEXT NOT NULL, value TEXT NOT NULL, expiresAt TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+			CREATE TABLE organization (${idColumn}, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, logo TEXT, createdAt TEXT NOT NULL, metadata TEXT);
+			CREATE TABLE member (${idColumn}, organizationId TEXT NOT NULL, userId TEXT NOT NULL, role TEXT NOT NULL, createdAt TEXT NOT NULL);
+			CREATE TABLE invitation (${idColumn}, organizationId TEXT NOT NULL, email TEXT NOT NULL, role TEXT, status TEXT NOT NULL, expiresAt TEXT NOT NULL, createdAt TEXT NOT NULL, inviterId TEXT NOT NULL);
+		`);
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			secret: "test-secret-test-secret-test-secret-0123",
+			database,
+			advanced: { database: { generateId: false } },
+			plugins: [testUtils(), organization()],
+		});
 		const ctx = await auth.$context;
 		const test = ctx.test;
 
@@ -393,15 +413,24 @@ describe("testUtils plugin", async () => {
 			expect(test.createOrganization!({ id: "custom" }).id).toBe("custom");
 		});
 
-		it("should not pass an id when adding a member", async () => {
-			const create = vi.spyOn(ctx.adapter, "create");
-			await test.addMember!({ userId: "u", organizationId: "o" }).catch(
-				() => {},
-			);
-			const call = create.mock.calls.find((c) => c[0].model === "member");
-			expect(call).toBeDefined();
-			expect("id" in call![0].data).toBe(false);
-			create.mockRestore();
+		it("should let the database assign ids when saving", async () => {
+			const user = await test.saveUser(test.createUser());
+			const org = await test.saveOrganization!(test.createOrganization!());
+			const member = await test.addMember!({
+				userId: user.id,
+				organizationId: org.id as string,
+			});
+
+			for (const id of [user.id, org.id, member.id]) {
+				expect(id).toMatch(/^[0-9a-f]{32}$/);
+			}
+			expect(member.userId).toBe(user.id);
+			expect(member.organizationId).toBe(org.id);
+			expect(
+				database
+					.prepare("SELECT id FROM member WHERE id = ?")
+					.get(member.id as string),
+			).toBeDefined();
 		});
 	});
 
@@ -432,8 +461,7 @@ describe("testUtils plugin", async () => {
 
 		it("should capture OTP when verification value is created", async () => {
 			const email = `test-otp-${Date.now()}@example.com`;
-			const user = test.createUser({ email });
-			await test.saveUser(user);
+			const user = await test.saveUser(test.createUser({ email }));
 
 			// Send OTP
 			await auth.api.sendVerificationOTP({
@@ -458,11 +486,12 @@ describe("testUtils plugin", async () => {
 
 		it("should work for authenticated request testing", async () => {
 			// Create and save user
-			const user = test.createUser({
-				email: `integration-${Date.now()}@example.com`,
-				name: "Integration Test User",
-			});
-			await test.saveUser(user);
+			const user = await test.saveUser(
+				test.createUser({
+					email: `integration-${Date.now()}@example.com`,
+					name: "Integration Test User",
+				}),
+			);
 
 			// Login and get headers
 			const { headers } = await test.login({ userId: user.id });

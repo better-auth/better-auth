@@ -68,7 +68,7 @@ declare module "@better-auth/core" {
  *
  * const user = test.createUser({ email: "test@example.com" });
  * const savedUser = await test.saveUser(user);
- * const { headers, cookies } = await test.login({ userId: user.id });
+ * const { headers, cookies } = await test.login({ userId: savedUser.id });
  * ```
  */
 export const testUtils = (options: TestUtilsOptions = {}) => {

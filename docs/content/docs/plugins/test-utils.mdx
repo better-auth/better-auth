@@ -82,6 +82,7 @@ Creates a user object with default values that can be overridden.
 // Create user with defaults
 const user = test.createUser()
 // { id: "...", email: "user-xxx@example.com", name: "Test User", emailVerified: true, ... }
+// With `advanced.database.generateId: false`, `id` is omitted and the database assigns it on save.
 
 // Create user with overrides
 const user = test.createUser({
@@ -108,7 +109,7 @@ Database helpers persist and remove test data from the database.
 
 #### saveUser
 
-Saves a user to the database.
+Saves a user to the database and returns the saved user. Use the returned user's `id`, since the database assigns it when `advanced.database.generateId` is `false`.
 
 ```ts
 const user = test.createUser({ email: "test@example.com" })
@@ -282,8 +283,9 @@ describe("protected route", () => {
 
     it("should return user data for authenticated request", async () => {
         // Setup
-        const user = test.createUser({ email: "test@example.com" })
-        await test.saveUser(user)
+        const user = await test.saveUser(
+            test.createUser({ email: "test@example.com" })
+        )
 
         // Get authenticated headers
         const headers = await test.getAuthHeaders({ userId: user.id })
@@ -309,11 +311,12 @@ test("dashboard shows user name", async ({ context, page }) => {
     const testUtils = ctx.test
 
     // Create and save user
-    const user = testUtils.createUser({
-        email: "e2e@example.com",
-        name: "E2E User"
-    })
-    await testUtils.saveUser(user)
+    const user = await testUtils.saveUser(
+        testUtils.createUser({
+            email: "e2e@example.com",
+            name: "E2E User"
+        })
+    )
 
     // Get cookies and inject into browser
     const cookies = await testUtils.getCookies({
@@ -354,8 +357,9 @@ describe("OTP verification", () => {
 
     it("should verify email with captured OTP", async () => {
         const email = "otp-test@example.com"
-        const user = test.createUser({ email, emailVerified: false })
-        await test.saveUser(user)
+        const user = await test.saveUser(
+            test.createUser({ email, emailVerified: false })
+        )
 
         // Request OTP
         await auth.api.sendVerificationOTP({
