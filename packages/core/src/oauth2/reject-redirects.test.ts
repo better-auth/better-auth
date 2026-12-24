@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchRefusingRedirects } from "./reject-redirects";
+import {
+	DEFAULT_OAUTH_FETCH_TIMEOUT_MS,
+	fetchRefusingRedirects,
+} from "./reject-redirects";
 
 /**
  * @see https://fetch.spec.whatwg.org/#concept-filtered-response-opaque-redirect
@@ -62,5 +65,101 @@ describe("fetchRefusingRedirects", () => {
 				},
 			}),
 		).rejects.toThrow(/refuse redirects/);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13086
+	 */
+	it("applies a default timeout when neither timeout nor signal is provided", async () => {
+		vi.useFakeTimers();
+		try {
+			mockedFetch.mockImplementationOnce(
+				(_url, init) =>
+					new Promise((_resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => {
+							reject(init.signal?.reason ?? new Error("aborted"));
+						});
+					}),
+			);
+
+			const pending = fetchRefusingRedirects(endpoint);
+			const expectation = expect(pending).rejects.toThrow();
+			await vi.advanceTimersByTimeAsync(DEFAULT_OAUTH_FETCH_TIMEOUT_MS + 10);
+			await expectation;
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13086
+	 */
+	it("aborts a stalled request when timeout is configured", async () => {
+		mockedFetch.mockImplementationOnce(
+			(_url, init) =>
+				new Promise((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => {
+						reject(init.signal?.reason ?? new Error("aborted"));
+					});
+				}),
+		);
+
+		await expect(
+			fetchRefusingRedirects(endpoint, { timeout: 25 }),
+		).rejects.toThrow();
+	});
+
+	it.each([Number.NaN, -1])(
+		"falls back to default timeout when timeout is %s",
+		async (invalidTimeout) => {
+			vi.useFakeTimers();
+			try {
+				mockedFetch.mockImplementationOnce(
+					(_url, init) =>
+						new Promise((_resolve, reject) => {
+							init?.signal?.addEventListener("abort", () => {
+								reject(init.signal?.reason ?? new Error("aborted"));
+							});
+						}),
+				);
+
+				const pending = fetchRefusingRedirects(endpoint, {
+					timeout: invalidTimeout,
+				});
+				const expectation = expect(pending).rejects.toThrow(/timed out/i);
+				await vi.advanceTimersByTimeAsync(DEFAULT_OAUTH_FETCH_TIMEOUT_MS + 10);
+				await expectation;
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("clamps timeouts exceeding 32-bit setTimeout max without firing immediately", async () => {
+		vi.useFakeTimers();
+		try {
+			let aborted = false;
+			let resolveFetch!: (value: Response) => void;
+			mockedFetch.mockImplementationOnce((_url, init) => {
+				init?.signal?.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return new Promise<Response>((resolve) => {
+					resolveFetch = resolve;
+				});
+			});
+
+			const pending = fetchRefusingRedirects(endpoint, {
+				timeout: Number.POSITIVE_INFINITY,
+			});
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(aborted).toBe(false);
+
+			resolveFetch(new Response(null, { status: 200 }));
+			await pending;
+			expect(aborted).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

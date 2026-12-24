@@ -219,6 +219,7 @@ export const google = (options: GoogleOptions) => {
 							clientId: options.clientId,
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
+							timeout: options.timeout,
 						},
 						tokenEndpoint: "https://oauth2.googleapis.com/token",
 					});
