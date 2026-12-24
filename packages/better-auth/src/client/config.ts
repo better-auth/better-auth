@@ -53,6 +53,28 @@ export const matchesSessionSignal = (path: string) =>
 	path === "/change-email" ||
 	path === "/change-password";
 
+function isAbortError(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"name" in error &&
+		error.name === "AbortError"
+	);
+}
+
+function hasAbortedSignal(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || !("signal" in value)) {
+		return false;
+	}
+	const { signal } = value;
+	return (
+		typeof signal === "object" &&
+		signal !== null &&
+		"aborted" in signal &&
+		signal.aborted === true
+	);
+}
+
 export const getClientConfig = (
 	options?: BetterAuthClientOptions | undefined,
 	loadEnv?: boolean | undefined,
@@ -96,7 +118,23 @@ export const getClientConfig = (
 				strict: false,
 			});
 		},
-		customFetchImpl: fetch,
+		// Convert network failures to a standard error response so better-fetch
+		// resolves { data: null, error } and runs onError/retry hooks, while
+		// keeping caller-initiated aborts as rejections.
+		customFetchImpl: async (input, init) => {
+			try {
+				return await fetch(input, init);
+			} catch (error) {
+				if (
+					hasAbortedSignal(init) ||
+					hasAbortedSignal(input) ||
+					isAbortError(error)
+				) {
+					throw error;
+				}
+				return Response.error();
+			}
+		},
 		...restOfFetchOptions,
 		plugins: [
 			lifeCyclePlugin,
