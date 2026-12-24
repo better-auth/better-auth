@@ -1,5 +1,19 @@
 # @better-auth/cimd
 
+## 1.7.32
+
+## 1.7.31
+
+### Patch Changes
+
+- [#13474](https://github.com/better-auth/better-auth/pull/13474) [`86f1efd`](https://github.com/better-auth/better-auth/commit/86f1efdb7666758fc6dbcf8dd1877e04973ab857) Thanks [@bytaesu](https://github.com/bytaesu)! - A second `betterAuth` instance built from the same `cimd` and `oauthProvider` plugin objects now initializes instead of failing with `register client discovery id "cimd" more than once`.
+
+## 1.7.30
+
+### Patch Changes
+
+- [#13092](https://github.com/better-auth/better-auth/pull/13092) [`0128aea`](https://github.com/better-auth/better-auth/commit/0128aea45543a5f19189aaa131ac1aacb4c7d860) Thanks [@bytaesu](https://github.com/bytaesu)! - The Node metadata transport now rejects the fetch when the connection to the metadata host fails at once, for example when the server has no route to the host's address family. On some Node releases this failure previously raised an uncaught exception that ended the process.
+
 ## 1.7.29
 
 ## 1.7.28

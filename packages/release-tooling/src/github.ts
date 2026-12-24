@@ -11,6 +11,7 @@ export interface GitHubPullRequest {
 	labels: string[];
 	isFork: boolean;
 	changedFiles: string[];
+	addedFiles: string[];
 	diff: string;
 }
 
@@ -60,13 +61,12 @@ export function parseGitHubRepository(value: string): GitHubRepository {
 	return { owner, repo };
 }
 
-export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
-	const { repository } = options;
-	const { owner, repo } = repository;
-	const repositorySlug = `${owner}/${repo}`;
+export function createOctokit(
+	options: Omit<GitHubReaderOptions, "repository">,
+): Octokit {
 	const fetchImplementation = options.fetch ?? globalThis.fetch;
 	const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
-	const octokit = new Octokit({
+	return new Octokit({
 		auth: options.token,
 		baseUrl: options.baseUrl ?? "https://api.github.com",
 		userAgent: "better-auth-release-tooling",
@@ -80,6 +80,13 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 			}) satisfies typeof fetch,
 		},
 	});
+}
+
+export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
+	const { repository } = options;
+	const { owner, repo } = repository;
+	const repositorySlug = `${owner}/${repo}`;
+	const octokit = createOctokit(options);
 
 	return {
 		async getPullRequest(number) {
@@ -122,6 +129,9 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 				),
 				isFork: pullRequest.data.head.repo?.full_name !== repositorySlug,
 				changedFiles: files.map((file) => file.filename),
+				addedFiles: files
+					.filter((file) => file.status === "added")
+					.map((file) => file.filename),
 				diff,
 			};
 		},
@@ -139,10 +149,7 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 				oid: sha,
 			});
 			const nodes = response.repository.object?.authors.nodes ?? [];
-			// Bot accounts are not contributors.
-			return nodes.flatMap(({ user }) =>
-				user && !user.login.endsWith("[bot]") ? [user.login] : [],
-			);
+			return nodes.flatMap(({ user }) => (user ? [user.login] : []));
 		},
 
 		async getReleaseBody(tag) {

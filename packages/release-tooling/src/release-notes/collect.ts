@@ -31,6 +31,17 @@ interface ChangesetSnapshot {
 
 const packageVersionSchema = z.object({ version: z.string() });
 
+/**
+ * AI agents whose commit emails GitHub links to a user account rather than a
+ * bot: Claude (`noreply@anthropic.com`), Codex (`noreply@openai.com`), Copilot
+ * (`<id>+Copilot@users.noreply.github.com`) and Cursor (`cursoragent@cursor.com`).
+ */
+const aiAgents = new Set(["claude", "codex", "copilot", "cursoragent"]);
+
+function isCredited(login: string): boolean {
+	return !login.endsWith("[bot]") && !aiAgents.has(login.toLowerCase());
+}
+
 function gitShow(ref: string, path: string): string {
 	return runGit(["show", `${ref}:${path}`]);
 }
@@ -236,6 +247,42 @@ function findChangesetSourcePR(id: string, ref: string): number | null {
 	return prMatch ? Number(prMatch[1]) : null;
 }
 
+function resolveChangesetPR(id: string, ref: string): number | null {
+	const prMatch = id.match(/^pr-(\d+)$/);
+	if (!prMatch) return findChangesetSourcePR(id, ref);
+
+	// Any PR can add a pr-N file, so the name counts only when PR N wrote it or no PR added it.
+	// A release PR that only deleted the file did not write it.
+	const namedPR = Number(prMatch[1]);
+	const subjects = runGit([
+		"log",
+		"--diff-filter=d",
+		"--format=%s",
+		ref,
+		"--",
+		`.changeset/${id}.md`,
+	]);
+	const writtenByNamedPR = subjects
+		.split("\n")
+		.some((subject) => Number(subject.match(/\(#(\d+)\)$/)?.[1]) === namedPR);
+	if (writtenByNamedPR) return namedPR;
+
+	// A release revert adds the file again, so the first addition is the one that introduced it.
+	const firstAddition = runGit([
+		"log",
+		"--diff-filter=A",
+		"--format=%s",
+		ref,
+		"--",
+		`.changeset/${id}.md`,
+	])
+		.trim()
+		.split("\n")
+		.at(-1);
+	const addedBy = firstAddition?.match(/\(#(\d+)\)$/)?.[1];
+	return addedBy ? Number(addedBy) : namedPR;
+}
+
 const ignoredChangesetFiles = new Set(["README", "config"]);
 const changesetIdPattern = /^[A-Za-z0-9_-]+$/;
 
@@ -414,10 +461,7 @@ function buildChangesetIndex(
 			packageNames: Object.keys(packages),
 		};
 
-		const prMatch = id.match(/^pr-(\d+)$/);
-		const prNumber = prMatch
-			? Number(prMatch[1])
-			: findChangesetSourcePR(id, effectiveRef);
+		const prNumber = resolveChangesetPR(id, effectiveRef);
 		if (prNumber) {
 			// A PR can add several changesets; each keeps the PR's title.
 			byPR.set(prNumber, [...(byPR.get(prNumber) ?? []), entry]);
@@ -676,8 +720,11 @@ export async function collectEntries(
 		seenPRs.add(prNumber);
 
 		const prInfo = await fetchPR(github, prNumber);
-		const author = prInfo?.author ?? "unknown";
-		const commitAuthors = github ? await github.getCommitAuthors(hash) : [];
+		const author =
+			prInfo && isCredited(prInfo.author) ? prInfo.author : "unknown";
+		const commitAuthors = github
+			? (await github.getCommitAuthors(hash)).filter(isCredited)
+			: [];
 		const title = prInfo?.title ?? subject;
 		const domain = prInfo
 			? classifyEntry(prInfo, parsed.scope || undefined, prInfo.files)

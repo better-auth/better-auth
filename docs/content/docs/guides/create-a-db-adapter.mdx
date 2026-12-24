@@ -227,6 +227,10 @@ updateMany: async ({ model, where, update }) => {
 
 The `delete` method is used to delete a record from the database.
 
+<Callout>
+  Better Auth does not call `delete` with an empty `where`. You do not need to handle that case.
+</Callout>
+
 parameters:
 
 * `model`: The model/table name that the record will be deleted from.
@@ -248,7 +252,7 @@ The `deleteMany` method is used to delete multiple records from the database.
 parameters:
 
 * `model`: The model/table name that the records will be deleted from.
-* `where`: The `where` clause to delete the records by.
+* `where`: The `where` clause to delete the records by. If it is empty, delete every row.
 
 **Returns** `Promise<number>`: the number of records that were deleted.
 
@@ -365,6 +369,10 @@ findMany: async ({ model, where, limit, select, sortBy, offset, join }) => {
     .orderBy(sortBy);
 };
 ```
+
+Every method that takes `where` receives a flat list of clauses. `connector` is `"AND"` (the default) or `"OR"`. Apply every `AND` clause, and if any clause uses `"OR"`, also require at least one of those to match. The list cannot nest, so `(A AND B) OR C` cannot be expressed.
+
+`contains`, `starts_with`, and `ends_with` match a substring, prefix, or suffix of the field. Treat `value` as literal text, not a database pattern. The [adapter test suite](#test-your-adapter) asserts this.
 
 ### `count` method
 

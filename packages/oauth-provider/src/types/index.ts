@@ -829,6 +829,17 @@ export interface OAuthOptions<
 	 */
 	codeExpiresIn?: number;
 	/**
+	 * The amount of time in seconds that the signed authorize query is valid
+	 * for. Each redirect to one of your pages, such as login or consent, signs a
+	 * new query and restarts this window.
+	 *
+	 * Keep it as short as your sign-in flow allows. For `prompt=login`, any
+	 * sign-in after the query was signed counts as the new login.
+	 *
+	 * @default codeExpiresIn
+	 */
+	signedQueryExpiresIn?: number;
+	/**
 	 * Create access token expirations based on scope.
 	 *
 	 * This is useful for higher-privilege scopes that
@@ -1466,8 +1477,8 @@ export interface OAuthOptions<
 		 *
 		 * Changes only what discovery advertises. It does not change which
 		 * clients the token endpoint accepts, and it does not open
-		 * `POST /oauth2/register`. The introspection and revocation lists are
-		 * not affected.
+		 * `POST /oauth2/register`. The revocation list includes `"none"` exactly
+		 * when this list does. The introspection list is not affected.
 		 *
 		 * @default derived: `"none"` is listed when
 		 * `allowUnauthenticatedClientRegistration` is `true` or an extension

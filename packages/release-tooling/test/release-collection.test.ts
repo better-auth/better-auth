@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GitHubReader } from "../src/github.ts";
 import {
 	collectEntries,
@@ -601,6 +601,63 @@ describe("release changeset collection", () => {
 		}
 	});
 
+	it("does not credit bots or AI agents", async () => {
+		const fixture = createReleaseWithFollowUpCommit();
+		const github: GitHubReader = {
+			async getPullRequest(number) {
+				return {
+					number,
+					title: "fix(session): require explicit migration",
+					body: "",
+					author: "Copilot",
+					headRef: "fix-session",
+					baseRef: "main",
+					labels: [],
+					isFork: false,
+					changedFiles: ["packages/better-auth/src/session.ts"],
+					addedFiles: [],
+					diff: "",
+				};
+			},
+			async getCommitAuthors() {
+				return ["octocat", "claude", "cubic-dev-ai[bot]", "jane-doe"];
+			},
+			async getReleaseBody() {
+				return null;
+			},
+		};
+		const cwd = process.cwd();
+		// collect.ts caches pull requests per module, and earlier tests cached #42.
+		vi.resetModules();
+		const { collectEntries } = await import("../src/release-notes/collect.ts");
+		try {
+			process.chdir(fixture.workspace);
+			const entries = await collectEntries(
+				github,
+				"2.0.0",
+				"HEAD",
+				fixture.commitRef,
+			);
+
+			expect(
+				entries.map(({ title, author, commitAuthors }) => ({
+					title,
+					author,
+					commitAuthors,
+				})),
+			).toEqual([
+				{
+					title: "fix(session): require explicit migration",
+					author: "unknown",
+					commitAuthors: ["octocat", "jane-doe"],
+				},
+			]);
+		} finally {
+			process.chdir(cwd);
+			rmSync(fixture.workspace, { recursive: true });
+		}
+	});
+
 	it("shortens orphan titles taken from a long first line", () => {
 		const longLine =
 			`Orphan changes ${"keep working across restarts ".repeat(30)}`.trim();
@@ -794,5 +851,183 @@ describe("release changeset collection", () => {
 		} finally {
 			rmSync(fixture.workspace, { recursive: true });
 		}
+	});
+});
+
+interface AttributionCommit {
+	subject: string;
+	bump?: "patch" | "major";
+	/** A null description deletes the changeset. */
+	changesets: Record<string, string | null>;
+}
+
+/** Releases 1.0.1 from the given commits and returns how each changeset was attributed. */
+async function collectAttribution(commits: AttributionCommit[]) {
+	const workspace = mkdtempSync(resolve(tmpdir(), "release-attribution-"));
+	const cwd = process.cwd();
+	try {
+		git(workspace, ["init", "--initial-branch=main"]);
+		git(workspace, ["config", "user.email", "release-test@example.com"]);
+		git(workspace, ["config", "user.name", "Release Test"]);
+		git(workspace, ["config", "commit.gpgsign", "false"]);
+		writeFixtureFile(
+			workspace,
+			"packages/better-auth/package.json",
+			JSON.stringify({ name: "better-auth", version: "1.0.0" }),
+		);
+		git(workspace, ["add", "."]);
+		git(workspace, ["commit", "-m", "chore: initialize release fixture"]);
+		git(workspace, ["tag", "v1.0.0"]);
+
+		for (const [index, commit] of commits.entries()) {
+			const { subject, bump = "patch", changesets } = commit;
+			for (const [id, description] of Object.entries(changesets)) {
+				const file = `.changeset/${id}.md`;
+				if (description === null) {
+					rmSync(resolve(workspace, file));
+					continue;
+				}
+				writeFixtureFile(
+					workspace,
+					file,
+					["---", `"better-auth": ${bump}`, "---", "", description].join("\n"),
+				);
+			}
+			writeFixtureFile(
+				workspace,
+				`packages/better-auth/src/change-${index}.ts`,
+				`export const change = ${index};`,
+			);
+			git(workspace, ["add", "."]);
+			git(workspace, ["commit", "-m", subject]);
+		}
+
+		rmSync(resolve(workspace, ".changeset"), { recursive: true, force: true });
+		writeFixtureFile(
+			workspace,
+			"packages/better-auth/package.json",
+			JSON.stringify({ name: "better-auth", version: "1.0.1" }),
+		);
+		git(workspace, ["add", "."]);
+		git(workspace, ["commit", "-m", "chore: release v1.0.1"]);
+
+		process.chdir(workspace);
+		const entries = await collectEntries(
+			undefined,
+			"1.0.1",
+			"HEAD",
+			git(workspace, ["rev-parse", "HEAD"]),
+		);
+		return entries.map(
+			({ rewriteKey, prNumber, breaking, changesetDescription }) => ({
+				rewriteKey,
+				prNumber,
+				breaking,
+				changesetDescription,
+			}),
+		);
+	} finally {
+		process.chdir(cwd);
+		rmSync(workspace, { recursive: true });
+	}
+}
+
+const migration = "Require an explicit migration.";
+
+const addedBy = (pr?: number): AttributionCommit => ({
+	subject: pr
+		? `fix(session): require explicit migration (#${pr})`
+		: "chore: add changesets for merged PRs",
+	changesets: { "pr-42": migration },
+});
+const mergedAs = (pr: number): AttributionCommit => ({
+	subject: `fix(session): require explicit migration (#${pr})`,
+	changesets: {},
+});
+const releasedIn = (pr: number): AttributionCommit => ({
+	subject: `chore: release v1.0.1 (#${pr})`,
+	changesets: { "pr-42": null },
+});
+const restoredBy = (pr: number): AttributionCommit => ({
+	subject: `Revert "chore: release v1.0.1" (#${pr})`,
+	changesets: { "pr-42": migration },
+});
+
+describe("changeset PR attribution", () => {
+	it("keeps another PR's pr-N changeset off PR N", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#42)",
+				changesets: { "session-migration": migration },
+			},
+			{
+				subject: "fix(oauth): validate the state parameter (#50)",
+				bump: "major",
+				changesets: { "pr-42": "Validate the OAuth state parameter." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-50",
+				prNumber: 50,
+				breaking: true,
+				changesetDescription: "Validate the OAuth state parameter.",
+			},
+			{
+				rewriteKey: "pr-42",
+				prNumber: 42,
+				breaking: false,
+				changesetDescription: migration,
+			},
+		]);
+	});
+
+	it.for([
+		["its own PR", 42, [addedBy(42)]],
+		["a backport PR", 50, [addedBy(50)]],
+		["a commit without a PR", 42, [addedBy(), mergedAs(42)]],
+		[
+			"its own PR, then restored by a revert",
+			42,
+			[addedBy(42), releasedIn(70), restoredBy(71)],
+		],
+		[
+			"a commit without a PR, then restored by a revert",
+			42,
+			[addedBy(), mergedAs(42), releasedIn(70), restoredBy(71)],
+		],
+		[
+			"a backport PR, then restored by a revert",
+			50,
+			[addedBy(50), releasedIn(70), restoredBy(71)],
+		],
+		[
+			"a backport PR, then deleted by release PR #42",
+			50,
+			[addedBy(50), releasedIn(42), restoredBy(71)],
+		],
+		[
+			"another PR before PR #42 wrote it",
+			42,
+			[
+				{
+					subject: "fix(oauth): validate the state parameter (#50)",
+					changesets: { "pr-42": "Validate the OAuth state parameter." },
+				},
+				addedBy(42),
+			],
+		],
+	] as const)("credits pr-42 added by %s to #%i", async ([, pr, commits]) => {
+		const entries = await collectAttribution([...commits]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: `pr-${pr}`,
+				prNumber: pr,
+				breaking: false,
+				changesetDescription: migration,
+			},
+		]);
 	});
 });

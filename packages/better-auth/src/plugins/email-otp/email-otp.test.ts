@@ -14,6 +14,7 @@ import { splitAtLastColon } from "./utils";
 describe("email-otp", async () => {
 	const otpFn = vi.fn();
 	const generateOTPFn = vi.fn(() => "123456");
+	const afterEmailVerification = vi.fn();
 	let otp = "";
 	const { client, testUser, auth } = await getTestInstance(
 		{
@@ -30,6 +31,7 @@ describe("email-otp", async () => {
 			],
 			emailVerification: {
 				autoSignInAfterVerification: true,
+				afterEmailVerification,
 			},
 		},
 		{
@@ -408,6 +410,77 @@ describe("email-otp", async () => {
 	});
 
 	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11974
+	 */
+	describe("when a step after the password write fails", () => {
+		async function setup(onPasswordReset?: () => Promise<void>) {
+			const instance = await getTestInstance(
+				{
+					plugins: [
+						emailOTP({
+							async sendVerificationOTP({ otp: _otp }) {
+								otp = _otp;
+							},
+						}),
+					],
+					emailAndPassword: { enabled: true, onPasswordReset },
+				},
+				{ clientOptions: { plugins: [emailOTPClient()] } },
+			);
+			const ctx = await instance.auth.$context;
+			const findUser = () =>
+				ctx.internalAdapter.findUserByEmail(instance.testUser.email);
+			expect((await findUser())?.user.emailVerified).toBe(false);
+			await instance.client.emailOtp.sendVerificationOtp({
+				email: instance.testUser.email,
+				type: "forget-password",
+			});
+			const resetWith = (password: string) =>
+				instance.client.emailOtp.resetPassword({
+					email: instance.testUser.email,
+					otp,
+					password,
+				});
+			const signInWith = (password: string) =>
+				instance.client.signIn.email({
+					email: instance.testUser.email,
+					password,
+				});
+			const oldPassword = instance.testUser.password;
+			return { ctx, findUser, resetWith, signInWith, oldPassword };
+		}
+
+		it("still marks the email verified when onPasswordReset throws", async () => {
+			const onPasswordReset = vi.fn(async () => {
+				throw new Error("hook failed");
+			});
+			const { findUser, resetWith, signInWith } = await setup(onPasswordReset);
+
+			expect((await resetWith("new-password")).error?.status).toBe(500);
+			expect(onPasswordReset).toHaveBeenCalledWith(
+				{ user: expect.objectContaining({ emailVerified: true }) },
+				expect.anything(),
+			);
+			expect((await findUser())?.user.emailVerified).toBe(true);
+			expect((await signInWith("new-password")).data).not.toBeNull();
+		});
+
+		it("keeps the old password and the OTP when marking the email verified fails", async () => {
+			const { ctx, findUser, resetWith, signInWith, oldPassword } =
+				await setup();
+			vi.spyOn(ctx.internalAdapter, "updateUser").mockRejectedValueOnce(
+				new Error("database unavailable"),
+			);
+
+			expect((await resetWith("new-password")).error?.status).toBe(500);
+			expect((await signInWith("new-password")).error?.status).toBe(401);
+			expect((await signInWith(oldPassword)).data).not.toBeNull();
+			expect((await resetWith("new-password")).data?.success).toBe(true);
+			expect((await findUser())?.user.emailVerified).toBe(true);
+		});
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10632
 	 */
 	it("leaves the OTP usable when the new password is rejected", async () => {
@@ -564,14 +637,18 @@ describe("email-otp", async () => {
 	});
 
 	it("should not fail on time elapsed", async () => {
+		const email = "elapsed-otp@test.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "elapsed-otp" },
+		});
 		await client.emailOtp.sendVerificationOtp({
-			email: testUser.email,
+			email,
 			type: "email-verification",
 		});
 		vi.useFakeTimers();
 		await vi.advanceTimersByTimeAsync(1000 * 60 * 4);
 		const res = await client.emailOtp.verifyEmail({
-			email: testUser.email,
+			email,
 			otp,
 		});
 		const session = await client.getSession({
@@ -583,6 +660,38 @@ describe("email-otp", async () => {
 		});
 		expect(res.data?.status).toBe(true);
 		expect(session.data?.user.emailVerified).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11398
+	 */
+	it("should not sign in a verified account with a leftover verification code", async () => {
+		const email = "leftover-otp@test.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "leftover-otp" },
+		});
+		await client.emailOtp.sendVerificationOtp({
+			email,
+			type: "email-verification",
+		});
+		const leftoverOtp = otp;
+
+		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+		const signedIn = await client.signIn.emailOtp({ email, otp });
+		expect(signedIn.data?.user.emailVerified).toBe(true);
+
+		const { internalAdapter } = await auth.$context;
+		const userId = signedIn.data!.user.id;
+		const sessions = await internalAdapter.listSessions(userId);
+		afterEmailVerification.mockClear();
+
+		const res = await client.emailOtp.verifyEmail({ email, otp: leftoverOtp });
+
+		expect(res.data).toMatchObject({ status: true, token: null });
+		expect(await internalAdapter.listSessions(userId)).toHaveLength(
+			sessions.length,
+		);
+		expect(afterEmailVerification).not.toHaveBeenCalled();
 	});
 
 	it("should create verification otp on server", async () => {
@@ -2548,8 +2657,9 @@ describe("race condition protection", async () => {
 
 	it("should delete OTP after successful email verification", async () => {
 		const email = "race-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-verify" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
@@ -2622,8 +2732,9 @@ describe("race condition protection", async () => {
 
 	it("should allow exactly one success when the same email-verification OTP is verified concurrently", async () => {
 		const email = "race-concurrent-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-concurrent" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
@@ -3547,9 +3658,6 @@ describe("email-otp verification rows", () => {
 	);
 });
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("email OTP issuance vetoed by a verification hook", () => {
 	async function setup() {
 		const veto = { active: false };

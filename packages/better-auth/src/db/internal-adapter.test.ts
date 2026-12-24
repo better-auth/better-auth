@@ -877,8 +877,10 @@ describe("internal adapter test", async () => {
 			name: "Updated Again",
 		});
 
-		// Should be rounded down to 0
-		expect(capturedTTLs.at(-1)).toBe(0);
+		// Rounds down to 0, and secondary storage reads a zero ttl as no expiry,
+		// so the entry is dropped instead of being stored forever.
+		expect(capturedTTLs).not.toContain(0);
+		expect(mockStorage.has(almostExpiredSession.token)).toBe(false);
 
 		// Test case 3: Large TTL with fractional component
 		capturedTTLs.length = 0; // Clear array
@@ -2102,9 +2104,6 @@ describe("internal adapter test", async () => {
 			expect(ttl).toBeLessThanOrEqual(300);
 		});
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([
 			{ mode: "database", secondary: false, storeInDatabase: false },
 			{ mode: "secondary storage", secondary: true, storeInDatabase: false },
@@ -2148,9 +2147,6 @@ describe("internal adapter test", async () => {
 			},
 		);
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([{ transaction: false }, { transaction: true }])(
 			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
 			async ({ transaction }) => {
