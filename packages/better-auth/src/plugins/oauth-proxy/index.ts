@@ -24,7 +24,6 @@ import {
 	handleOAuthUserInfo,
 	linkOAuthAccount,
 } from "../../oauth2/link-account";
-import type { StateData } from "../../state";
 import {
 	getAuthStateVerificationIdentifier,
 	parseGenericState,
@@ -32,6 +31,10 @@ import {
 import { isAPIError } from "../../utils/is-api-error";
 import { getOrigin } from "../../utils/url";
 import { PACKAGE_VERSION } from "../../version";
+import {
+	decryptOAuthProxyState,
+	encryptOAuthProxyState,
+} from "./state-package";
 import { checkSkipProxy, resolveCurrentURL, stripTrailingSlash } from "./utils";
 
 declare module "@better-auth/core" {
@@ -83,21 +86,6 @@ export interface OAuthProxyOptions {
 	 */
 	secret?: string | SecretConfig | undefined;
 }
-
-/**
- * Encrypted state package for cross-origin OAuth proxy flow
- * @internal
- */
-type OAuthProxyStatePackage = {
-	state: string;
-	/**
-	 * The OAuth state, encrypted under the proxy-state purpose key, not the
-	 * per-environment `oauth_state` cookie key. Production decrypts it with
-	 * the same purpose key for either state strategy.
-	 */
-	stateCookie: string;
-	isOAuthProxy: boolean;
-};
 
 /**
  * Passthrough payload containing OAuth profile data.
@@ -414,14 +402,15 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 						}
 
 						// Try to decrypt and parse OAuth proxy state package
-						let statePackage: OAuthProxyStatePackage | undefined;
+						let decryptedStatePackage: Awaited<
+							ReturnType<typeof decryptOAuthProxyState>
+						>;
 						try {
-							const decryptedPackage = await symmetricDecrypt({
-								key: getEncryptionKey(ctx, "oauth-proxy-package"),
-								data: state,
+							decryptedStatePackage = await decryptOAuthProxyState({
+								state,
+								packageKey: getEncryptionKey(ctx, "oauth-proxy-package"),
+								stateKey: getEncryptionKey(ctx, "oauth-proxy-state"),
 							});
-							statePackage =
-								parseJSON<OAuthProxyStatePackage>(decryptedPackage);
 						} catch {
 							// State is either a regular (non-proxy) state, or an encrypted proxy
 							// package that can't be decrypted (e.g. different secrets on preview vs production).
@@ -430,15 +419,6 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							ctx.context.logger.debug(
 								"OAuth proxy: could not decrypt state package, falling back to regular callback",
 							);
-							return;
-						}
-
-						if (
-							!statePackage.isOAuthProxy ||
-							!statePackage.state ||
-							!statePackage.stateCookie
-						) {
-							ctx.context.logger.warn("Invalid OAuth proxy state package");
 							return;
 						}
 
@@ -458,21 +438,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							device_id: deviceId,
 						} = query.data;
 
-						// Decrypt state to get codeVerifier and callbackURL
-						let stateData: StateData;
-						try {
-							const decryptedState = await symmetricDecrypt({
-								key: getEncryptionKey(ctx, "oauth-proxy-state"),
-								data: statePackage.stateCookie,
-							});
-							stateData = parseJSON<StateData>(decryptedState);
-						} catch (e) {
-							ctx.context.logger.error(
-								"Failed to decrypt OAuth proxy state cookie:",
-								e,
-							);
-							return;
-						}
+						const { state: originalState, stateData } = decryptedStatePackage;
 
 						const errorURL =
 							stateData.errorURL ||
@@ -481,7 +447,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 
 						if (
 							stateData.oauthState !== undefined &&
-							stateData.oauthState !== statePackage.state
+							stateData.oauthState !== originalState
 						) {
 							ctx.context.logger.error("OAuth proxy state binding mismatch");
 							throw redirectOnError(ctx, errorURL, "state_mismatch");
@@ -552,7 +518,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 								refreshTokenExpiresAt: tokens.refreshTokenExpiresAt,
 								scope: tokens.scopes?.join(","),
 							},
-							state: statePackage.state,
+							state: originalState,
 							callbackURL: finalCallbackURL,
 							newUserURL: stateData.newUserURL,
 							errorURL: stateData.errorURL,
@@ -652,20 +618,13 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 								return;
 							}
 
-							// Encrypt the state under the proxy-state key, then wrap it in a
-							// package encrypted under the separate proxy-package key.
-							const stateCookie = await symmetricEncrypt({
-								key: getEncryptionKey(ctx, "oauth-proxy-state"),
-								data: plaintextState,
-							});
-							const statePackage: OAuthProxyStatePackage = {
-								state: originalState,
-								stateCookie,
-								isOAuthProxy: true,
-							};
-							const encryptedPackage = await symmetricEncrypt({
+							// Pack and encrypt the state once into a compact base64url envelope
+							// under the proxy-package purpose key to stay within provider state
+							// length limits (e.g. Twitter/X's 500-character limit).
+							const encryptedPackage = await encryptOAuthProxyState({
 								key: getEncryptionKey(ctx, "oauth-proxy-package"),
-								data: JSON.stringify(statePackage),
+								state: originalState,
+								plaintextState,
 							});
 
 							// Replace state parameter with encrypted package
