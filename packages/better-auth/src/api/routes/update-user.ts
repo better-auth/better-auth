@@ -10,6 +10,7 @@ import * as z from "zod";
 import { deleteSessionCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
+import { revokeUserAccountTokens } from "../../oauth2/revoke-account-tokens";
 import type { AdditionalUserFieldsInput } from "../../types";
 import {
 	assertPasswordNotTooLong,
@@ -377,17 +378,20 @@ export const setPassword = createAuthEndpoint.serverOnly(
  * caller's response.
  */
 async function deleteCurrentUser(ctx: GenericEndpointContext, user: User) {
+	// `beforeDelete` receives the same object and could change its ID.
+	const userId = user.id;
 	const beforeDelete = ctx.context.options.user?.deleteUser?.beforeDelete;
 	if (beforeDelete) {
 		await beforeDelete(user, ctx.request);
 	}
+	await revokeUserAccountTokens(ctx.context, userId);
 	// Also deletes the user's accounts and stored sessions.
-	await ctx.context.internalAdapter.deleteUser(user.id);
-	const remaining = await ctx.context.internalAdapter.findUserById(user.id);
+	await ctx.context.internalAdapter.deleteUser(userId);
+	const remaining = await ctx.context.internalAdapter.findUserById(userId);
 	if (remaining) {
 		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.FAILED_TO_DELETE_USER);
 	}
-	await ctx.context.internalAdapter.deleteUserSessions(user.id);
+	await ctx.context.internalAdapter.deleteUserSessions(userId);
 	deleteSessionCookie(ctx);
 	const afterDelete = ctx.context.options.user?.deleteUser?.afterDelete;
 	if (afterDelete) {

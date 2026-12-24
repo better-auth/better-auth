@@ -226,6 +226,7 @@ interface GenericOAuthConfig {
   pushedAuthorizationRequest?: boolean | "auto";
   pushedAuthorizationRequestUrl?: string;
   tokenUrl?: string;
+  revocationUrl?: string;
   userInfoUrl?: string;
   endSessionEndpoint?: string;
   postLogoutRedirectURI?: string;
@@ -273,6 +274,8 @@ When the issuer does not match, Better Auth logs an error and skips the provider
 
 **tokenUrl**: (Optional) The OAuth provider's token endpoint. Not required if using `discoveryUrl`.
 
+**revocationUrl**: (Optional) The OAuth provider's token revocation endpoint ([RFC 7009](https://datatracker.ietf.org/doc/html/rfc7009)). Better Auth calls it when [`account.revokeTokensOnUnlink`](/docs/concepts/users-accounts#revoking-provider-tokens) is enabled, with the same client authentication as the token endpoint. It is not read from the discovery document, so set it explicitly.
+
 **userInfoUrl**: (Optional) The endpoint to fetch user profile information. Not required if using `discoveryUrl`.
 
 **endSessionEndpoint**: (Optional) The OIDC RP-Initiated Logout endpoint. Not required if using `discoveryUrl` and the provider returns `end_session_endpoint`.
@@ -311,7 +314,7 @@ tokenEndpointAuth: {
 },
 ```
 
-The hook also runs for [pushed authorization requests](#pushed-authorization-requests), which authenticate the client the same way. To tell the two apart, read `endpointType`. It is `"token"` for token requests and `"pushed_authorization_request"` for a pushed request. A pushed request reports `grantType: "authorization_code"`, because it starts the authorization code flow. The hook also receives the discovered `issuer`, when there is one.
+The hook also runs for [pushed authorization requests](#pushed-authorization-requests) and for token revocation requests to `revocationUrl`, which authenticate the client the same way. To tell them apart, read `endpointType`. It is `"token"` for token requests, `"pushed_authorization_request"` for a pushed request, and `"revocation"` for a revocation request. A pushed request reports `grantType: "authorization_code"`, because it starts the authorization code flow. A revocation request has no grant and reports `grantType: "refresh_token"`. The hook also receives the discovered `issuer`, when there is one.
 
 **scopes**: (Optional) An array of scopes to request from the provider (e.g., `["openid", "email", "profile"]`).
 
@@ -448,7 +451,7 @@ The `okta` and `microsoftEntraId` helpers never pass the issuer to the getter, s
 * The discovery request follows a redirect only within that origin. If `discoveryUrl` redirects to another origin, discovery fails and Better Auth logs an error. Set `discoveryUrl` to the final URL.
 * The request for the provider's signing keys (`jwks_uri`) gets the headers when `jwks_uri` is on that origin. A `jwks_uri` on another origin gets no headers.
 
-**authorizationHeaders**: (Optional) Custom headers to include in requests to the token endpoint, both the authorization code exchange and token refresh, and in pushed authorization requests. A custom `getToken` replaces the default code exchange, so it must add these headers itself. Useful for providers that require special headers. `Authorization` is not allowed in any letter case, because that header belongs to client authentication. Initialization fails with an error naming the provider. To send a provider-specific `Authorization` header, use `tokenEndpointAuth` with `method: "custom"`.
+**authorizationHeaders**: (Optional) Custom headers to include in requests to the token endpoint, both the authorization code exchange and token refresh, in pushed authorization requests, and in token revocation requests to `revocationUrl`. A custom `getToken` replaces the default code exchange, so it must add these headers itself. Useful for providers that require special headers. `Authorization` is not allowed in any letter case, because that header belongs to client authentication. Initialization fails with an error naming the provider. To send a provider-specific `Authorization` header, use `tokenEndpointAuth` with `method: "custom"`.
 
 **overrideUserInfo**: (Optional) If true, the user's info in your database will be updated with the provider's info every time they sign in. Defaults to `false`.
 

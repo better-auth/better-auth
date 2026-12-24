@@ -13,6 +13,7 @@ import {
 	parseStringBoolean,
 	pushAuthorizationRequest,
 	refreshAccessToken,
+	revokeToken,
 	validateAuthorizationCode,
 	verifyProviderIdToken,
 } from "@better-auth/core/oauth2";
@@ -557,6 +558,7 @@ export const genericOAuth = <const ID extends string>(
 			};
 
 			const accountSubject = c.accountSubject;
+			const revocationUrl = c.revocationUrl;
 			const provider: OAuthProvider = {
 				id: c.providerId,
 				name: c.name ?? c.providerId,
@@ -777,6 +779,26 @@ export const genericOAuth = <const ID extends string>(
 					});
 					return applyDefaultAccessTokenExpiry(tokens, c.accessTokenExpiresIn);
 				},
+				revokeToken: revocationUrl
+					? (token, revokeOptions) =>
+							revokeToken({
+								token,
+								tokenTypeHint: revokeOptions?.tokenTypeHint,
+								revocationEndpoint: revocationUrl,
+								clientAuth: {
+									options: {
+										clientId: c.clientId,
+										clientSecret: c.clientSecret,
+									},
+									authentication: c.authentication,
+									tokenEndpointAuth,
+									tokenEndpoint: tokenUrl,
+									issuer,
+								},
+								headers: c.authorizationHeaders,
+								signal: revokeOptions?.signal,
+							})
+					: undefined,
 				disableImplicitSignUp: c.disableImplicitSignUp,
 				disableSignUp: c.disableSignUp,
 				options: {

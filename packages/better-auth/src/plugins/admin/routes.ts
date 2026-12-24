@@ -15,6 +15,7 @@ import {
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
+import { revokeUserAccountTokens } from "../../oauth2/revoke-account-tokens";
 import { getDate } from "../../utils/date";
 import {
 	assertPasswordNotTooLong,
@@ -1675,6 +1676,7 @@ export const removeUser = (opts: AdminOptions) =>
 				throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 
+			await revokeUserAccountTokens(ctx.context, ctx.body.userId);
 			await ctx.context.internalAdapter.deleteUser(ctx.body.userId);
 			const remaining = await ctx.context.internalAdapter.findUserById(
 				ctx.body.userId,

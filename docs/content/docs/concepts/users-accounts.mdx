@@ -649,3 +649,24 @@ export const auth = betterAuth({
     },
 });
 ```
+
+### Revoking Provider Tokens
+
+Deleting an account from your database does not end the access the user granted at the provider. Set `revokeTokensOnUnlink` to `true` to also revoke the stored access and refresh tokens at the provider.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+
+export const auth = betterAuth({
+    account: {
+        revokeTokensOnUnlink: true // [!code highlight]
+    },
+});
+```
+
+Better Auth then revokes the refresh token and the access token when a user unlinks an account, and for every linked account when a user is deleted through `deleteUser`, the admin plugin's `removeUser`, or the anonymous plugin's `deleteAnonymousUser`. This includes the anonymous user that the plugin deletes after it links to a new account.
+
+* Revocation works for Google and for [Generic OAuth](/docs/plugins/generic-oauth) providers with a `revocationUrl`. Accounts from other providers are deleted without it.
+* Each token has five seconds to be revoked. A failure is logged with the provider ID and the reason, and the account is still deleted.
+* Revocation runs before the `databaseHooks` delete hooks, so the tokens are already revoked if a hook then stops the deletion.
+* Revoking a Google token ends the user's whole grant, including scopes from earlier consents that Google combined into it.
