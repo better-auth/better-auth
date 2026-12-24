@@ -315,12 +315,16 @@ const isServerOnlyError = (e: unknown): boolean =>
  * The first stack frame in the project outside node_modules, so a config that
  * throws can point at the user's own line.
  */
-function findProjectFrame(error: unknown, cwd: string) {
+export function findProjectFrame(error: unknown, cwd: string) {
 	if (!(error instanceof Error)) return;
-	const prefix = `${cwd}${path.sep}`;
+	// jiti writes frames as `C:/app/auth.ts`, even when `cwd` is `c:\app`.
+	const root = cwd
+		.replace(/\\/g, "/")
+		.replace(/^[a-z]:/, (drive) => drive.toUpperCase());
+	const prefix = `${root}/`;
 	return error.stack
 		?.split("\n")
-		.map((line) => line.trim())
+		.map((line) => line.trim().replace(/\\/g, "/"))
 		.find(
 			(line) =>
 				line.startsWith("at ") &&
