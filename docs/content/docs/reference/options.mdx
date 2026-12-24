@@ -514,7 +514,7 @@ Encrypt OAuth tokens before storing them in the database. Default: `false`.
 
 ### `revokeTokensOnUnlink`
 
-Revoke the stored access and refresh tokens at the provider when a user unlinks an account, or when a user is deleted through an API endpoint. ID tokens are not revoked. This works for Google and for [Generic OAuth](/docs/plugins/generic-oauth) providers with a `revocationUrl`; accounts from other providers are deleted without revoking their tokens. A failed revocation is logged and does not stop the deletion. Default: `false`. See [Revoking Provider Tokens](/docs/concepts/users-accounts#revoking-provider-tokens).
+Revoke the stored access and refresh tokens at the provider when a user unlinks an account, or when a user is deleted through an API endpoint. This includes the anonymous user that the [anonymous plugin](/docs/plugins/anonymous) deletes after it links to a new account. ID tokens are not revoked. This works for Google and for [Generic OAuth](/docs/plugins/generic-oauth) providers with a `revocationUrl`; accounts from other providers are deleted without revoking their tokens. A failed revocation is logged and does not stop the deletion. Default: `false`. See [Revoking Provider Tokens](/docs/concepts/users-accounts#revoking-provider-tokens).
 
 ### `updateAccountOnSignIn`
 
