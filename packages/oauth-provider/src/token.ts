@@ -59,6 +59,7 @@ import {
 	decryptStoredClientSecret,
 	destructureCredentials,
 	extractClientCredentials,
+	findConsent,
 	getAuthEndpointUrl,
 	getClient,
 	getJwtPlugin,
@@ -1848,6 +1849,34 @@ async function handleAuthorizationCodeGrant(
 		verificationValue.query.claims,
 		getSupportedClaims(opts),
 	);
+
+	if (verificationValue.consentId) {
+		const consent = await findConsent(
+			ctx,
+			client.clientId,
+			verificationValue.userId,
+			verificationValue.referenceId,
+		);
+		if (
+			!consent ||
+			consent.id !== verificationValue.consentId ||
+			!verificationValue.consentUpdatedAt ||
+			normalizeTimestampValue(consent.updatedAt)?.toISOString() !==
+				verificationValue.consentUpdatedAt ||
+			!scopes.every((scope) => consent.scopes.includes(scope)) ||
+			authorizedResources?.some(
+				(resource) => !consent.resources?.includes(resource),
+			) ||
+			requestedUserInfoClaims.some(
+				(claim) => !consent.requestedUserInfoClaims?.includes(claim),
+			)
+		) {
+			throw new APIError("BAD_REQUEST", {
+				error_description: "consent no longer valid",
+				error: "invalid_grant",
+			});
+		}
+	}
 
 	const dpop = await checkDpopProofBeforeConsume(ctx, opts, {
 		client,
