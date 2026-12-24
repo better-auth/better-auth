@@ -286,6 +286,9 @@ const jitiOptions = (cwd: string): JitiOptions => {
 		},
 		extensions: [...SOURCE_EXTENSIONS],
 		alias: getVirtualModuleAliases(),
+		virtualModules: {
+			"server-only": {},
+		},
 	};
 };
 

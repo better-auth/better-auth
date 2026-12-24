@@ -533,7 +533,7 @@ describe("session", async () => {
 		}
 		const expiresAt = data.session.expiresAt;
 		expect(new Date(expiresAt).valueOf()).toBeLessThanOrEqual(
-			getDate(1000 * 60 * 60 * 24).valueOf(),
+			getDate(60 * 60 * 24, "sec").valueOf(),
 		);
 		const response = await client.getSession({
 			fetchOptions: {
@@ -547,7 +547,7 @@ describe("session", async () => {
 		// Check that the session wasn't update
 		expect(
 			new Date(response.data.session.expiresAt).valueOf(),
-		).toBeLessThanOrEqual(getDate(1000 * 60 * 60 * 24).valueOf());
+		).toBeLessThanOrEqual(getDate(60 * 60 * 24, "sec").valueOf());
 	});
 
 	it("should set cookies correctly on sign in after changing config", async () => {
