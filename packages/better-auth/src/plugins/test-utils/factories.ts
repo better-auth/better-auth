@@ -5,15 +5,13 @@ import type { User } from "../../types";
 export function createUserFactory(ctx: AuthContext) {
 	return (overrides: Partial<User> & Record<string, unknown> = {}): User => {
 		const generatedId = ctx.generateId({ model: "user" });
+		// `false` means the database assigns the id, so none is supplied here.
 		const id =
-			overrides.id ||
-			(generatedId === false
-				? generateRandomString(24, "a-z", "A-Z", "0-9")
-				: generatedId);
+			overrides.id || (generatedId === false ? undefined : generatedId);
 		const now = new Date();
 
 		return {
-			id,
+			...(id !== undefined ? { id } : {}),
 			email:
 				overrides.email ||
 				`test-${generateRandomString(8, "a-z", "0-9")}@example.com`,
@@ -32,9 +30,7 @@ export function createOrganizationFactory(ctx: AuthContext) {
 		const generatedId = ctx.generateId({ model: "organization" });
 		const id =
 			(overrides.id as string) ||
-			(generatedId === false
-				? generateRandomString(24, "a-z", "A-Z", "0-9")
-				: generatedId);
+			(generatedId === false ? undefined : generatedId);
 		const now = new Date();
 		const name = (overrides.name as string) || "Test Organization";
 		const slug =
@@ -42,7 +38,7 @@ export function createOrganizationFactory(ctx: AuthContext) {
 			`${name.toLowerCase().replace(/\s+/g, "-")}-${generateRandomString(4, "a-z", "0-9")}`;
 
 		return {
-			id,
+			...(id !== undefined ? { id } : {}),
 			name,
 			slug,
 			logo: overrides.logo ?? null,

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { emailOTP } from "../email-otp";
 import { organization } from "../organization";
@@ -368,6 +368,40 @@ describe("testUtils plugin", async () => {
 			// Cleanup
 			await test.deleteOrganization!(org.id as string);
 			await test.deleteUser(user.id);
+		});
+	});
+
+	describe("advanced.database.generateId: false", async () => {
+		const { auth } = await getTestInstance(
+			{
+				advanced: { database: { generateId: false } },
+				plugins: [testUtils(), organization()],
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		const test = ctx.test;
+
+		it("should not invent ids in factories", () => {
+			expect(ctx.generateId({ model: "user" })).toBe(false);
+			expect("id" in test.createUser()).toBe(false);
+			expect("id" in test.createOrganization!()).toBe(false);
+		});
+
+		it("should keep an explicit id override", () => {
+			expect(test.createUser({ id: "custom" }).id).toBe("custom");
+			expect(test.createOrganization!({ id: "custom" }).id).toBe("custom");
+		});
+
+		it("should not pass an id when adding a member", async () => {
+			const create = vi.spyOn(ctx.adapter, "create");
+			await test.addMember!({ userId: "u", organizationId: "o" }).catch(
+				() => {},
+			);
+			const call = create.mock.calls.find((c) => c[0].model === "member");
+			expect(call).toBeDefined();
+			expect("id" in call![0].data).toBe(false);
+			create.mockRestore();
 		});
 	});
 
