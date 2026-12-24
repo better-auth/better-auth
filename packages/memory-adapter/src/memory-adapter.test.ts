@@ -816,3 +816,39 @@ describe("memory adapter mixed AND/OR where clauses", () => {
 		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2", "4"]);
 	});
 });
+
+describe("string operators on unset fields", () => {
+	it.each([
+		["contains", "keep"],
+		["starts_with", "ke"],
+		["ends_with", "ep"],
+	] as const)(
+		"%s skips rows where the field is unset",
+		async (operator, value) => {
+			const { db, adapter } = setup();
+			await adapter.create({
+				model: "widget",
+				data: { id: "1", name: "alice", tag: "keep" },
+				forceAllowId: true,
+			});
+			await seedWidget(adapter, "2", "bob");
+			await adapter.create({
+				model: "widget",
+				data: { id: "3", name: "carol", tag: null },
+				forceAllowId: true,
+			});
+			expect(db.widget!.map((row) => row.tag)).toEqual([
+				"keep",
+				undefined,
+				null,
+			]);
+
+			const rows = await adapter.findMany<{ id: string }>({
+				model: "widget",
+				where: [{ field: "tag", operator, value }],
+			});
+
+			expect(rows.map((row) => row.id)).toEqual(["1"]);
+		},
+	);
+});
