@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSetCookieHeader } from "../../cookies";
+import { parseCookies, parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { multiSession } from ".";
 import { multiSessionClient } from "./client";
@@ -485,5 +485,59 @@ describe("multi-session", async () => {
 			fetchOptions: { headers: otherHeaders },
 		});
 		expect(otherAfter.data?.session.token).toBe(otherToken);
+	});
+});
+
+describe("multi-session sign-out with case-sensitive cookie names", () => {
+	it.each([
+		{
+			name: "a mixed-case cookiePrefix",
+			advanced: { cookiePrefix: "MyApp" },
+		},
+		{
+			name: "a __Host- session cookie name",
+			advanced: {
+				cookies: { session_token: { name: "__Host-session_token" } },
+			},
+		},
+	])("clears the device session cookies with $name", async ({ advanced }) => {
+		const { client, testUser } = await getTestInstance(
+			{ advanced, plugins: [multiSession({ maximumSessions: 1 })] },
+			{ clientOptions: { plugins: [multiSessionClient()] } },
+		);
+		const headers = new Headers();
+		// Removes expired cookies like a browser, matching names case-sensitively.
+		const onSuccess = ({ response }: { response: Response }) => {
+			const cookies = parseCookies(headers.get("cookie") || "");
+			const setCookies = parseSetCookieHeader(
+				response.headers.get("set-cookie") || "",
+			);
+			for (const [name, { value, "max-age": maxAge }] of setCookies) {
+				if (maxAge === 0) cookies.delete(name);
+				else cookies.set(name, value);
+			}
+			headers.set(
+				"cookie",
+				Array.from(
+					cookies,
+					([name, value]) => `${name}=${encodeURIComponent(value)}`,
+				).join("; "),
+			);
+		};
+		const signIn = () => client.signIn.email(testUser, { headers, onSuccess });
+
+		await signIn();
+		expect(headers.get("cookie")).toContain("_multi-");
+		await client.signOut({
+			fetchOptions: { headers, onSuccess },
+		});
+		expect(headers.get("cookie")).not.toContain("_multi-");
+
+		// A leftover cookie would take the only device session slot.
+		await signIn();
+		const sessions = await client.multiSession.listDeviceSessions({
+			fetchOptions: { headers },
+		});
+		expect(sessions.data).toHaveLength(1);
 	});
 });
