@@ -378,7 +378,7 @@ import { auth, polarClient } from "@/lib/auth";
 // For example, in a route handler
 export async function POST(request: Request) {
   const session = await auth.api.getSession({ headers: request.headers });
-  if (!session) return new Response("Unauthorized", { status: 401 });
+  if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   await ingestEvents(polarClient)({
     events: [
