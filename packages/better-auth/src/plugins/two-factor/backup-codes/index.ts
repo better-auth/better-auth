@@ -328,7 +328,8 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					},
 				},
 				async (ctx) => {
-					const { session, valid, beginAttempt } = await verifyTwoFactor(ctx);
+					const { session, valid, beginAttempt, consumeChallenge } =
+						await verifyTwoFactor(ctx);
 					const user = session.user as UserWithTwoFactor;
 					const isSignIn = !session.session;
 					const twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
@@ -385,23 +386,75 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 						opts,
 					);
 
-					const updated = await ctx.context.adapter.incrementOne({
-						model: twoFactorTable,
-						where: [
-							{
-								field: "id",
-								value: twoFactor.id,
+					if (isSignIn && !ctx.body.disableSession) {
+						// Consume the single-use 2FA challenge before spending the backup
+						// code so an expired or revoked challenge fails with
+						// INVALID_TWO_FACTOR_COOKIE without burning a code or resetting
+						// lockout failures.
+						await consumeChallenge(ctx);
+					}
+
+					const maxCasAttempts = 3;
+					let currentTwoFactor: TwoFactorTable = twoFactor;
+					let nextBackupCodes = updatedBackupCodes;
+					let updated: unknown = null;
+
+					for (let casAttempt = 0; casAttempt < maxCasAttempts; casAttempt++) {
+						updated = await ctx.context.adapter.incrementOne({
+							model: twoFactorTable,
+							where: [
+								{
+									field: "id",
+									value: currentTwoFactor.id,
+								},
+								{
+									field: "backupCodes",
+									value: currentTwoFactor.backupCodes,
+								},
+							],
+							increment: {},
+							set: {
+								backupCodes: nextBackupCodes,
 							},
+						});
+						if (updated || casAttempt + 1 >= maxCasAttempts) {
+							break;
+						}
+						// Another concurrent backup-code write landed after our initial
+						// read. Re-read the row and retry only if the submitted code is
+						// still present so distinct concurrent backup codes do not fail
+						// with CONFLICT after the sign-in challenge has been consumed.
+						const freshTwoFactor =
+							await ctx.context.adapter.findOne<TwoFactorTable>({
+								model: twoFactorTable,
+								where: [
+									{
+										field: "id",
+										value: currentTwoFactor.id,
+									},
+								],
+							});
+						if (!freshTwoFactor) {
+							break;
+						}
+						const revalidated = await verifyBackupCode(
 							{
-								field: "backupCodes",
-								value: twoFactor.backupCodes,
+								backupCodes: freshTwoFactor.backupCodes,
+								code: ctx.body.code,
 							},
-						],
-						increment: {},
-						set: {
-							backupCodes: updatedBackupCodes,
-						},
-					});
+							ctx.context.secretConfig,
+							opts,
+						);
+						if (!revalidated.status || !revalidated.updated) {
+							break;
+						}
+						currentTwoFactor = freshTwoFactor;
+						nextBackupCodes = await encodeBackupCodes(
+							revalidated.updated,
+							ctx.context.secretConfig,
+							opts,
+						);
+					}
 					if (!updated) {
 						throw APIError.fromStatus("CONFLICT", {
 							message: "Failed to verify backup code. Please try again.",
@@ -409,7 +462,7 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					}
 
 					if (isSignIn) {
-						await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
+						await resetTwoFactorFailures(ctx, twoFactorTable, currentTwoFactor);
 					}
 					if (!ctx.body.disableSession) {
 						return valid(ctx);
