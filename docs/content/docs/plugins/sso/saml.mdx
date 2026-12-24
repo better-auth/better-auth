@@ -116,6 +116,30 @@ samlConfig: {
 
 The generated SP metadata has no signing certificate. Give the IdP the certificate that matches the signing key, or supply your own `spMetadata.metadata` with a signing `KeyDescriptor`.
 
+### AuthnRequest options
+
+`authnRequest` shapes the AuthnRequest that an SP-initiated sign-in sends. Without it, the request carries a `<NameIDPolicy>` with `identifierFormat` and no `<RequestedAuthnContext>`.
+
+* `nameIDPolicy: false` leaves out `<NameIDPolicy>`, for IdPs that pick the NameID format themselves and reject a request that names one. The default is `true`.
+* `requestedAuthnContext` asks for an authentication context, such as an assurance level. Each entry in `authnContextClassRefs` becomes an `<AuthnContextClassRef>`, in order. `comparison` is one of `exact`, `minimum`, `maximum`, or `better`; when omitted, the IdP applies `exact`.
+* `forceAuthn: true` sends `ForceAuthn="true"` on every request to this provider, so the IdP authenticates the user again instead of reusing its own session. To ask for it on a single sign-in, pass `forceAuthn: true` to `signIn.sso`.
+
+```ts
+samlConfig: {
+    authnRequest: {
+        nameIDPolicy: false,
+        requestedAuthnContext: {
+            comparison: "minimum",
+            authnContextClassRefs: [
+                "https://data.gov.dk/concept/core/nsis/loa/Substantial",
+            ],
+        },
+    },
+}
+```
+
+The IdP decides whether it honors the requested context. Better Auth does not check the authentication context of the response against it.
+
 ### Encrypted assertions
 
 Encrypting assertions stops anyone who sees the response on its way through the browser from reading the user's attributes. To decrypt encrypted assertions, set `idpMetadata.isAssertionEncrypted: true` and pass the decryption key in `spMetadata.encPrivateKey`, with `encPrivateKeyPass` when the key is encrypted. The default is `false`. The generated SP metadata has no encryption certificate. Either give the IdP the certificate that matches `encPrivateKey` directly, or supply your own `spMetadata.metadata` with an encryption `KeyDescriptor`.
