@@ -95,6 +95,119 @@ type RequiredPassKeyOptions = WithRequired<PasskeyOptions, "advanced"> & {
 	advanced: Required<PasskeyOptions["advanced"]>;
 };
 
+/**
+ * Server-side category for a failed passkey ceremony. The public error body
+ * stays generic, and this category is carried on the error `cause`, which
+ * better-call keeps off the wire. Raw verifier messages quote the submitted
+ * challenge and origin, so they are classified here and never copied into
+ * the cause.
+ */
+type PasskeyFailureReason =
+	| "challenge_mismatch"
+	| "origin_mismatch"
+	| "rp_id_mismatch"
+	| "verification_failed"
+	| "undecodable_response"
+	| "user_verification_failed"
+	| "verification_rejected"
+	| "post_verification_failure"
+	| "server_failure";
+
+/**
+ * The sanitized cause logged and carried on the thrown error. The raw error
+ * is never logged or attached, since verifier messages quote the submitted
+ * challenge and origin and storage errors can quote credential details.
+ * Operators still get the category plus, when the original error has them, a
+ * safe error name, a safe machine code, and the original stack frames with
+ * the complete message removed, which is enough to find the failing
+ * operation.
+ */
+const passkeyFailureCause = (
+	reason: PasskeyFailureReason,
+	original?: unknown,
+) => {
+	const cause = Object.assign(
+		new Error(`Passkey verification failed (${reason})`),
+		{
+			name: "PasskeyVerificationError",
+			code: reason,
+		} as {
+			name: string;
+			code: PasskeyFailureReason;
+			errorName?: string;
+			originalCode?: string;
+		},
+	);
+	if (original instanceof Error) {
+		if (/^[A-Z][A-Za-z0-9]{0,63}$/.test(original.name)) {
+			cause.errorName = original.name;
+		}
+		const originalCode = (original as { code?: unknown }).code;
+		if (
+			typeof originalCode === "string" &&
+			/^[A-Z][A-Z0-9_]{1,63}$/.test(originalCode)
+		) {
+			cause.originalCode = originalCode;
+		}
+		// Remove the complete original message before keeping frames. A
+		// multiline message can contain a line that looks like a stack frame,
+		// so filtering frame-shaped lines from the whole stack would copy
+		// quoted submitted values into the sanitized cause. When the stack
+		// does not start with the exact name and message, drop it entirely.
+		const messagePrefix = `${original.name}: ${original.message}`;
+		const frames = original.stack?.startsWith(messagePrefix)
+			? original.stack
+					.slice(messagePrefix.length)
+					.split("\n")
+					.filter((line) =>
+						/^\s+at\s+.*(?:\(.+:\d+:\d+\)|:\d+:\d+|\(native\))$/.test(line),
+					)
+			: undefined;
+		if (frames && frames.length > 0) {
+			cause.stack = `${cause.name}: ${cause.message}\n${frames.join("\n")}`;
+		}
+	}
+	return cause;
+};
+
+const classifyVerificationError = (error: unknown): PasskeyFailureReason => {
+	const name = error instanceof Error ? error.name : "";
+	const message = error instanceof Error ? error.message : "";
+	if (name === "UnexpectedRPIDHash" || message === "Unexpected RP ID hash") {
+		return "rp_id_mismatch";
+	}
+	if (
+		/^Unexpected (registration|authentication) response challenge\b/.test(
+			message,
+		) ||
+		message.startsWith("Custom challenge verifier returned false")
+	) {
+		return "challenge_mismatch";
+	}
+	if (
+		/^Unexpected (registration|authentication) response origin\b/.test(message)
+	) {
+		return "origin_mismatch";
+	}
+	if (
+		/user verification|user was not present|user not present/i.test(message)
+	) {
+		return "user_verification_failed";
+	}
+	// Only verifier response decoding counts here. Credential and config
+	// preparation happens outside the verifier catch, so a server-side
+	// TypeError there is never labelled an undecodable client response.
+	if (
+		error instanceof SyntaxError ||
+		/decode|CBOR|base64|clientDataJSON|attestation object|authenticator data/i.test(
+			message,
+		)
+	) {
+		return "undecodable_response";
+	}
+	return "verification_rejected";
+};
+
 const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
 	ctx.context.logger.error(PASSKEY_ERROR_CODES.ORIGIN_NOT_CONFIGURED.message);
 	return APIError.from(
@@ -679,6 +792,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
+					{ cause: passkeyFailureCause("origin_mismatch") },
 				);
 			}
 			const webAuthnCookie = ctx.context.createAuthCookie(
@@ -742,35 +856,52 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				);
 			}
 
+			let failureReason: PasskeyFailureReason = "server_failure";
 			try {
 				const verifyBaseURL =
 					typeof ctx.context.options.baseURL === "string"
 						? ctx.context.options.baseURL
 						: undefined;
+				// Config preparation stays outside the verifier catch, so a
+				// server-side failure here is not labelled a client response error.
+				const expectedRPID = getRpID(options, verifyBaseURL);
+				const supportedAlgorithmIDs = options.registration
+					?.supportedAlgorithmIDs && [
+					...options.registration.supportedAlgorithmIDs,
+				];
 				// The verifier throws on a rejected response (origin, user verification),
 				// which is a client error, not a server failure.
-				const verification = await verifyRegistrationResponse({
-					supportedAlgorithmIDs: options.registration
-						?.supportedAlgorithmIDs && [
-						...options.registration.supportedAlgorithmIDs,
-					],
-					response: resp,
-					expectedChallenge,
-					expectedOrigin,
-					expectedRPID: getRpID(options, verifyBaseURL),
-					requireUserVerification:
-						options.authenticatorSelection?.userVerification === "required",
-				}).catch((e) => {
-					ctx.context.logger.error("Failed to verify registration", e);
-					return null;
-				});
+				let verification: Awaited<
+					ReturnType<typeof verifyRegistrationResponse>
+				>;
+				try {
+					verification = await verifyRegistrationResponse({
+						supportedAlgorithmIDs,
+						response: resp,
+						expectedChallenge,
+						expectedOrigin,
+						expectedRPID,
+						requireUserVerification:
+							options.authenticatorSelection?.userVerification === "required",
+					});
+				} catch (e) {
+					const cause = passkeyFailureCause(classifyVerificationError(e), e);
+					ctx.context.logger.error("Failed to verify registration", cause);
+					throw APIError.from(
+						"BAD_REQUEST",
+						PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
+						{ cause },
+					);
+				}
 				const registrationInfo = verification?.registrationInfo;
 				if (!verification?.verified || !registrationInfo) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
+						{ cause: passkeyFailureCause("verification_failed") },
 					);
 				}
+				failureReason = "post_verification_failure";
 				const { aaguid, credentialDeviceType, credentialBackedUp, credential } =
 					registrationInfo;
 				const persistRegistration = async () => {
@@ -887,10 +1018,12 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				});
 			} catch (e) {
 				if (isAPIError(e)) throw e;
-				ctx.context.logger.error("Failed to verify registration", e);
+				const cause = passkeyFailureCause(failureReason, e);
+				ctx.context.logger.error("Failed to verify registration", cause);
 				throw APIError.from(
 					"INTERNAL_SERVER_ERROR",
 					PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
+					{ cause },
 				);
 			}
 		},
@@ -953,6 +1086,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+					{ cause: passkeyFailureCause("origin_mismatch") },
 				);
 			}
 			const webAuthnCookie = ctx.context.createAuthCookie(
@@ -1003,33 +1137,54 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 					PASSKEY_ERROR_CODES.PASSKEY_NOT_FOUND,
 				);
 			}
+			let failureReason: PasskeyFailureReason = "server_failure";
 			try {
 				const authBaseURL =
 					typeof ctx.context.options.baseURL === "string"
 						? ctx.context.options.baseURL
 						: undefined;
-				const verification = await verifyAuthenticationResponse({
-					response: resp as AuthenticationResponseJSON,
-					expectedChallenge,
-					expectedOrigin,
-					expectedRPID: getRpID(options, authBaseURL),
-					credential: {
-						id: passkey.credentialID,
-						publicKey: base64.decode(passkey.publicKey),
-						counter: passkey.counter,
-						transports: passkey.transports?.split(
-							",",
-						) as AuthenticatorTransportFuture[],
-					},
-					requireUserVerification:
-						options.authenticatorSelection?.userVerification === "required",
-				});
+				// Credential and config preparation stays outside the verifier
+				// catch, so a corrupt stored key or bad config is a server
+				// failure, not an undecodable client response.
+				const expectedRPID = getRpID(options, authBaseURL);
+				const credential = {
+					id: passkey.credentialID,
+					publicKey: base64.decode(passkey.publicKey),
+					counter: passkey.counter,
+					transports: passkey.transports?.split(
+						",",
+					) as AuthenticatorTransportFuture[],
+				};
+				let verification: Awaited<
+					ReturnType<typeof verifyAuthenticationResponse>
+				>;
+				try {
+					verification = await verifyAuthenticationResponse({
+						response: resp as AuthenticationResponseJSON,
+						expectedChallenge,
+						expectedOrigin,
+						expectedRPID,
+						credential,
+						requireUserVerification:
+							options.authenticatorSelection?.userVerification === "required",
+					});
+				} catch (e) {
+					const cause = passkeyFailureCause(classifyVerificationError(e), e);
+					ctx.context.logger.error("Failed to verify authentication", cause);
+					throw APIError.from(
+						"BAD_REQUEST",
+						PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+						{ cause },
+					);
+				}
 				const { verified } = verification;
 				if (!verified)
 					throw APIError.from(
 						"UNAUTHORIZED",
 						PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+						{ cause: passkeyFailureCause("verification_failed") },
 					);
+				failureReason = "post_verification_failure";
 
 				if (options.authentication?.afterVerification) {
 					await options.authentication.afterVerification({
@@ -1084,10 +1239,12 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 				);
 			} catch (e) {
 				if (isAPIError(e)) throw e;
-				ctx.context.logger.error("Failed to verify authentication", e);
+				const cause = passkeyFailureCause(failureReason, e);
+				ctx.context.logger.error("Failed to verify authentication", cause);
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+					{ cause },
 				);
 			}
 		},
