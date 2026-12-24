@@ -1,4 +1,5 @@
 import { APIError } from "better-auth/api";
+import { applySetCookies } from "better-auth/cookies";
 import { jwt } from "better-auth/plugins/jwt";
 import { organization } from "better-auth/plugins/organization";
 import { getTestInstance } from "better-auth/test";
@@ -157,6 +158,198 @@ describe("post-login organization selection", () => {
 		expect(redirect.pathname).toBe("/select-organization");
 		expect(redirect.searchParams.get("code")).toBeNull();
 		expect(redirect.searchParams.get(postLoginClearedParam)).toBeNull();
+	});
+});
+
+describe("post-login gates on a sign-in that resumes authorization", () => {
+	function signInRequest(
+		loginPage: URL,
+		body: { email: string; password: string },
+		cookie = "",
+	) {
+		return new Request(`${baseURL}/api/auth/sign-in/email`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				origin: baseURL,
+				cookie,
+			},
+			body: JSON.stringify({
+				...body,
+				oauth_query: loginPage.search.slice(1),
+			}),
+		});
+	}
+
+	it("reads the signed-in session's organizations to choose the selection page", async () => {
+		const { auth, testUser, authorize } = await createPostLoginTestInstance();
+		const loginPage = await authorize(new Headers());
+		expect(loginPage.pathname).toBe("/login");
+
+		const response = await auth.handler(
+			signInRequest(loginPage, {
+				email: testUser.email,
+				password: testUser.password,
+			}),
+		);
+		expect(response.status).toBe(200);
+		const { url } = await response.json();
+
+		expect(new URL(url, baseURL).pathname).toBe("/select-organization");
+	});
+
+	async function signInWhileSignedIn(options: {
+		cookieCache: boolean;
+		appCookies?: string;
+		rememberMe?: boolean;
+	}) {
+		const seen: { gate: string; sessionId: string; headers: Headers }[] = [];
+		const { auth, testUser } = await getTestInstance({
+			baseURL,
+			session: { cookieCache: { enabled: options.cookieCache } },
+			plugins: [
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					signup: {
+						page: "/sign-up",
+						shouldRedirect: ({ session, headers }) => {
+							seen.push({ gate: "signup", sessionId: session.id, headers });
+							return false;
+						},
+					},
+					postLogin: {
+						page: "/select-organization",
+						shouldRedirect: ({ session, headers }) => {
+							seen.push({
+								gate: "postLogin",
+								sessionId: session.id,
+								headers,
+							});
+							return false;
+						},
+						consentReferenceId: () => undefined,
+					},
+				}),
+			],
+		});
+		const previousSignIn = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: options.rememberMe ?? true,
+			},
+			asResponse: true,
+		});
+		const previousCookies = new Headers();
+		applySetCookies(previousCookies, previousSignIn.headers.getSetCookie());
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers: previousCookies,
+			body: { redirect_uris: [redirectURI] },
+		});
+		const nextUser = await auth.api.signUpEmail({
+			body: {
+				email: "next-user@test.com",
+				password: "password1234",
+				name: "Next User",
+			},
+		});
+		const query = new URLSearchParams({
+			client_id: oauthClient.client_id,
+			redirect_uri: redirectURI,
+			response_type: "code",
+			scope: "openid",
+			state: "resume",
+			code_challenge: "a".repeat(43),
+			code_challenge_method: "S256",
+		});
+		const login = await auth.handler(
+			new Request(`${baseURL}/api/auth/oauth2/authorize?${query}`),
+		);
+		const loginPage = new URL(login.headers.get("location") ?? "", baseURL);
+		expect(loginPage.pathname).toBe("/login");
+
+		const cookie = [previousCookies.get("cookie"), options.appCookies]
+			.filter(Boolean)
+			.join("; ");
+		const response = await auth.handler(
+			signInRequest(
+				loginPage,
+				{ email: "next-user@test.com", password: "password1234" },
+				cookie,
+			),
+		);
+		expect(response.status).toBe(200);
+
+		return { auth, seen, nextUser, response, cookie };
+	}
+
+	it.for([{ cookieCache: false }, { cookieCache: true }])(
+		"gives the gates headers of the session that just signed in (cookie cache $cookieCache)",
+		async ({ cookieCache }) => {
+			const { auth, seen, nextUser } = await signInWhileSignedIn({
+				cookieCache,
+			});
+
+			const gates = await Promise.all(
+				seen.map(async ({ gate, sessionId, headers }) => {
+					const fromHeaders = await auth.api.getSession({ headers });
+					return {
+						gate,
+						userId: fromHeaders?.user.id,
+						sameSession: fromHeaders?.session.id === sessionId,
+					};
+				}),
+			);
+
+			expect(gates).toEqual([
+				{ gate: "signup", userId: nextUser.user.id, sameSession: true },
+				{ gate: "postLogin", userId: nextUser.user.id, sameSession: true },
+			]);
+		},
+	);
+
+	it("keeps the request's other cookies as sent and replaces only the cookies the sign-in sets", async () => {
+		const appCookies = [
+			"app_pref=a/b+c=",
+			'legacy={"x":1,"y":2}',
+			"spaced=hello world",
+		];
+		const { seen, response } = await signInWhileSignedIn({
+			cookieCache: false,
+			appCookies: appCookies.join("; "),
+		});
+		const sessionCookie = response.headers
+			.getSetCookie()
+			.find((line) => line.startsWith("better-auth.session_token="))
+			?.split(";")[0];
+		const gateCookies = seen
+			.find(({ gate }) => gate === "postLogin")
+			?.headers.get("cookie")
+			?.split("; ");
+
+		expect(sessionCookie).toBeDefined();
+		expect(gateCookies).toContain(sessionCookie);
+		expect(
+			gateCookies?.filter((pair) => !pair.startsWith("better-auth.")),
+		).toEqual(appCookies);
+	});
+
+	it("leaves out the cookies the sign-in expires", async () => {
+		const { seen, cookie } = await signInWhileSignedIn({
+			cookieCache: false,
+			rememberMe: false,
+		});
+		const gateCookieNames = seen
+			.find(({ gate }) => gate === "postLogin")
+			?.headers.get("cookie")
+			?.split("; ")
+			.map((pair) => pair.split("=")[0]);
+
+		expect(cookie).toContain("better-auth.dont_remember=");
+		expect(gateCookieNames).toContain("better-auth.session_token");
+		expect(gateCookieNames).not.toContain("better-auth.dont_remember");
 	});
 });
 
