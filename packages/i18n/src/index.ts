@@ -23,7 +23,7 @@ declare module "@better-auth/core" {
 }
 
 /**
- * Parse Accept-Language header and return locales sorted by quality
+ * Parse Accept-Language header and return locale tags sorted by quality
  */
 function parseAcceptLanguage(header: string | null): string[] {
 	if (!header) return [];
@@ -32,13 +32,35 @@ function parseAcceptLanguage(header: string | null): string[] {
 		.map((part) => {
 			const [localeStr, quality = "q=1"] = part.trim().split(";");
 			const q = Number.parseFloat(quality.replace("q=", ""));
-			// Get base locale (e.g., "en" from "en-US")
-			const locale = localeStr?.trim().split("-")[0] ?? "";
-			return { locale, q };
+			return { locale: localeStr?.trim() ?? "", q };
 		})
 		.filter((item) => item.locale.length > 0)
 		.sort((a, b) => b.q - a.q)
 		.map((item) => item.locale);
+}
+
+/**
+ * Match the preferred language tags against the available locales, trying the
+ * full tag first and then each parent tag (e.g. "zh-Hant-HK", "zh-Hant", "zh").
+ */
+function matchLocale(
+	preferred: string[],
+	availableLocales: string[],
+): string | null {
+	const available = new Map(
+		availableLocales.map((locale) => [locale.toLowerCase(), locale]),
+	);
+	for (const tag of preferred) {
+		let candidate = tag.toLowerCase();
+		while (candidate) {
+			const match = available.get(candidate);
+			if (match) return match;
+			const separator = candidate.lastIndexOf("-");
+			if (separator === -1) break;
+			candidate = candidate.slice(0, separator);
+		}
+	}
+	return null;
 }
 
 /**
@@ -101,7 +123,9 @@ export const i18n = <Locales extends string[]>(
 				case "header": {
 					const acceptLang = ctx.headers?.get("Accept-Language") ?? null;
 					const preferred = parseAcceptLanguage(acceptLang);
-					locale = preferred.find((l) => availableLocales.includes(l)) ?? null;
+					locale = matchLocale(preferred, availableLocales) as
+						| Locales[number]
+						| null;
 					break;
 				}
 
