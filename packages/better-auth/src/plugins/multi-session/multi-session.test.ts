@@ -1123,6 +1123,11 @@ describe("multi-session leftover impersonation cookie", async () => {
 			impersonatedBy: "admin-id",
 		});
 
+		const listed = await client.multiSession.listDeviceSessions({
+			fetchOptions: { headers },
+		});
+		expect(listed.data).toEqual([]);
+
 		let setCookie = "";
 		const fresh = await client.signUp.email(
 			{
