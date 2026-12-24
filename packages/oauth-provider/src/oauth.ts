@@ -760,6 +760,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							? removePromptFromQuery(query, "login")
 							: query;
 						if (
+							signedInSinceRequest ||
 							isSessionFreshForSignedQuery(
 								session.session.createdAt,
 								signedQueryIssuedAt,

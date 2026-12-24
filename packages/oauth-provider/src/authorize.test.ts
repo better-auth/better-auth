@@ -542,7 +542,7 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 		vi.useRealTimers();
 	});
 
-	async function authorize() {
+	async function authorize(interaction = "prompt=login") {
 		if (!oauthClient?.client_id) throw new Error("beforeAll not run properly");
 		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
 		url.searchParams.set("client_id", oauthClient.client_id);
@@ -552,7 +552,9 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 		url.searchParams.set("state", "123");
 		url.searchParams.set("code_challenge", generateRandomString(43));
 		url.searchParams.set("code_challenge_method", "S256");
-		url.searchParams.set("prompt", "login");
+		for (const [key, value] of new URLSearchParams(interaction)) {
+			url.searchParams.set(key, value);
+		}
 
 		let location = "";
 		let setCookie = "";
@@ -574,31 +576,34 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 		expect(location.searchParams.has("code")).toBe(false);
 	});
 
-	it("resumes after a sign-in whose stored time is rounded down to the second of the request", async () => {
-		const second = Math.ceil(Date.now() / 1000) * 1000 + 1000;
-		vi.useFakeTimers({ toFake: ["Date"] });
-		vi.setSystemTime(second + 100);
-		const { location: login } = await authorize();
-		expect(login.pathname).toBe("/login");
+	it.each(["prompt=login", "prompt=login&max_age=0"])(
+		"resumes %s after a sign-in whose stored time is rounded down to the second of the request",
+		async (interaction) => {
+			const second = Math.ceil(Date.now() / 1000) * 1000 + 1000;
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(second + 100);
+			const { location: login } = await authorize(interaction);
+			expect(login.pathname).toBe("/login");
 
-		vi.setSystemTime(second + 400);
-		const signIn = await client.$fetch<{ redirect: boolean; url: string }>(
-			"/sign-in/email",
-			{
-				method: "POST",
-				headers,
-				body: {
-					email: testUser.email,
-					password: testUser.password,
-					oauth_query: login.search.slice(1),
+			vi.setSystemTime(second + 400);
+			const signIn = await client.$fetch<{ redirect: boolean; url: string }>(
+				"/sign-in/email",
+				{
+					method: "POST",
+					headers,
+					body: {
+						email: testUser.email,
+						password: testUser.password,
+						oauth_query: login.search.slice(1),
+					},
 				},
-			},
-		);
-		expect(signIn.data?.redirect).toBe(true);
-		const callback = new URL(signIn.data?.url ?? "", authServerBaseUrl);
-		expect(callback.origin + callback.pathname).toBe(redirectUri);
-		expect(callback.searchParams.get("code")).toBeTruthy();
-	});
+			);
+			expect(signIn.data?.redirect).toBe(true);
+			const callback = new URL(signIn.data?.url ?? "", authServerBaseUrl);
+			expect(callback.origin + callback.pathname).toBe(redirectUri);
+			expect(callback.searchParams.get("code")).toBeTruthy();
+		},
+	);
 });
 
 describe("oauth authorize - max_age (OIDC Core 1.0 §3.1.2.1)", async () => {
