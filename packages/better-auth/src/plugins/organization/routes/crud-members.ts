@@ -6,6 +6,7 @@ import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db/to-zod";
+import { normalizeFilterValue } from "../../../utils/filter";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
@@ -1030,7 +1031,13 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 					? {
 							field: ctx.query?.filterField,
 							operator: ctx.query.filterOperator,
-							value: ctx.query.filterValue,
+							value:
+								ctx.query.filterValue === undefined
+									? undefined
+									: normalizeFilterValue(
+											ctx.query.filterOperator,
+											ctx.query.filterValue,
+										),
 						}
 					: undefined,
 			});
