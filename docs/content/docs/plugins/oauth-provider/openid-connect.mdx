@@ -85,6 +85,8 @@ Every 401 from UserInfo carries a `WWW-Authenticate` challenge that tells the cl
 
 `algs` lists the proof algorithms from `dpop.signingAlgorithms`. UserInfo validates the access token before it checks the DPoP proof, so an invalid, expired, or revoked token gets `invalid_token` whatever the proof contains. For a valid DPoP-bound token, the error is `invalid_dpop_proof` when the proof is missing or fails verification, for example when its `htu`, `htm`, or key does not match. Every other failure gets `invalid_token`, including a DPoP-bound token sent with the `Bearer` scheme. An `auth.api.oauth2UserInfo` call has no HTTP request to check a proof against, so a DPoP-bound token fails with `invalid_token`, and the thrown error carries the same challenge in its `headers`.
 
+With [`dpop: false`](/docs/plugins/oauth-provider/tokens#turn-dpop-off), a request without a token gets `Bearer` alone, and only a token that is already DPoP-bound gets a `DPoP` challenge.
+
 ```ts
 const response = await fetch("https://auth.example.com/api/auth/oauth2/userinfo", {
   headers: { Authorization: `Bearer ${accessToken}` },

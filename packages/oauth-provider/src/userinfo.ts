@@ -9,7 +9,12 @@ import {
 	parseAccessTokenAuthorization,
 } from "better-auth/oauth2";
 import type { User } from "better-auth/types";
-import { getDpopProofJwt, getEndpointUrl, withExposedHeaders } from "./dpop";
+import {
+	getDpopProofJwt,
+	getDpopProofSettings,
+	getEndpointUrl,
+	withExposedHeaders,
+} from "./dpop";
 import {
 	collectExtensionUserInfoClaims,
 	hasUserInfoClaimExtension,
@@ -148,7 +153,11 @@ function dpopUnauthorized(
 	return unauthorized(
 		ctx,
 		{ error, error_description: description },
-		buildDpopChallengeValue(error, description, opts.dpop?.signingAlgorithms),
+		buildDpopChallengeValue(
+			error,
+			description,
+			getDpopProofSettings(opts)?.signingAlgorithms,
+		),
 	);
 }
 
@@ -158,7 +167,8 @@ function dpopUnauthorized(
  * Every 401 carries a challenge (RFC 7235 §3.1): `DPoP` with the accepted
  * proof algorithms (RFC 9449 §7.1) when the token is DPoP-bound or the request
  * used the DPoP scheme, otherwise `Bearer` (RFC 6750 §3). A request without a
- * token is offered both schemes.
+ * token is offered both schemes. With `dpop: false`, only a DPoP-bound token
+ * still gets a `DPoP` challenge.
  */
 export async function userInfoEndpoint(
 	ctx: GenericEndpointContext,
@@ -171,11 +181,14 @@ export async function userInfoEndpoint(
 		getUserInfoAccessToken(ctx);
 	if (!accessTokenAuthorization?.token) {
 		// RFC 6750 §3.1: a request without credentials gets no error code.
-		const algorithms = opts.dpop?.signingAlgorithms ?? DPOP_SIGNING_ALGORITHMS;
+		const algorithms =
+			getDpopProofSettings(opts)?.signingAlgorithms ?? DPOP_SIGNING_ALGORITHMS;
 		throw unauthorized(
 			ctx,
 			{ error_description: "access token not found", error: "invalid_request" },
-			`Bearer, DPoP algs="${algorithms.join(" ")}"`,
+			opts.dpop === false
+				? "Bearer"
+				: `Bearer, DPoP algs="${algorithms.join(" ")}"`,
 		);
 	}
 	const usesDpopScheme = accessTokenAuthorization.scheme === "DPoP";
@@ -193,7 +206,7 @@ export async function userInfoEndpoint(
 				| undefined;
 			const code = body?.error ?? "invalid_token";
 			const description = body?.error_description ?? error.message;
-			if (usesDpopScheme) {
+			if (usesDpopScheme && opts.dpop !== false) {
 				throw dpopUnauthorized(ctx, opts, code, description);
 			}
 			throw unauthorized(
@@ -219,6 +232,7 @@ export async function userInfoEndpoint(
 		);
 	}
 
+	const proofSettings = getDpopProofSettings(opts);
 	try {
 		await enforceDpopBinding({
 			payload: jwt,
@@ -226,14 +240,21 @@ export async function userInfoEndpoint(
 			proofJwt: getDpopProofJwt(ctx),
 			method: ctx.request?.method ?? "GET",
 			url: getEndpointUrl(ctx, "/oauth2/userinfo"),
-			proofMaxAgeSeconds: opts.dpop?.proofMaxAgeSeconds,
-			signingAlgorithms: opts.dpop?.signingAlgorithms,
+			proofMaxAgeSeconds: proofSettings?.proofMaxAgeSeconds,
+			signingAlgorithms: proofSettings?.signingAlgorithms,
 			replayStore: createDpopReplayStore(ctx.context),
 		});
 	} catch (error) {
 		// Every binding failure means the token is DPoP-bound or the request
 		// used the DPoP scheme, so it is challenged with DPoP.
 		if (isDpopBindingError(error)) {
+			if (opts.dpop === false && !getDpopJktFromPayload(jwt)) {
+				throw unauthorized(
+					ctx,
+					{ error: error.code, error_description: error.message },
+					`Bearer error="${error.code}", error_description="${error.message}"`,
+				);
+			}
 			throw dpopUnauthorized(ctx, opts, error.code, error.message);
 		}
 		throw error;

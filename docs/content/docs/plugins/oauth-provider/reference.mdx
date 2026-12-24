@@ -259,9 +259,9 @@ Custom refresh token encoding sent to clients.
 
 Issues opaque access tokens and HS256 ID tokens. Defaults to `false`. See [Without the JWT plugin](/docs/plugins/oauth-provider/tokens#without-the-jwt-plugin).
 
-`dpop` <span className="opacity-70">`{ proofMaxAgeSeconds?, signingAlgorithms? }`</span>
+`dpop` <span className="opacity-70">`false | { proofMaxAgeSeconds?, signingAlgorithms? }`</span>
 
-DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, and `signingAlgorithms` to `["EdDSA", "ES256", "ES512", "PS256", "RS256"]`. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
+DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, and `signingAlgorithms` to `["EdDSA", "ES256", "ES512", "PS256", "RS256"]`. Set `false` to [turn DPoP off](/docs/plugins/oauth-provider/tokens#turn-dpop-off). See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
 
 `requestUriResolver` <span className="opacity-70">`(input) => Promise<Record<string, string> | null>`</span>
 

@@ -110,10 +110,12 @@ const buildResourceServerMetadata = (
 		resource,
 		authorization_servers: [getIssuer(ctx, providerOptions)],
 		bearer_methods_supported: ["header"],
-		dpop_signing_alg_values_supported: [
-			...(providerOptions.dpop?.signingAlgorithms ?? DPOP_SIGNING_ALGORITHMS),
-		],
 	};
+	if (providerOptions.dpop !== false) {
+		metadata.dpop_signing_alg_values_supported = [
+			...(providerOptions.dpop?.signingAlgorithms ?? DPOP_SIGNING_ALGORITHMS),
+		];
+	}
 	if (dpopBoundAccessTokensRequired) {
 		metadata.dpop_bound_access_tokens_required = true;
 	}
