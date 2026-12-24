@@ -3,9 +3,11 @@ import type { Account } from "@better-auth/core/db";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { OAuth2Tokens, OAuthProvider } from "@better-auth/core/oauth2";
 import { createHash } from "@better-auth/utils/hash";
+import { generateRandomString } from "../crypto";
 import { decryptOAuthToken, setTokenUtil } from "./utils";
 
 const refreshLeaseExpiresInMs = 10_000;
+const refreshLeaseRenewMs = 2_500;
 const refreshLeaseWaitMs = 5_000;
 const refreshLeasePollMs = 100;
 
@@ -46,14 +48,14 @@ async function refreshLeaseIdentifier(
 async function acquireRefreshLease(
 	ctx: GenericEndpointContext,
 	identifier: string,
-	userId: string,
+	owner: string,
 ): Promise<boolean> {
 	const deadline = Date.now() + refreshLeaseWaitMs;
 	while (true) {
 		const reserved = await ctx.context.internalAdapter
 			.reserveVerificationValue({
 				identifier,
-				value: userId,
+				value: owner,
 				expiresAt: new Date(Date.now() + refreshLeaseExpiresInMs),
 			})
 			.catch((error) => {
@@ -80,6 +82,74 @@ async function acquireRefreshLease(
 		if (lease) {
 			await new Promise((resolve) => setTimeout(resolve, refreshLeasePollMs));
 		}
+	}
+}
+
+/**
+ * Keep a held lease from expiring while its provider call is still running,
+ * so a later caller cannot take the lease over and spend the same refresh
+ * token concurrently. Renewal stops when the lease is gone or another caller
+ * owns it, which is also the secondary-storage-only case where no lease row
+ * was stored. Returns a function that stops renewal and waits for any
+ * renewal already in flight.
+ */
+function renewRefreshLease(
+	ctx: GenericEndpointContext,
+	identifier: string,
+	owner: string,
+): () => Promise<void> {
+	let stopped = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let inFlight: Promise<void> | null = null;
+
+	const renew = async () => {
+		try {
+			const lease =
+				await ctx.context.internalAdapter.findVerificationValue(identifier);
+			if (!lease || lease.value !== owner) {
+				stopped = true;
+				return;
+			}
+			await ctx.context.internalAdapter.updateVerificationByIdentifier(
+				identifier,
+				{ expiresAt: new Date(Date.now() + refreshLeaseExpiresInMs) },
+			);
+		} catch {
+			// A failed renewal leaves the lease its remaining lifetime; the
+			// next scheduled renewal tries again before it expires.
+		}
+	};
+	const schedule = () => {
+		timer = setTimeout(() => {
+			inFlight = renew().finally(() => {
+				inFlight = null;
+				if (!stopped) schedule();
+			});
+		}, refreshLeaseRenewMs);
+	};
+	schedule();
+
+	return async () => {
+		stopped = true;
+		if (timer) clearTimeout(timer);
+		await inFlight;
+	};
+}
+
+async function releaseRefreshLease(
+	ctx: GenericEndpointContext,
+	identifier: string,
+	owner: string,
+): Promise<void> {
+	const lease = await ctx.context.internalAdapter
+		.findVerificationValue(identifier)
+		.catch(() => null);
+	// Only delete the lease this caller still owns. If it expired and another
+	// caller took it over, deleting it would let a third caller in.
+	if (lease?.value === owner) {
+		await ctx.context.internalAdapter
+			.deleteVerificationByIdentifier(identifier)
+			.catch(() => {});
 	}
 }
 
@@ -120,11 +190,15 @@ async function refreshUnderLease(
 		account.providerId,
 		presentedRefreshToken,
 	);
+	const leaseOwner = generateRandomString(32);
 	const leaseAcquired = await acquireRefreshLease(
 		ctx,
 		leaseIdentifier,
-		account.userId,
+		leaseOwner,
 	);
+	const stopRenewingLease = leaseAcquired
+		? renewRefreshLease(ctx, leaseIdentifier, leaseOwner)
+		: null;
 
 	try {
 		// Re-read under the lease: a caller whose snapshot predates another
@@ -179,10 +253,9 @@ async function refreshUnderLease(
 			},
 		};
 	} finally {
-		if (leaseAcquired) {
-			await ctx.context.internalAdapter
-				.deleteVerificationByIdentifier(leaseIdentifier)
-				.catch(() => {});
+		if (stopRenewingLease) {
+			await stopRenewingLease();
+			await releaseRefreshLease(ctx, leaseIdentifier, leaseOwner);
 		}
 	}
 }
@@ -193,7 +266,9 @@ async function refreshUnderLease(
  *
  * Providers that rotate refresh tokens reject a second use of the same token,
  * so callers racing on one account share a short-lived lease in the
- * verification table and only the lease holder calls the provider. A caller
+ * verification table and only the lease holder calls the provider. The holder
+ * renews the lease while it works, so a provider call slower than the lease
+ * lifetime cannot be overtaken by a later caller. A caller
  * that finds the stored tokens changed since its snapshot returns them instead
  * of calling the provider, or refreshes from them once if they have expired.
  *

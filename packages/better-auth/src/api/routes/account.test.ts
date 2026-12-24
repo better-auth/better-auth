@@ -4005,6 +4005,7 @@ describe("concurrent provider token refresh", async () => {
 		let rotations = 0;
 		let failNext = false;
 		let keepAccessToken = false;
+		let refreshDelayMs = 50;
 		const presented: string[] = [];
 		server.use(
 			http.post("https://oauth2.googleapis.com/token", async ({ request }) => {
@@ -4019,7 +4020,7 @@ describe("concurrent provider token refresh", async () => {
 				}
 				const presentedToken = params.get("refresh_token") ?? "";
 				presented.push(presentedToken);
-				await new Promise((resolve) => setTimeout(resolve, 50));
+				await new Promise((resolve) => setTimeout(resolve, refreshDelayMs));
 				if (failNext) {
 					failNext = false;
 					return HttpResponse.json({ error: "server_error" }, { status: 500 });
@@ -4078,6 +4079,9 @@ describe("concurrent provider token refresh", async () => {
 			},
 			keepAccessTokenOnRefresh: () => {
 				keepAccessToken = true;
+			},
+			delayRefresh: (ms: number) => {
+				refreshDelayMs = ms;
 			},
 		};
 	}
@@ -4207,6 +4211,47 @@ describe("concurrent provider token refresh", async () => {
 		expect(retried.accessToken).toBe("access-1");
 		expect(presented).toEqual(["refresh-0", "refresh-0"]);
 		expect(await readStoredRefreshToken()).toBe(getLiveRefreshToken());
+	});
+
+	it("renews the refresh lease while a slow provider call is still running", async () => {
+		const { auth, headers, accountId, presented, delayRefresh } = await setup(
+			"slow-provider-refresh",
+		);
+		const ctx = await auth.$context;
+		const verificationsBefore = await ctx.adapter.findMany({
+			model: "verification",
+		});
+		const updateVerification =
+			ctx.internalAdapter.updateVerificationByIdentifier;
+		const renewals: Date[] = [];
+		ctx.internalAdapter.updateVerificationByIdentifier = async (
+			identifier,
+			data,
+		) => {
+			if (data.expiresAt) renewals.push(new Date(data.expiresAt));
+			return updateVerification(identifier, data);
+		};
+		// Longer than one renewal interval, so the lease must be extended
+		// before the provider answers instead of expiring under it.
+		delayRefresh(2_700);
+
+		try {
+			const result = await auth.api.getAccessToken({
+				headers,
+				body: { accountId },
+			});
+
+			expect(result.accessToken).toBe("access-1");
+			expect(presented).toEqual(["refresh-0"]);
+			expect(renewals.length).toBeGreaterThan(0);
+			expect(renewals[0]?.getTime()).toBeGreaterThan(Date.now());
+			// The lease is released once the refresh finishes.
+			expect(await ctx.adapter.findMany({ model: "verification" })).toEqual(
+				verificationsBefore,
+			);
+		} finally {
+			ctx.internalAdapter.updateVerificationByIdentifier = updateVerification;
+		}
 	});
 
 	it("a call that read the account before another call's refresh does not spend the rotated refresh token", async () => {
