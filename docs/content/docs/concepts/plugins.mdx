@@ -418,7 +418,7 @@ const myPlugin = () => {
                 pathMatcher: (path) => {
                     return path === "/my-plugin/hello-world"
                 },
-                limit: 10,
+                max: 10,
                 window: 60,
             }
         ]
@@ -439,9 +439,11 @@ import * as z from "zod"
 const myPlugin = () => {
     return {
         id: "my-plugin",
-        trustedOrigins: [
-            "http://trusted.com"
-        ],
+        init: () => ({
+            options: {
+                trustedOrigins: ["http://trusted.com"],
+            },
+        }),
         endpoints: {
             getTrustedHelloWorld: createAuthEndpoint("/my-plugin/hello-world", {
                 method: "GET",
