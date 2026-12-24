@@ -591,35 +591,48 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 			const invitation = await adapter.createInvitation({
 				invitation: invitationData,
 				user: session.user,
+				afterSettled: async (settledInvitation) => {
+					// Re-read the invitation after settlement so a row deleted by the
+					// losing side of a concurrent create is never emailed or handed to
+					// the hook, and a failed settlement never reaches this callback.
+					const stored = await adapter.findInvitationById(settledInvitation.id);
+					if (
+						!stored ||
+						stored.status !== "pending" ||
+						new Date(stored.expiresAt ?? 0) <= new Date()
+					) {
+						return;
+					}
+
+					if (ctx.context.orgOptions.sendInvitationEmail) {
+						await ctx.context.runInBackgroundOrAwait(
+							ctx.context.orgOptions.sendInvitationEmail(
+								{
+									id: stored.id,
+									role: stored.role,
+									email: stored.email.toLowerCase(),
+									organization: organization,
+									inviter: {
+										...(member as Member),
+										user: session.user,
+									},
+									invitation: stored as unknown as Invitation,
+								},
+								ctx.request,
+							),
+						);
+					}
+
+					// Run afterCreateInvitation hook
+					if (option?.organizationHooks?.afterCreateInvitation) {
+						await option.organizationHooks.afterCreateInvitation({
+							invitation: stored as unknown as Invitation,
+							inviter: session.user,
+							organization,
+						});
+					}
+				},
 			});
-
-			if (ctx.context.orgOptions.sendInvitationEmail) {
-				await ctx.context.runInBackgroundOrAwait(
-					ctx.context.orgOptions.sendInvitationEmail(
-						{
-							id: invitation.id,
-							role: invitation.role,
-							email: invitation.email.toLowerCase(),
-							organization: organization,
-							inviter: {
-								...(member as Member),
-								user: session.user,
-							},
-							invitation,
-						},
-						ctx.request,
-					),
-				);
-			}
-
-			// Run afterCreateInvitation hook
-			if (option?.organizationHooks?.afterCreateInvitation) {
-				await option?.organizationHooks.afterCreateInvitation({
-					invitation: invitation as unknown as Invitation,
-					inviter: session.user,
-					organization,
-				});
-			}
 
 			return ctx.json(invitation);
 		},
