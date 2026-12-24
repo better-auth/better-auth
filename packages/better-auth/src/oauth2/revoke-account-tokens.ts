@@ -18,8 +18,18 @@ const PAGE_SIZE = 100;
 /** Hex length of the shortest value `symmetricEncrypt` returns: nonce, one byte, and tag. */
 const MIN_CIPHERTEXT_LENGTH = (24 + 1 + 16) * 2;
 
+/** Error names that are safe to log. Provider code can put anything in a custom one. */
+const LOGGABLE_ERROR_NAMES = new Set([
+	"AbortError",
+	"Error",
+	"SyntaxError",
+	"TimeoutError",
+	"TypeError",
+]);
+
 /**
- * Describes a failure without its message or body, which can contain the token.
+ * Describes a failure without its message, body, or custom name, which can
+ * contain the token.
  */
 function getFailureReason(error: unknown): string {
 	const { status, name } = (error ?? {}) as {
@@ -27,7 +37,9 @@ function getFailureReason(error: unknown): string {
 		name?: unknown;
 	};
 	if (typeof status === "number") return `status ${status}`;
-	return typeof name === "string" ? name : "unknown";
+	return typeof name === "string" && LOGGABLE_ERROR_NAMES.has(name)
+		? name
+		: "unknown";
 }
 
 /**

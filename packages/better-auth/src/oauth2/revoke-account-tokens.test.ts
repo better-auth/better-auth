@@ -363,6 +363,25 @@ describe("account.revokeTokensOnUnlink", () => {
 		expect(t.revocationLogs().join()).not.toContain(REFRESH_TOKEN);
 	});
 
+	it("does not log an unknown error name, which could contain the token", async () => {
+		const t = await setup();
+		const provider = t.context.socialProviders.find((p) => p.id === "acme")!;
+		provider.revokeToken = (token) => {
+			const error = new Error("failed");
+			error.name = `RevokeError ${token}`;
+			throw error;
+		};
+		const linked = await t.addAccount("acme");
+
+		expect((await t.unlink(linked.id)).data?.status).toBe(true);
+		expect(t.revocationLogs()).toHaveLength(2);
+		for (const log of t.revocationLogs()) {
+			expect(log).toContain('"reason":"unknown"');
+			expect(log).not.toContain(REFRESH_TOKEN);
+			expect(log).not.toContain(ACCESS_TOKEN);
+		}
+	});
+
 	it("calls revokeToken as a method of its provider", async () => {
 		const t = await setup();
 		const provider = t.context.socialProviders.find((p) => p.id === "acme")!;
