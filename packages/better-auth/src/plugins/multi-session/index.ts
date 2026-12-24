@@ -10,7 +10,6 @@ import {
 	expireCookie,
 	parseCookies,
 	parseSetCookieHeader,
-	SECURE_COOKIE_PREFIX,
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
@@ -392,12 +391,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 									);
 									if (verifiedToken) {
 										expireCookie(ctx, {
-											name: key
-												.toLowerCase()
-												.replace(
-													SECURE_COOKIE_PREFIX.toLowerCase(),
-													SECURE_COOKIE_PREFIX,
-												),
+											name: key,
 											attributes:
 												ctx.context.authCookies.sessionToken.attributes,
 										});
