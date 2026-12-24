@@ -1,4 +1,7 @@
+import type { SecondaryStorage } from "@better-auth/core/db";
+import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { apiKey } from ".";
 import { withRefListLock } from "./adapter";
 
 /**
@@ -239,4 +242,50 @@ describe("withRefListLock", () => {
 			setTimeoutSpy.mockRestore();
 		}
 	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12874
+ */
+it("does not cache a capped key list when falling back to the database", async () => {
+	const store = new Map<string, string>();
+	const secondaryStorage: SecondaryStorage = {
+		get: (key) => store.get(key) ?? null,
+		set: (key, value) => {
+			store.set(key, value);
+		},
+		delete: (key) => {
+			store.delete(key);
+		},
+		getAndDelete: (key) => {
+			const value = store.get(key) ?? null;
+			store.delete(key);
+			return value;
+		},
+		increment: (key) => {
+			const count = Number(store.get(key) ?? 0) + 1;
+			store.set(key, String(count));
+			return count;
+		},
+	};
+	const { auth, signInWithTestUser } = await getTestInstance({
+		advanced: { database: { defaultFindManyLimit: 2 } },
+		secondaryStorage,
+		plugins: [
+			apiKey({ storage: "secondary-storage", fallbackToDatabase: true }),
+		],
+	});
+	const { headers, user } = await signInWithTestUser();
+	for (const name of ["alpha", "bravo", "charlie"]) {
+		await auth.api.createApiKey({ headers, body: { name } });
+	}
+	store.delete(`api-key:by-ref:${user.id}`);
+	await auth.api.listApiKeys({ headers });
+
+	const { apiKeys } = await auth.api.listApiKeys({
+		headers,
+		query: { sortBy: "name", sortDirection: "desc" },
+	});
+
+	expect(apiKeys.map(({ name }) => name)).toEqual(["charlie", "bravo"]);
 });
