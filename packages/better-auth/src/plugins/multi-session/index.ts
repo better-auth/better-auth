@@ -355,12 +355,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 						// Ownership is still verified below by the signature and by
 						// matching the full name against the signed token, so another
 						// app's cookies are never counted or cleared.
-						const ownedNames = [
-							sessionCookieConfig.name,
-							sessionCookieConfig.name.startsWith(SECURE_COOKIE_PREFIX)
-								? sessionCookieConfig.name.slice(SECURE_COOKIE_PREFIX.length)
-								: `${SECURE_COOKIE_PREFIX}${sessionCookieConfig.name}`,
-						];
+						const ownedNames = [sessionCookieConfig.name];
 						const expireDeviceCookie = (name: string) =>
 							ctx.setCookie(name, "", {
 								...sessionCookieConfig.attributes,
