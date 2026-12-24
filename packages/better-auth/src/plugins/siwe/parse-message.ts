@@ -36,6 +36,7 @@ export function parseSiweMessage(message: string): ParsedSiweMessage {
 	const result: ParsedSiweMessage = {};
 	// Split tolerantly of CRLF; ERC-4361 uses LF but some wallets emit CRLF.
 	const lines = message.split(/\r?\n/);
+	if (lines.at(-1) === "") lines.pop();
 
 	const headerMatch = lines[0]?.match(HEADER_REGEX);
 	if (headerMatch) {
@@ -48,10 +49,15 @@ export function parseSiweMessage(message: string): ParsedSiweMessage {
 		result.address = addressLine;
 	}
 
-	// Labeled fields appear in the suffix block. Parse them line-by-line so the
-	// optional statement (which may itself contain `: `) doesn't break parsing.
-	// The suffix fields always win because they come after the statement.
-	for (const line of lines) {
+	let fieldStart = lines.length;
+	while (fieldStart > 2 && lines[fieldStart - 1]!.trim() !== "") {
+		fieldStart--;
+	}
+	if (fieldStart <= 2 || !lines[fieldStart]?.startsWith("URI: ")) {
+		return result;
+	}
+
+	for (const line of lines.slice(fieldStart)) {
 		const match = line.match(FIELD_REGEX);
 		if (!match) continue;
 		const [, key, value] = match;
