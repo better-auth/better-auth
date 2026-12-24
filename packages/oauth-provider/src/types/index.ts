@@ -196,8 +196,11 @@ export interface OAuthTokenIssueParams {
 	authTime?: Date;
 	verificationValue?: VerificationValue;
 	resources?: string[];
-	/** Full original authorized resources for the grant, used to seed refresh tokens. */
-	originalResources?: string[];
+	/**
+	 * Full original authorized resources for the grant, used to seed refresh tokens.
+	 * Pass `null` for an explicitly unrestricted grant; omit to fall back to `resources`.
+	 */
+	originalResources?: string[] | null;
 	/**
 	 * OIDC UserInfo claim names requested by the authorization request's
 	 * `claims.userinfo` object. The authorization server persists these names so
