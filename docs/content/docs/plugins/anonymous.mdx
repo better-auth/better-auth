@@ -106,6 +106,7 @@ export const auth = betterAuth({
             }
         })
     ]
+});
 ```
 
 Then when you call `signIn` or `signUp` with another method, the `onLinkAccount` callback will be called. And the `anonymousUser` will be deleted by default.
