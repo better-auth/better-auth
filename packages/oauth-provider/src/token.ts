@@ -507,6 +507,39 @@ export async function decodeRefreshTokenForLookup(
 	}
 }
 
+/**
+ * Stores a token row, without its session link when the session was deleted
+ * after this request read it.
+ *
+ * A database that enforces the `sessionId` foreign key rejects that insert. An
+ * `offline_access` grant outlives its session, so a refresh stores the row the
+ * way `onDelete: "set null"` leaves it when the deletion lands just after the
+ * insert. Every other failure is rethrown.
+ */
+async function createTokenRow(
+	ctx: GenericEndpointContext,
+	model: "oauthAccessToken" | "oauthRefreshToken",
+	data: Record<string, unknown> & { sessionId?: string },
+	outlivesSession: boolean,
+): Promise<{ id: string; sessionDeleted: boolean }> {
+	const create = async (row: Record<string, unknown>) =>
+		(await ctx.context.adapter.create<{ id: string }>({ model, data: row })).id;
+	try {
+		return { id: await create(data), sessionDeleted: false };
+	} catch (error) {
+		if (!outlivesSession || !data.sessionId) throw error;
+		const session = await ctx.context.adapter.findOne<Session>({
+			model: "session",
+			where: [{ field: "id", value: data.sessionId }],
+		});
+		if (session) throw error;
+		return {
+			id: await create({ ...data, sessionId: undefined }),
+			sessionDeleted: true,
+		};
+	}
+}
+
 async function createOpaqueAccessToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -520,6 +553,7 @@ async function createOpaqueAccessToken(
 	refreshId?: string,
 	confirmation?: Confirmation,
 	requestedUserInfoClaims?: string[],
+	outlivesSession = false,
 ) {
 	const iat = payload.iat ?? Math.floor(Date.now() / 1000);
 	const exp = payload?.exp ?? iat + (opts.accessTokenExpiresIn ?? 3600);
@@ -527,14 +561,15 @@ async function createOpaqueAccessToken(
 		? await opts.generateOpaqueAccessToken()
 		: generateRandomString(32, "A-Z", "a-z");
 	const storedToken = await storeToken(opts.storeTokens, token, "access_token");
-	let accessTokenId: string;
+	let created: Awaited<ReturnType<typeof createTokenRow>>;
 	try {
-		const created = await ctx.context.adapter.create<{ id: string }>({
-			model: "oauthAccessToken",
-			data: {
+		created = await createTokenRow(
+			ctx,
+			"oauthAccessToken",
+			{
 				token: storedToken,
 				clientId: client.clientId,
-				sessionId: payload?.sid,
+				sessionId: payload?.sid as string | undefined,
 				userId: user?.id,
 				referenceId,
 				authorizationCodeId,
@@ -548,8 +583,8 @@ async function createOpaqueAccessToken(
 				createdAt: new Date(iat * 1000),
 				expiresAt: new Date(exp * 1000),
 			},
-		});
-		accessTokenId = created.id;
+			outlivesSession,
+		);
 	} catch (error) {
 		// A concurrent reuse detection or code replay can delete the refresh
 		// token issued with this one before this insert runs.
@@ -569,11 +604,14 @@ async function createOpaqueAccessToken(
 	if (refreshId && !(await refreshTokenExists(ctx, refreshId))) {
 		await ctx.context.adapter.delete({
 			model: "oauthAccessToken",
-			where: [{ field: "id", value: accessTokenId }],
+			where: [{ field: "id", value: created.id }],
 		});
 		throw grantRevokedDuringIssuance();
 	}
-	return (opts.prefix?.opaqueAccessToken ?? "") + token;
+	return {
+		token: (opts.prefix?.opaqueAccessToken ?? "") + token,
+		sessionDeleted: created.sessionDeleted,
+	};
 }
 
 async function refreshTokenExists(
@@ -725,6 +763,7 @@ async function createRefreshToken(
 		return {
 			id: refreshToken.id,
 			token: await encodeRefreshToken(opts, token, sessionId),
+			sessionDeleted: false,
 		};
 	}
 
@@ -771,16 +810,30 @@ async function createRefreshToken(
 		});
 	}
 
-	const refreshToken = await ctx.context.adapter.create<
-		OAuthRefreshToken<Scope[]> & { id: string }
-	>({
-		model: "oauthRefreshToken",
-		data: newRow,
-	});
+	const { id, sessionDeleted } = await createTokenRow(
+		ctx,
+		"oauthRefreshToken",
+		newRow,
+		scopes.includes("offline_access"),
+	);
+	// Reuse detection can revoke the family before the row is stored without its
+	// session. That revocation deletes the parent, so the grant must not resume.
+	if (sessionDeleted && !(await refreshTokenExists(ctx, originalRefresh.id))) {
+		await ctx.context.adapter.delete({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: id }],
+		});
+		throw grantRevokedDuringIssuance();
+	}
 
 	return {
-		id: refreshToken.id,
-		token: await encodeRefreshToken(opts, token, sessionId),
+		id,
+		token: await encodeRefreshToken(
+			opts,
+			token,
+			sessionDeleted ? undefined : sessionId,
+		),
+		sessionDeleted,
 	};
 }
 
@@ -1307,7 +1360,7 @@ async function createUserTokens(
 	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
 	const isIdToken = user && effectiveScopes.includes("openid");
 	const metadata = parseClientMetadata(client.metadata);
-	const additionalIdTokenClaims =
+	const resolveAdditionalIdTokenClaims = async (sid: string | undefined) =>
 		isIdToken && user
 			? {
 					...(await collectExtensionIdTokenClaims(opts, {
@@ -1318,13 +1371,14 @@ async function createUserTokens(
 						scopes: effectiveScopes,
 						grantType,
 						referenceId,
-						sessionId,
+						sessionId: sid,
 						resources: params.resources,
 						metadata,
 					})),
 					...(params.idTokenClaims ?? {}),
 				}
 			: undefined;
+	let additionalIdTokenClaims = await resolveAdditionalIdTokenClaims(sessionId);
 
 	// Resolve custom fields before any token side effects (refresh rotation, DB writes)
 	const customFields = opts.customTokenResponseFields
@@ -1357,9 +1411,33 @@ async function createUserTokens(
 		existingRefreshToken?.requestedUserInfoClaims ??
 		[];
 
-	// Refresh token may need to be created beforehand for id field
+	// Enriched (non-AS-owned) access-token claims for the JWT mint, resolved
+	// before rotation so a failing contributor leaves the refresh token usable.
+	// Opaque tokens persist no claims and re-derive the same set at
+	// introspection through this same resolver, so the formats cannot drift.
+	const resolveJwtAccessTokenClaims = async (sid: string | undefined) =>
+		isJwtAccessToken
+			? resolveAccessTokenClaims({
+					ctx,
+					opts,
+					user,
+					client,
+					scopes: effectiveScopes,
+					grantType,
+					sessionId: sid,
+					resources: params.resources,
+					referenceId,
+					metadata,
+					perRequestClaims: params.accessTokenClaims,
+					resourcePolicyClaims: grantIssuance.resourceCustomClaims,
+				})
+			: undefined;
+	let accessTokenClaims = await resolveJwtAccessTokenClaims(sessionId);
+
+	// An opaque access token needs the refresh token's id. A rotation also runs
+	// before a JWT is signed, because it can find that the session is gone.
 	const earlyRefreshToken =
-		isRefreshToken && user && !isJwtAccessToken
+		isRefreshToken && user && (existingRefreshToken || !isJwtAccessToken)
 			? await createRefreshToken(
 					ctx,
 					opts,
@@ -1381,28 +1459,16 @@ async function createUserTokens(
 				)
 			: undefined;
 
-	// Enriched (non-AS-owned) access-token claims, resolved once for the JWT
-	// mint. Opaque tokens persist no claims and re-derive the same set at
-	// introspection through this same resolver, so the formats cannot drift.
-	const accessTokenClaims = isJwtAccessToken
-		? await resolveAccessTokenClaims({
-				ctx,
-				opts,
-				user,
-				client,
-				scopes: effectiveScopes,
-				grantType,
-				sessionId,
-				resources: params.resources,
-				referenceId,
-				metadata,
-				perRequestClaims: params.accessTokenClaims,
-				resourcePolicyClaims: grantIssuance.resourceCustomClaims,
-			})
-		: undefined;
+	// Sign-out during the refresh leaves the grant without a session, so tokens
+	// minted after the rotation must not name it.
+	let activeSessionId = sessionId;
+	if (sessionId && earlyRefreshToken?.sessionDeleted) {
+		activeSessionId = undefined;
+		accessTokenClaims = await resolveJwtAccessTokenClaims(undefined);
+	}
 
 	// Create access token and refresh token in parallel
-	const [accessToken, refreshToken] = await Promise.all([
+	const [issuedAccessToken, refreshToken] = await Promise.all([
 		isJwtAccessToken
 			? createJwtAccessToken(
 					ctx,
@@ -1414,13 +1480,13 @@ async function createUserTokens(
 					{
 						iat,
 						exp,
-						sid: sessionId,
+						sid: activeSessionId,
 						signingAlgorithm: grantIssuance.signingAlgorithm,
 						signingKeyId: grantIssuance.signingKeyId,
 						accessTokenClaims,
 						confirmation,
 					},
-				)
+				).then((token) => ({ token, sessionDeleted: false }))
 			: createOpaqueAccessToken(
 					ctx,
 					opts,
@@ -1430,7 +1496,7 @@ async function createUserTokens(
 					{
 						iat,
 						exp,
-						sid: sessionId,
+						sid: activeSessionId,
 					},
 					params?.resources,
 					referenceId,
@@ -1438,6 +1504,7 @@ async function createUserTokens(
 					earlyRefreshToken?.id,
 					confirmation,
 					requestedUserInfoClaims,
+					!!existingRefreshToken && effectiveScopes.includes("offline_access"),
 				),
 		earlyRefreshToken
 			? earlyRefreshToken
@@ -1464,6 +1531,12 @@ async function createUserTokens(
 				: undefined,
 	]);
 
+	const accessToken = issuedAccessToken.token;
+	if (issuedAccessToken.sessionDeleted) activeSessionId = undefined;
+	if (activeSessionId !== sessionId) {
+		additionalIdTokenClaims = await resolveAdditionalIdTokenClaims(undefined);
+	}
+
 	// ID token created after access token so at_hash can be computed
 	const idToken = isIdToken
 		? await createIdToken(
@@ -1473,7 +1546,7 @@ async function createUserTokens(
 				client,
 				effectiveScopes,
 				nonce,
-				sessionId,
+				activeSessionId,
 				authTime,
 				accessToken,
 				additionalIdTokenClaims,
