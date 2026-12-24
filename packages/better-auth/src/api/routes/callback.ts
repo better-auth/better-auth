@@ -1,5 +1,4 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { appendQueryParams } from "@better-auth/core/utils/url";
 import * as z from "zod";
 import { getAwaitableValue } from "../../context/helpers";
 import { setSessionCookie } from "../../cookies";
@@ -8,6 +7,7 @@ import { exchangeOAuthCallback } from "../../oauth2/callback";
 import {
 	missingEmailLogMessage,
 	OAUTH_CALLBACK_ERROR_CODES,
+	redirectOnError as redirectOAuthError,
 } from "../../oauth2/errors";
 import {
 	handleOAuthUserInfo,
@@ -80,12 +80,7 @@ export const callbackOAuth = createAuthEndpoint(
 			}
 		} catch (e) {
 			c.context.logger.error("INVALID_CALLBACK_REQUEST", e);
-			const params = new URLSearchParams({
-				error: "invalid_callback_request",
-			});
-			const redirectURL = appendQueryParams(defaultErrorURL, params);
-
-			throw c.redirect(redirectURL);
+			return redirectOAuthError(c, defaultErrorURL, "invalid_callback_request");
 		}
 
 		const {
@@ -98,11 +93,19 @@ export const callbackOAuth = createAuthEndpoint(
 			iss,
 		} = queryOrBody;
 
-		if (state === undefined && code) {
+		if (state === undefined && (code || error)) {
 			const provider = await getAwaitableValue(c.context.socialProviders, {
 				value: c.params.id,
 			});
 			if (provider?.allowIdpInitiated) {
+				if (!code && error) {
+					return redirectOAuthError(
+						c,
+						defaultErrorURL,
+						error,
+						error_description,
+					);
+				}
 				const idTokenNonce = generateIdTokenNonce(provider);
 				const { state: freshState, codeVerifier } = await generateState(c, {
 					idTokenNonce,
@@ -119,10 +122,7 @@ export const callbackOAuth = createAuthEndpoint(
 
 		if (!state) {
 			c.context.logger.error("State not found", error);
-			const params = new URLSearchParams({ error: "state_not_found" });
-			const redirectURL = appendQueryParams(defaultErrorURL, params);
-
-			throw c.redirect(redirectURL);
+			return redirectOAuthError(c, defaultErrorURL, "state_not_found");
 		}
 
 		const {
@@ -136,14 +136,12 @@ export const callbackOAuth = createAuthEndpoint(
 		} = await parseState(c);
 
 		function redirectOnError(error: string, description?: string | undefined) {
-			const baseURL = errorURL ?? defaultErrorURL;
-
-			const params = new URLSearchParams({ error });
-			if (description) params.set("error_description", description);
-
-			const redirectURL = appendQueryParams(baseURL, params);
-
-			throw c.redirect(redirectURL);
+			return redirectOAuthError(
+				c,
+				errorURL ?? defaultErrorURL,
+				error,
+				description,
+			);
 		}
 
 		if (error) {

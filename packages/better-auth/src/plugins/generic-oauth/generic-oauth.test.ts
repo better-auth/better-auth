@@ -4677,6 +4677,80 @@ describe("oauth2", async () => {
 	});
 
 	describe("IDP-initiated bounce (allowIdpInitiated)", () => {
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12644
+		 */
+		describe("IdP-initiated OAuth provider errors", async () => {
+			const providerConfig = {
+				authorizationUrl: `http://localhost:${port}/authorize`,
+				tokenUrl: `http://localhost:${port}/token`,
+				clientId,
+				clientSecret,
+			};
+			const { customFetchImpl } = await getTestInstance({
+				onAPIError: {
+					errorURL:
+						"https://frontend.example.com/auth-error?source=oauth#retry",
+				},
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								...providerConfig,
+								providerId: "idp-initiated",
+								allowIdpInitiated: true,
+							},
+							{ ...providerConfig, providerId: "strict" },
+						],
+					}),
+				],
+			});
+			const errorDescription = "App access denied & registration required";
+			const params = new URLSearchParams({
+				error: "access_denied",
+				error_description: errorDescription,
+			});
+
+			it("should forward a denial without state to the configured error page for an opted-in provider", async () => {
+				const res = await customFetchImpl(
+					`http://localhost:3000/api/auth/callback/idp-initiated?${params}`,
+					{ method: "GET", redirect: "manual" },
+				);
+
+				expect(res.status).toBe(302);
+				const url = new URL(res.headers.get("location") || "");
+				expect(url.origin).toBe("https://frontend.example.com");
+				expect(url.pathname).toBe("/auth-error");
+				expect(url.searchParams.get("source")).toBe("oauth");
+				expect(url.searchParams.get("error")).toBe("access_denied");
+				expect(url.searchParams.get("error_description")).toBe(
+					errorDescription,
+				);
+				expect(url.hash).toBe("#retry");
+				expect(res.headers.get("set-cookie")).toBeNull();
+			});
+
+			it.each([
+				["strict", "", "state_not_found"],
+				["unknown", "", "state_not_found"],
+				["idp-initiated", "&state=", "state_not_found"],
+				["idp-initiated", "&state=unknown-state", "state_mismatch"],
+			])(
+				"should keep the state error for provider %s with state query %j",
+				async (id, stateQuery, expectedError) => {
+					const res = await customFetchImpl(
+						`http://localhost:3000/api/auth/callback/${id}?${params}${stateQuery}`,
+						{ method: "GET", redirect: "manual" },
+					);
+
+					expect(res.status).toBe(302);
+					const url = new URL(res.headers.get("location") || "");
+					expect(url.searchParams.get("error")).toBe(expectedError);
+					expect(url.searchParams.has("error_description")).toBe(false);
+				},
+			);
+		});
+
 		it("should bounce a stateless callback to the provider's authorize endpoint when the provider opts in", async () => {
 			const { customFetchImpl } = await getTestInstance({
 				plugins: [
