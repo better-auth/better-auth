@@ -121,7 +121,7 @@ const savedUser = await test.saveUser(user)
 Deletes a user from the database.
 
 ```ts
-await test.deleteUser(user.id)
+await test.deleteUser(savedUser.id)
 ```
 
 #### saveOrganization
