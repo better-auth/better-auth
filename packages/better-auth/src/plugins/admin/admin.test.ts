@@ -385,6 +385,30 @@ describe("Admin plugin", async () => {
 		expect(res.data?.total).toBe(1);
 	});
 
+	it("should filter users with a single-value 'in' or 'not_in' list", async () => {
+		const included = await client.admin.listUsers({
+			query: {
+				filterField: "role",
+				filterOperator: "in",
+				filterValue: ["admin"],
+			},
+			fetchOptions: { headers: adminHeaders },
+		});
+		expect(included.data?.users.map((u) => u.role)).toEqual(["admin"]);
+		expect(included.data?.total).toBe(1);
+
+		const excluded = await client.admin.listUsers({
+			query: {
+				filterField: "role",
+				filterOperator: "not_in",
+				filterValue: ["admin"],
+			},
+			fetchOptions: { headers: adminHeaders },
+		});
+		expect(excluded.data?.users.length).toBeGreaterThan(0);
+		expect(excluded.data?.users.every((u) => u.role !== "admin")).toBe(true);
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/7837
 	 */
