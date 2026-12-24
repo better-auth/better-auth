@@ -1,5 +1,13 @@
 # @better-auth/memory-adapter
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13117](https://github.com/better-auth/better-auth/pull/13117) [`9b9c91f`](https://github.com/better-auth/better-auth/commit/9b9c91f7ffdba57e695eae05e663ef4231b5e120) Thanks [@shaurya703](https://github.com/shaurya703)! - Memory adapter `findMany` with a join no longer merges rows into one when `id` is not in `select`.
+
+- [#13117](https://github.com/better-auth/better-auth/pull/13117) [`9b9c91f`](https://github.com/better-auth/better-auth/commit/9b9c91f7ffdba57e695eae05e663ef4231b5e120) Thanks [@shaurya703](https://github.com/shaurya703)! - Memory adapter `findMany` now sorts by `sortBy` even when the sorted field is not in `select`.
+
 ## 1.7.31
 
 ### Patch Changes
