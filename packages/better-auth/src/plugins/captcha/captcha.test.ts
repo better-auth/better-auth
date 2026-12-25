@@ -428,6 +428,37 @@ describe("captcha", async () => {
 
 			expect(res.error?.status).toBe(403);
 		});
+
+		it("Should return 403 when minScore is explicitly set but response has no score (ReCAPTCHA v2)", async () => {
+			const { client: explicitMinScoreClient } = await getTestInstance({
+				plugins: [
+					captcha({
+						provider: "google-recaptcha",
+						secretKey: "xx-secret-key",
+						siteKey: "xx-site-key",
+						minScore: 0.9,
+					}),
+				],
+			});
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+					hostname: "example.com",
+				},
+			});
+			const res = await explicitMinScoreClient.signIn.email({
+				email: "test@test.com",
+				password: "test123456",
+				fetchOptions: {
+					headers: {
+						"x-captcha-response": "scoreless-v2-token",
+					},
+				},
+			});
+
+			expect(res.error?.status).toBe(403);
+		});
 	});
 	describe("hcaptcha", async () => {
 		const { client } = await getTestInstance({
