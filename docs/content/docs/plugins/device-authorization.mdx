@@ -762,9 +762,9 @@ authenticateCLI().catch((err) => {
 
 **generateUserCode**: Custom function to generate user codes. Returns a string or `Promise<string>` with at most 191 characters.
 
-**storeDeviceCode**: Controls how device codes are stored. Accepts `"plain"` (default), `"hashed"`, or `{ hash: (code: string) => Promise<string> }`. The raw device code is returned to the client and hashed before it is looked up during token redemption.
+**storeDeviceCode**: Controls device code storage. Accepts `"plain"` (default), `"hashed"`, or `{ hash: (code: string) => Promise<string> }`. The raw device code is returned to the client and transformed before token lookup.
 
-**storeUserCode**: Controls how user codes are stored. Accepts `"plain"` (default), `"hashed"`, or `{ hash: (code: string) => Promise<string> }`. The raw user code is returned to the client and hashed before verification, approval, and denial lookups. The built-in `hashed` mode uses an application-secret keyed HMAC to protect short user codes against offline guessing.
+**storeUserCode**: Controls user code storage. Accepts `"plain"` (default), `"hashed"`, or `{ hash: (code: string) => Promise<string> }`. The raw user code is returned to the client and transformed before verification, approval, and denial lookups. The built-in `"hashed"` strategy uses an application-secret keyed HMAC to protect short user codes.
 
 **validateClient**: Optional `(clientId: string) => boolean | Promise<boolean>` callback for custom client ID validation in the first-party session flow.
 

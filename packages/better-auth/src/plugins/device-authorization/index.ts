@@ -101,15 +101,29 @@ export const deviceAuthorizationOptionsSchema = z.object({
 	storeDeviceCode: z
 		.union([
 			z.enum(["plain", "hashed"]),
-			z.custom<{ hash: (code: string) => Promise<string> }>(val => typeof val === "object" && val !== null && "hash" in val && typeof val.hash === "function"),
+			z.custom<{ hash: (code: string) => Promise<string> }>(
+				(val) =>
+					typeof val === "object" &&
+					val !== null &&
+					"hash" in val &&
+					typeof val.hash === "function",
+			),
 		])
-		.default("plain"),
+		.default("plain")
+		.describe("How device codes are stored. Defaults to plain text."),
 	storeUserCode: z
 		.union([
 			z.enum(["plain", "hashed"]),
-			z.custom<{ hash: (code: string) => Promise<string> }>(val => typeof val === "object" && val !== null && "hash" in val && typeof val.hash === "function"),
+			z.custom<{ hash: (code: string) => Promise<string> }>(
+				(val) =>
+					typeof val === "object" &&
+					val !== null &&
+					"hash" in val &&
+					typeof val.hash === "function",
+			),
 		])
-		.default("plain"),
+		.default("plain")
+		.describe("How user codes are stored. Defaults to plain text."),
 	validateClient: z
 		.custom<(clientId: string) => boolean | Promise<boolean>>(
 			(val) => typeof val === "function",

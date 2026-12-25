@@ -56,10 +56,10 @@ async function hashDeviceAuthorizationCode(
 	code: string,
 ) {
 	if (option === "hashed") {
-		const hash = await createHMAC("SHA-256", ctx.context.secretConfig).digest(
+		const digest = await createHMAC("SHA-256", ctx.context.secretConfig).digest(
 			new TextEncoder().encode(code),
 		);
-		return base64Url.encode(new Uint8Array(hash), { padding: false });
+		return base64Url.encode(new Uint8Array(digest), { padding: false });
 	}
 	if (typeof option === "object") return option.hash(code);
 	return code;
