@@ -365,6 +365,12 @@ export const kyselyAdapter = (
 							(Array.isArray(value) &&
 								value.every((v) => typeof v === "string")));
 
+					const isLegacyJsonNull =
+						value === null &&
+						config?.type !== "postgres" &&
+						getFieldAttributes({ model: modelKey, field: _field })?.type ===
+							"json";
+
 					const expr = (eb: any) => {
 						const f = `${model}.${field}`;
 						if (operator.toLowerCase() === "in") {
@@ -409,6 +415,16 @@ export const kyselyAdapter = (
 
 						if (operator === "eq") {
 							if (value === null) {
+								if (isLegacyJsonNull) {
+									// Match both SQL NULL and legacy serialized JSON null written
+									// before the adapter factory stopped serializing null.
+									return eb.or([
+										eb(f, "is", null),
+										config?.type === "mysql"
+											? eb(f, "=", sql`CAST('null' AS JSON)`)
+											: eb(f, "=", "null"),
+									]);
+								}
 								return eb(f, "is", null);
 							}
 							if (isInsensitive && typeof value === "string") {
@@ -420,6 +436,14 @@ export const kyselyAdapter = (
 
 						if (operator === "ne") {
 							if (value === null) {
+								if (isLegacyJsonNull) {
+									return eb.and([
+										eb(f, "is not", null),
+										config?.type === "mysql"
+											? eb(f, "<>", sql`CAST('null' AS JSON)`)
+											: eb(f, "<>", "null"),
+									]);
+								}
 								return eb(f, "is not", null);
 							}
 							if (isInsensitive && typeof value === "string") {

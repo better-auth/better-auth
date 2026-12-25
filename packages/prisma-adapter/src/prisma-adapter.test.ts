@@ -996,4 +996,214 @@ describe("prisma-adapter", () => {
 
 		expect(transaction).toHaveBeenCalledTimes(1);
 	});
+
+	describe("legacy serialized json 'null' query compatibility", () => {
+		const compatPlugin = {
+			id: "json-legacy-compat",
+			schema: {
+				record: {
+					fields: {
+						grp: { type: "string" as const, required: true },
+						tag: { type: "string" as const, required: false },
+						note: { type: "string" as const, required: false },
+						metadata: { type: "json" as const, required: false },
+						requiredMeta: { type: "json" as const, required: true },
+					},
+				},
+			},
+		};
+
+		it.each(["sqlite", "mysql"] as const)(
+			"emits legacy 'null' predicates for nullable and non-nullable json fields on %s, preserving AND/OR and update grouping",
+			async (provider) => {
+				const findMany = vi.fn().mockResolvedValue([]);
+				const update = vi.fn().mockResolvedValue({ id: "r1" });
+				const adapter = prismaAdapter(
+					{ $transaction: vi.fn(), record: { findMany, update } } as never,
+					{ provider },
+				)({ plugins: [compatPlugin] });
+
+				await adapter.findMany({
+					model: "record",
+					where: [
+						{ field: "grp", value: "a", connector: "AND" },
+						{ field: "metadata", operator: "eq", value: null, connector: "OR" },
+						{ field: "tag", value: "vip", connector: "OR" },
+					],
+				});
+				expect(findMany).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						where: {
+							AND: [{ grp: { equals: "a" } }],
+							OR: [
+								{
+									OR: [
+										{ metadata: { equals: null } },
+										{ metadata: { equals: "null" } },
+									],
+								},
+								{ tag: { equals: "vip" } },
+							],
+						},
+					}),
+				);
+
+				await adapter.findMany({
+					model: "record",
+					where: [
+						{ field: "grp", value: "a", connector: "AND" },
+						{ field: "metadata", operator: "ne", value: null, connector: "OR" },
+						{ field: "tag", value: "vip", connector: "OR" },
+					],
+				});
+				expect(findMany).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						where: {
+							AND: [{ grp: { equals: "a" } }],
+							OR: [
+								{
+									AND: [
+										{ metadata: { not: null } },
+										{ metadata: { not: "null" } },
+									],
+								},
+								{ tag: { equals: "vip" } },
+							],
+						},
+					}),
+				);
+
+				// Non-nullable json field must not emit null filter checks
+				await adapter.findMany({
+					model: "record",
+					where: [{ field: "requiredMeta", operator: "eq", value: null }],
+				});
+				expect(findMany).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						where: { requiredMeta: { equals: "null" } },
+					}),
+				);
+				await adapter.findMany({
+					model: "record",
+					where: [{ field: "requiredMeta", operator: "ne", value: null }],
+				});
+				expect(findMany).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						where: { requiredMeta: { not: "null" } },
+					}),
+				);
+
+				// Update keeps id at root and nests json null condition inside AND
+				await adapter.update({
+					model: "record",
+					where: [
+						{ field: "id", value: "r1" },
+						{ field: "metadata", operator: "eq", value: null },
+					],
+					update: { metadata: null },
+				});
+				expect(update).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						where: {
+							id: "r1",
+							AND: [
+								{
+									OR: [
+										{ metadata: { equals: null } },
+										{ metadata: { equals: "null" } },
+									],
+								},
+							],
+						},
+						data: { metadata: null },
+					}),
+				);
+
+				// Non-json string column remains untouched
+				await adapter.findMany({
+					model: "record",
+					where: [{ field: "note", operator: "eq", value: null }],
+				});
+				expect(findMany).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						where: { note: { equals: null } },
+					}),
+				);
+			},
+		);
+
+		it("preserves MongoDB unset-field matching alongside legacy 'null' for json fields", async () => {
+			const findMany = vi.fn().mockResolvedValue([]);
+			const adapter = prismaAdapter(
+				{ $transaction: vi.fn(), record: { findMany } } as never,
+				{ provider: "mongodb" },
+			)({ plugins: [compatPlugin] });
+
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "eq", value: null }],
+			});
+			expect(findMany).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					where: {
+						OR: [
+							{ metadata: null },
+							{ metadata: { isSet: false } },
+							{ metadata: "null" },
+						],
+					},
+				}),
+			);
+
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "ne", value: null }],
+			});
+			expect(findMany).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					where: {
+						AND: [{ metadata: { not: null } }, { metadata: { not: "null" } }],
+					},
+				}),
+			);
+
+			// Non-json field keeps existing MongoDB null behavior
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "note", operator: "eq", value: null }],
+			});
+			expect(findMany).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					where: { OR: [{ note: null }, { note: { isSet: false } }] },
+				}),
+			);
+		});
+
+		it("leaves PostgreSQL Json? predicates unchanged", async () => {
+			const findMany = vi.fn().mockResolvedValue([]);
+			const adapter = prismaAdapter(
+				{ $transaction: vi.fn(), record: { findMany } } as never,
+				{ provider: "postgresql" },
+			)({ plugins: [compatPlugin] });
+
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "eq", value: null }],
+			});
+			expect(findMany).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					where: { metadata: { equals: null } },
+				}),
+			);
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "ne", value: null }],
+			});
+			expect(findMany).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					where: { metadata: { not: null } },
+				}),
+			);
+		});
+	});
 });

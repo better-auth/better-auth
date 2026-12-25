@@ -184,7 +184,12 @@ export const memoryAdapter = (
 					return result;
 				},
 			},
-			adapter: ({ getFieldName, getDefaultFieldName, options }) => {
+			adapter: ({
+				getFieldName,
+				getDefaultFieldName,
+				getFieldAttributes,
+				options,
+			}) => {
 				const applySortToRecords = (
 					records: any[],
 					sortBy: { field: string; direction: "asc" | "desc" } | undefined,
@@ -257,6 +262,9 @@ export const memoryAdapter = (
 
 						const evalClause = (record: any, clause: CleanedWhere): boolean => {
 							const { field, value, operator, mode = "sensitive" } = clause;
+							const isLegacyJsonNullField =
+								value === null &&
+								getFieldAttributes({ model: modelKey, field })?.type === "json";
 							const isInsensitive =
 								mode === "insensitive" &&
 								(typeof value === "string" ||
@@ -303,7 +311,9 @@ export const memoryAdapter = (
 									}
 									// Mirror `eq null`: an unset field is null.
 									if (value === null) {
-										return record[field] != null;
+										return isLegacyJsonNullField
+											? record[field] != null && record[field] !== "null"
+											: record[field] != null;
 									}
 									return record[field] !== value;
 								case "gt":
@@ -326,7 +336,9 @@ export const memoryAdapter = (
 									// caller code must match those rows, mirroring SQL
 									// `IS NULL` and Mongo's missing-or-null semantics.
 									if (value === null) {
-										return record[field] == null;
+										return isLegacyJsonNullField
+											? record[field] == null || record[field] === "null"
+											: record[field] == null;
 									}
 									return record[field] === value;
 							}

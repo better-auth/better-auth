@@ -1255,3 +1255,206 @@ describe("field-level indexes", () => {
 		expect(errorLog).not.toHaveBeenCalled();
 	});
 });
+
+describe("mongodb adapter legacy serialized json 'null' query compatibility", () => {
+	const compatPlugin = {
+		id: "json-legacy-compat",
+		schema: {
+			record: {
+				fields: {
+					grp: { type: "string" as const, required: true },
+					tag: { type: "string" as const, required: false },
+					note: { type: "string" as const, required: false },
+					metadata: { type: "json" as const, required: false },
+				},
+			},
+		},
+	};
+
+	function createCapturingMongoDb() {
+		const insertedDocs: any[] = [];
+		const pipelines: any[] = [];
+		const updateManyCalls: Array<{ filter: any; update: any }> = [];
+		const deleteManyFilters: any[] = [];
+
+		const collection = vi.fn(() => ({
+			createIndex: vi.fn(async () => "ok"),
+			indexes: vi.fn(async () => []),
+			insertOne: vi.fn(async (doc: any) => {
+				insertedDocs.push(doc);
+				return { insertedId: doc._id };
+			}),
+			aggregate: vi.fn((pipeline: any[]) => {
+				pipelines.push(pipeline);
+				return {
+					toArray: vi.fn(async () => []),
+				};
+			}),
+			updateMany: vi.fn(async (filter: any, update: any) => {
+				updateManyCalls.push({ filter, update });
+				return { modifiedCount: 1 };
+			}),
+			deleteMany: vi.fn(async (filter: any) => {
+				deleteManyFilters.push(filter);
+				return { deletedCount: 1 };
+			}),
+		}));
+
+		return {
+			db: { collection } as any,
+			insertedDocs,
+			pipelines,
+			updateManyCalls,
+			deleteManyFilters,
+		};
+	}
+
+	it("stores BSON null on create/updateMany and matches missing, BSON null, and legacy 'null' across eq/ne null and compound AND/OR", async () => {
+		const { db, insertedDocs, pipelines, updateManyCalls, deleteManyFilters } =
+			createCapturingMongoDb();
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			plugins: [compatPlugin],
+		});
+
+		await adapter.create({
+			model: "record",
+			data: { grp: "a", metadata: null },
+		});
+		expect(insertedDocs[0]).toMatchObject({ grp: "a", metadata: null });
+
+		await adapter.findMany({
+			model: "record",
+			where: [{ field: "metadata", operator: "eq", value: null }],
+		});
+		expect(pipelines[0]).toEqual(
+			expect.arrayContaining([
+				{
+					$match: {
+						$or: [{ metadata: null }, { metadata: "null" }],
+					},
+				},
+			]),
+		);
+
+		await adapter.findMany({
+			model: "record",
+			where: [{ field: "metadata", operator: "ne", value: null }],
+		});
+		expect(pipelines[1]).toEqual(
+			expect.arrayContaining([
+				{
+					$match: {
+						$and: [{ metadata: { $ne: null } }, { metadata: { $ne: "null" } }],
+					},
+				},
+			]),
+		);
+
+		// Compound AND + OR grouping
+		await adapter.findMany({
+			model: "record",
+			where: [
+				{ field: "grp", value: "a", connector: "AND" },
+				{ field: "metadata", operator: "eq", value: null, connector: "OR" },
+				{ field: "tag", value: "vip", connector: "OR" },
+			],
+		});
+		expect(pipelines[2]).toEqual(
+			expect.arrayContaining([
+				{
+					$match: {
+						$and: [{ grp: "a" }],
+						$or: [
+							{ $or: [{ metadata: null }, { metadata: "null" }] },
+							{ tag: "vip" },
+						],
+					},
+				},
+			]),
+		);
+
+		await adapter.findMany({
+			model: "record",
+			where: [
+				{ field: "grp", value: "a", connector: "AND" },
+				{ field: "metadata", operator: "ne", value: null, connector: "OR" },
+				{ field: "tag", value: "vip", connector: "OR" },
+			],
+		});
+		expect(pipelines[3]).toEqual(
+			expect.arrayContaining([
+				{
+					$match: {
+						$and: [{ grp: "a" }],
+						$or: [
+							{
+								$and: [
+									{ metadata: { $ne: null } },
+									{ metadata: { $ne: "null" } },
+								],
+							},
+							{ tag: "vip" },
+						],
+					},
+				},
+			]),
+		);
+
+		await adapter.count({
+			model: "record",
+			where: [{ field: "metadata", operator: "eq", value: null }],
+		});
+		expect(pipelines[4]).toEqual([
+			{ $match: { $or: [{ metadata: null }, { metadata: "null" }] } },
+			{ $count: "total" },
+		]);
+
+		await adapter.updateMany({
+			model: "record",
+			where: [{ field: "metadata", operator: "eq", value: null }],
+			update: { metadata: null },
+		});
+		expect(updateManyCalls[0]).toEqual({
+			filter: { $or: [{ metadata: null }, { metadata: "null" }] },
+			update: { $set: { metadata: null } },
+		});
+
+		await adapter.deleteMany({
+			model: "record",
+			where: [{ field: "metadata", operator: "eq", value: null }],
+		});
+		expect(deleteManyFilters[0]).toEqual({
+			$or: [{ metadata: null }, { metadata: "null" }],
+		});
+
+		await adapter.findOne({
+			model: "record",
+			where: [{ field: "metadata", operator: "ne", value: null }],
+		});
+		expect(pipelines[5]).toEqual(
+			expect.arrayContaining([
+				{
+					$match: {
+						$and: [{ metadata: { $ne: null } }, { metadata: { $ne: "null" } }],
+					},
+				},
+			]),
+		);
+
+		// Non-json string column remains untouched
+		await adapter.findMany({
+			model: "record",
+			where: [{ field: "note", operator: "eq", value: null }],
+		});
+		expect(pipelines[6]).toEqual(
+			expect.arrayContaining([{ $match: { note: null } }]),
+		);
+		await adapter.findMany({
+			model: "record",
+			where: [{ field: "note", operator: "ne", value: null }],
+		});
+		expect(pipelines[7]).toEqual(
+			expect.arrayContaining([{ $match: { note: { $ne: null } } }]),
+		);
+	});
+});

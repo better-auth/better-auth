@@ -816,3 +816,227 @@ describe("memory adapter mixed AND/OR where clauses", () => {
 		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2", "4"]);
 	});
 });
+
+describe("memory adapter legacy serialized json 'null' query compatibility", () => {
+	const compatPlugin = {
+		id: "json-legacy-compat",
+		schema: {
+			record: {
+				fields: {
+					grp: { type: "string" as const, required: true },
+					tag: { type: "string" as const, required: false },
+					note: { type: "string" as const, required: false },
+					metadata: { type: "json" as const, required: false },
+					mappedMeta: {
+						type: "json" as const,
+						required: false,
+						fieldName: "meta_json",
+					},
+				},
+			},
+		},
+	};
+
+	it("matches undefined, null, and legacy 'null' on eq null, excludes all on ne null, preserves AND/OR, updateMany, count, and non-json columns", async () => {
+		const db: MemoryDB = {
+			record: [
+				{
+					id: "a-legacy-null",
+					grp: "a",
+					tag: "x",
+					note: "ok",
+					metadata: "null",
+					meta_json: "null",
+				},
+				{
+					id: "a-json-hello",
+					grp: "a",
+					tag: "x",
+					note: "ok",
+					metadata: '"hello"',
+				},
+				{
+					id: "a-json-str-null",
+					grp: "a",
+					tag: "x",
+					note: "ok",
+					metadata: '"null"',
+				},
+				{
+					id: "b-legacy-null",
+					grp: "b",
+					tag: "x",
+					note: "ok",
+					metadata: "null",
+				},
+			],
+		};
+		const adapter = memoryAdapter(db)({ plugins: [compatPlugin as any] });
+
+		await adapter.create({
+			model: "record",
+			data: { id: "a-omitted", grp: "a", tag: "x", note: "null" },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "record",
+			data: {
+				id: "a-null",
+				grp: "a",
+				tag: "x",
+				note: "ok",
+				metadata: null,
+			},
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "record",
+			data: {
+				id: "a-obj",
+				grp: "a",
+				tag: "x",
+				note: "ok",
+				metadata: { role: "admin" },
+			},
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "record",
+			data: {
+				id: "a-arr",
+				grp: "a",
+				tag: "x",
+				note: "ok",
+				metadata: [1, "two"],
+			},
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "record",
+			data: {
+				id: "a-vip-obj",
+				grp: "a",
+				tag: "vip",
+				note: "ok",
+				metadata: { vip: true },
+			},
+			forceAllowId: true,
+		});
+
+		// Explicit null write stores real null (not "null")
+		expect(db.record?.find((r) => r.id === "a-null")?.metadata).toBeNull();
+
+		const eqNull = await adapter.findMany<{ id: string; metadata: unknown }>({
+			model: "record",
+			where: [
+				{ field: "grp", value: "a" },
+				{ field: "metadata", operator: "eq", value: null },
+			],
+			sortBy: { field: "id", direction: "asc" },
+		});
+		expect(eqNull.map((r) => [r.id, r.metadata])).toEqual([
+			["a-legacy-null", null],
+			["a-null", null],
+			["a-omitted", undefined],
+		]);
+
+		const neNull = await adapter.findMany<{ id: string; metadata: unknown }>({
+			model: "record",
+			where: [
+				{ field: "grp", value: "a" },
+				{ field: "metadata", operator: "ne", value: null },
+			],
+			sortBy: { field: "id", direction: "asc" },
+		});
+		expect(neNull.map((r) => [r.id, r.metadata])).toEqual([
+			["a-arr", [1, "two"]],
+			["a-json-hello", "hello"],
+			["a-json-str-null", "null"],
+			["a-obj", { role: "admin" }],
+			["a-vip-obj", { vip: true }],
+		]);
+
+		// Compound AND + OR grouping
+		const eqCompound = await adapter.findMany<{ id: string }>({
+			model: "record",
+			where: [
+				{ field: "grp", value: "a", connector: "AND" },
+				{ field: "metadata", operator: "eq", value: null, connector: "OR" },
+				{ field: "tag", value: "vip", connector: "OR" },
+			],
+			sortBy: { field: "id", direction: "asc" },
+		});
+		expect(eqCompound.map((r) => r.id)).toEqual([
+			"a-legacy-null",
+			"a-null",
+			"a-omitted",
+			"a-vip-obj",
+		]);
+
+		const neCompound = await adapter.findMany<{ id: string }>({
+			model: "record",
+			where: [
+				{ field: "grp", value: "a", connector: "AND" },
+				{ field: "metadata", operator: "ne", value: null, connector: "OR" },
+				{ field: "tag", value: "vip", connector: "OR" },
+			],
+			sortBy: { field: "id", direction: "asc" },
+		});
+		expect(neCompound.map((r) => r.id)).toEqual([
+			"a-arr",
+			"a-json-hello",
+			"a-json-str-null",
+			"a-obj",
+			"a-vip-obj",
+		]);
+
+		// Non-json string column containing literal "null" must not match eq null
+		expect(
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "note", operator: "eq", value: null }],
+			}),
+		).toEqual([]);
+
+		expect(
+			await adapter.count({
+				model: "record",
+				where: [
+					{ field: "grp", value: "a" },
+					{ field: "metadata", operator: "eq", value: null },
+				],
+			}),
+		).toBe(3);
+
+		const foundLegacy = await adapter.findOne<{ id: string }>({
+			model: "record",
+			where: [
+				{ field: "id", value: "a-legacy-null" },
+				{ field: "mappedMeta", operator: "eq", value: null },
+			],
+		});
+		expect(foundLegacy?.id).toBe("a-legacy-null");
+
+		const updated = await adapter.updateMany({
+			model: "record",
+			where: [
+				{ field: "grp", value: "b" },
+				{ field: "metadata", operator: "eq", value: null },
+			],
+			update: { metadata: null },
+		});
+		expect(updated).toBe(1);
+		expect(
+			db.record?.find((r) => r.id === "b-legacy-null")?.metadata,
+		).toBeNull();
+
+		const deleted = await adapter.deleteMany({
+			model: "record",
+			where: [
+				{ field: "grp", value: "b" },
+				{ field: "metadata", operator: "eq", value: null },
+			],
+		});
+		expect(deleted).toBe(1);
+	});
+});

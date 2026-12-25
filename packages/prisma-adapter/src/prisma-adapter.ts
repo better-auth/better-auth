@@ -315,16 +315,55 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 									? v.replace(/[\\%_]/g, "\\$&")
 									: v;
 
+					const isLegacyJsonNullField =
+						w.value === null &&
+						(config.provider === "sqlite" ||
+							config.provider === "mysql" ||
+							config.provider === "mongodb") &&
+						getFieldAttributes({ model, field: w.field })?.type === "json";
+
 					// Special handling for Prisma null semantics, for non-nullable fields this is a tautology. Skip condition.
 					if (w.operator === "ne" && w.value === null) {
+						if (isLegacyJsonNullField) {
+							// Scalar `{ not: "null" }` works across both `StringNullableFilter`
+							// (sqlite/mysql) and `JsonNullableFilter` (mongodb), whereas
+							// `{ not: { equals: "null" } }` would match a JSON object on mongodb.
+							return isNullableField(w.field)
+								? {
+										AND: [
+											{ [fieldName]: { not: null } },
+											{ [fieldName]: { not: "null" } },
+										],
+									}
+								: { [fieldName]: { not: "null" } };
+						}
 						return isNullableField(w.field)
 							? { [fieldName]: { not: null } }
 							: {};
 					}
 					if (isMongoNullMatch(w)) {
+						if (isLegacyJsonNullField) {
+							return {
+								OR: [
+									{ [fieldName]: null },
+									{ [fieldName]: { isSet: false } },
+									{ [fieldName]: "null" },
+								],
+							};
+						}
 						return {
 							OR: [{ [fieldName]: null }, { [fieldName]: { isSet: false } }],
 						};
+					}
+					if (isLegacyJsonNullField && (w.operator === "eq" || !w.operator)) {
+						return isNullableField(w.field)
+							? {
+									OR: [
+										{ [fieldName]: { equals: null } },
+										{ [fieldName]: { equals: "null" } },
+									],
+								}
+							: { [fieldName]: { equals: "null" } };
 					}
 					if (
 						(w.operator === "in" || w.operator === "not_in") &&
