@@ -607,7 +607,7 @@ describe("kysely-adapter", () => {
 			return { adapter, queries };
 		};
 
-		it("compiles MySQL native JSON null comparisons with CAST('null' AS JSON) and leaves non-json columns untouched", async () => {
+		it("compiles MySQL/MariaDB JSON null comparisons with CAST(... AS CHAR) and leaves non-json columns untouched", async () => {
 			const { adapter, queries } = compileQueries("mysql");
 
 			await adapter.findMany({
@@ -628,14 +628,14 @@ describe("kysely-adapter", () => {
 			});
 
 			expect(queries[0]!.sql).toContain(
-				"(`record`.`metadata` is null or `record`.`metadata` = CAST('null' AS JSON))",
+				"(`record`.`metadata` is null or CAST(`record`.`metadata` AS CHAR) = ?)",
 			);
-			expect(queries[0]!.parameters).toEqual(["a", "vip", 100]);
+			expect(queries[0]!.parameters).toEqual(["a", "null", "vip", 100]);
 			expect(queries[1]!.sql).toContain(
-				"(`record`.`metadata` is not null and `record`.`metadata` <> CAST('null' AS JSON))",
+				"(`record`.`metadata` is not null and CAST(`record`.`metadata` AS CHAR) <> ?)",
 			);
-			expect(queries[1]!.parameters).toEqual([100]);
-			expect(queries[2]!.sql).not.toContain("CAST('null' AS JSON)");
+			expect(queries[1]!.parameters).toEqual(["null", 100]);
+			expect(queries[2]!.sql).not.toContain("CAST(");
 		});
 
 		it("compiles MSSQL text-backed json null comparisons with parenthesized 'null' checks", async () => {

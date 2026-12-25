@@ -319,6 +319,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						w.value === null &&
 						(config.provider === "sqlite" ||
 							config.provider === "mysql" ||
+							config.provider === "sqlserver" ||
 							config.provider === "mongodb") &&
 						getFieldAttributes({ model, field: w.field })?.type === "json";
 
@@ -326,7 +327,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					if (w.operator === "ne" && w.value === null) {
 						if (isLegacyJsonNullField) {
 							// Scalar `{ not: "null" }` works across both `StringNullableFilter`
-							// (sqlite/mysql) and `JsonNullableFilter` (mongodb), whereas
+							// (sqlite/mysql/sqlserver) and `JsonNullableFilter` (mongodb), whereas
 							// `{ not: { equals: "null" } }` would match a JSON object on mongodb.
 							return isNullableField(w.field)
 								? {
@@ -345,9 +346,9 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						if (isLegacyJsonNullField) {
 							return {
 								OR: [
-									{ [fieldName]: null },
+									{ [fieldName]: { equals: null } },
 									{ [fieldName]: { isSet: false } },
-									{ [fieldName]: "null" },
+									{ [fieldName]: { equals: "null" } },
 								],
 							};
 						}

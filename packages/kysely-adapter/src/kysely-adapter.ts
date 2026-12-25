@@ -417,11 +417,17 @@ export const kyselyAdapter = (
 							if (value === null) {
 								if (isLegacyJsonNull) {
 									// Match both SQL NULL and legacy serialized JSON null written
-									// before the adapter factory stopped serializing null.
+									// before the adapter factory stopped serializing null. On
+									// MySQL/MariaDB, casting the column to CHAR works across both
+									// native JSON columns and MariaDB's LONGTEXT-backed JSON.
 									return eb.or([
 										eb(f, "is", null),
 										config?.type === "mysql"
-											? eb(f, "=", sql`CAST('null' AS JSON)`)
+											? eb(
+													sql<string>`CAST(${sql.ref(f)} AS CHAR)`,
+													"=",
+													"null",
+												)
 											: eb(f, "=", "null"),
 									]);
 								}
@@ -440,7 +446,11 @@ export const kyselyAdapter = (
 									return eb.and([
 										eb(f, "is not", null),
 										config?.type === "mysql"
-											? eb(f, "<>", sql`CAST('null' AS JSON)`)
+											? eb(
+													sql<string>`CAST(${sql.ref(f)} AS CHAR)`,
+													"<>",
+													"null",
+												)
 											: eb(f, "<>", "null"),
 									]);
 								}

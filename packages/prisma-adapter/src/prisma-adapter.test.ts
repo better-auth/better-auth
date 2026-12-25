@@ -1013,7 +1013,7 @@ describe("prisma-adapter", () => {
 			},
 		};
 
-		it.each(["sqlite", "mysql"] as const)(
+		it.each(["sqlite", "mysql", "sqlserver"] as const)(
 			"emits legacy 'null' predicates for nullable and non-nullable json fields on %s, preserving AND/OR and update grouping",
 			async (provider) => {
 				const findMany = vi.fn().mockResolvedValue([]);
@@ -1147,9 +1147,9 @@ describe("prisma-adapter", () => {
 				expect.objectContaining({
 					where: {
 						OR: [
-							{ metadata: null },
+							{ metadata: { equals: null } },
 							{ metadata: { isSet: false } },
-							{ metadata: "null" },
+							{ metadata: { equals: "null" } },
 						],
 					},
 				}),

@@ -387,20 +387,20 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						return operator === "eq" ? isNull(col) : isNotNull(col);
 					}
 					// Match both SQL NULL and legacy serialized JSON null written before
-					// the adapter factory stopped serializing null. On MySQL native
-					// `json` columns, compare via explicit JSON casts so JSON null and
-					// Drizzle's legacy double-encoded `"null"` both match unambiguously.
+					// the adapter factory stopped serializing null. On MySQL/MariaDB
+					// `json` columns, cast to CHAR so JSON null and Drizzle's legacy
+					// double-encoded `"null"` both match without `CAST(... AS JSON)`.
 					if (config.provider === "mysql" && col?.dataType === "json") {
 						return operator === "eq"
 							? or(
 									isNull(col),
-									sql`${col} = CAST('null' AS JSON)`,
-									sql`${col} = CAST('"null"' AS JSON)`,
+									sql`CAST(${col} AS CHAR) = 'null'`,
+									sql`CAST(${col} AS CHAR) = '"null"'`,
 								)!
 							: and(
 									isNotNull(col),
-									sql`${col} <> CAST('null' AS JSON)`,
-									sql`${col} <> CAST('"null"' AS JSON)`,
+									sql`CAST(${col} AS CHAR) <> 'null'`,
+									sql`CAST(${col} AS CHAR) <> '"null"'`,
 								)!;
 					}
 					return operator === "eq"

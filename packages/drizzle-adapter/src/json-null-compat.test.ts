@@ -290,11 +290,11 @@ describe("drizzle-adapter legacy serialized json 'null' query compatibility", ()
 
 		const jsonQueries = jsonCtx.captured.map((w) => dialect.sqlToQuery(w));
 		expect(jsonQueries[0]).toMatchObject({
-			sql: "(`record`.`grp` = ? and ((`record`.`metadata` is null or `record`.`metadata` = CAST('null' AS JSON) or `record`.`metadata` = CAST('\"null\"' AS JSON)) or `record`.`tag` = ?))",
+			sql: "(`record`.`grp` = ? and ((`record`.`metadata` is null or CAST(`record`.`metadata` AS CHAR) = 'null' or CAST(`record`.`metadata` AS CHAR) = '\"null\"') or `record`.`tag` = ?))",
 			params: ["a", "vip"],
 		});
 		expect(jsonQueries[1]).toMatchObject({
-			sql: "(`record`.`metadata` is not null and `record`.`metadata` <> CAST('null' AS JSON) and `record`.`metadata` <> CAST('\"null\"' AS JSON))",
+			sql: "(`record`.`metadata` is not null and CAST(`record`.`metadata` AS CHAR) <> 'null' and CAST(`record`.`metadata` AS CHAR) <> '\"null\"')",
 			params: [],
 		});
 		expect(jsonQueries[2]).toMatchObject({

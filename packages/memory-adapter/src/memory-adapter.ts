@@ -260,11 +260,21 @@ export const memoryAdapter = (
 							throw new Error(`Model ${model} not found`);
 						}
 
+						const legacyJsonNullFields = new Set(
+							where
+								.filter(
+									(clause) =>
+										clause.value === null &&
+										getFieldAttributes({ model: modelKey, field: clause.field })
+											?.type === "json",
+								)
+								.map((clause) => clause.field),
+						);
+
 						const evalClause = (record: any, clause: CleanedWhere): boolean => {
 							const { field, value, operator, mode = "sensitive" } = clause;
 							const isLegacyJsonNullField =
-								value === null &&
-								getFieldAttributes({ model: modelKey, field })?.type === "json";
+								value === null && legacyJsonNullFields.has(field);
 							const isInsensitive =
 								mode === "insensitive" &&
 								(typeof value === "string" ||
