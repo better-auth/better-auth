@@ -26,7 +26,7 @@ export function isKeyWithinGracePeriod(
 	options?: JwtOptions | undefined,
 	now = Date.now(),
 ): boolean {
-	if (!key.expiresAt) {
+	if (key.expiresAt === undefined || key.expiresAt === null) {
 		return true;
 	}
 	const expiresAtMs =

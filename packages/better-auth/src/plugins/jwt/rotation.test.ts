@@ -274,6 +274,55 @@ describe("jwt rotation", async () => {
 			vi.useRealTimers();
 		});
 
+		it.each([0, ""])(
+			"should reject falsy expiresAt value %j instead of treating it as non-expiring",
+			async (falsyExpiresAt) => {
+				const storage: Jwk[] = [];
+				let returnFalsyExpiry = false;
+
+				const { auth } = await getTestInstance({
+					plugins: [
+						jwt({
+							jwks: {
+								gracePeriod: 60,
+							},
+							jwt: {
+								expirationTime: "1h",
+							},
+							adapter: {
+								getJwks: async () =>
+									storage.map((key) => ({
+										...key,
+										expiresAt: returnFalsyExpiry
+											? (falsyExpiresAt as unknown as Date)
+											: undefined,
+									})),
+								createJwk: async (data) => {
+									const key = {
+										...data,
+										id: crypto.randomUUID(),
+									};
+									storage.push(key);
+									return key;
+								},
+							},
+						}),
+					],
+				});
+
+				const { token } = await auth.api.signJWT({
+					body: { payload: { sub: "user1" } },
+				});
+
+				returnFalsyExpiry = true;
+
+				expect((await auth.api.getJwks()).keys).toHaveLength(0);
+				await expect(auth.api.verifyJWT({ body: { token } })).resolves.toEqual({
+					payload: null,
+				});
+			},
+		);
+
 		it("should stop verifying cookie-cache JWTs signed by keys past gracePeriod", async () => {
 			vi.useFakeTimers();
 
