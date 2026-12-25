@@ -603,6 +603,22 @@ Users already signed in can manually link their account to additional social pro
   });
   ```
 
+  `linkSocial()` also requires the provider to report a verified email, unless the provider is in `trustedProviders`. Some providers, such as Facebook and X (Twitter), do not always report one. To let signed-in users link these providers without trusting them for implicit linking on sign-in, add them to `explicitLinkingProviders`:
+
+  ```ts title="auth.ts"
+  import { betterAuth } from "better-auth";
+
+  export const auth = betterAuth({
+      account: {
+          accountLinking: {
+              explicitLinkingProviders: ["facebook", "twitter"] // or "all"
+          }
+      },
+  });
+  ```
+
+  A sign-in with one of these providers is still rejected with [`account_not_linked`](/docs/reference/errors/account_not_linked) when its unverified email matches an existing user. After the user links the account, they can sign in with it. The email must still match the user's email unless `allowDifferentEmails` is enabled.
+
   By default, linking an account leaves the existing user profile untouched. Enable `updateUserInfoOnLink` to copy the provider's profile onto the user each time an account is linked. The synced fields are the same ones persisted on sign-up (`name`, `image`, and any input-allowed fields your `mapProfileToUser` adds). The user's `email` and `emailVerified` are never changed on a link, so linking a provider can't rebind the account's identity.
 
   ```ts title="auth.ts"

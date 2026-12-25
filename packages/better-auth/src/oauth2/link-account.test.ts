@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import type { BetterAuthOptions } from "@better-auth/core";
 import type {
 	DiscordProfile,
 	GoogleProfile,
@@ -860,6 +861,191 @@ describe("oauth2 - disableImplicitLinking", async () => {
 /**
  * @see https://github.com/better-auth/better-auth/issues/8742
  */
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12938
+ */
+describe("oauth2 - explicitLinkingProviders", () => {
+	type AccountLinking = NonNullable<
+		NonNullable<BetterAuthOptions["account"]>["accountLinking"]
+	>;
+
+	const sub = "google_unverified_sub";
+
+	async function setup(accountLinking: AccountLinking, providerEmail?: string) {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance({
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+						verifyIdToken: async () => true,
+					},
+				},
+				account: { accountLinking },
+			});
+		const ctx = await auth.$context;
+		const { user, headers } = await signInWithTestUser();
+		// Rules out the local-email gate as the reason a sign-in is refused.
+		await ctx.internalAdapter.updateUser(user.id, { emailVerified: true });
+
+		const idToken = await signJWT(
+			{
+				sub,
+				email: providerEmail ?? user.email,
+				email_verified: false,
+				name: "Provider Name",
+			},
+			DEFAULT_SECRET,
+		);
+		server.use(
+			http.post("https://oauth2.googleapis.com/token", () =>
+				HttpResponse.json({ access_token: "access-token", id_token: idToken }),
+			),
+		);
+
+		async function finishCallback(url: string, requestHeaders: Headers) {
+			let location = "";
+			let setCookie = "";
+			await client.$fetch("/callback/google", {
+				query: {
+					state: new URL(url).searchParams.get("state"),
+					code: "test_code",
+				},
+				headers: requestHeaders,
+				onError(context) {
+					location = context.response.headers.get("location") ?? "";
+					setCookie = context.response.headers.get("set-cookie") ?? "";
+				},
+			});
+			return { location, setCookie };
+		}
+
+		return {
+			user,
+			async linkWithRedirect() {
+				const res = await client.linkSocial(
+					{ provider: "google", callbackURL: "/settings" },
+					{ headers, onSuccess: cookieSetter(headers) },
+				);
+				return finishCallback(res.data!.url!, headers);
+			},
+			linkWithIdToken: () =>
+				client.linkSocial(
+					{ provider: "google", idToken: { token: idToken } },
+					{ headers },
+				),
+			async signIn() {
+				const signInHeaders = new Headers();
+				const res = await client.signIn.social(
+					{ provider: "google", callbackURL: "/dashboard" },
+					{ onSuccess: cookieSetter(signInHeaders) },
+				);
+				return finishCallback(res.data!.url!, signInHeaders);
+			},
+			findUser: () => ctx.internalAdapter.findUserById(user.id),
+			async linkedAccounts() {
+				const accounts = await ctx.internalAdapter.findAccounts(user.id);
+				return accounts.filter((account) => account.accountId === sub);
+			},
+		};
+	}
+
+	describe.each<{ name: string; providers: ["google"] | "all" }>([
+		{ name: "a listed provider", providers: ["google"] },
+		{ name: '"all"', providers: "all" },
+	])("with $name", ({ providers }) => {
+		it("links an unverified provider email through the redirect flow", async () => {
+			const { linkWithRedirect, linkedAccounts } = await setup({
+				explicitLinkingProviders: providers,
+			});
+			expect((await linkWithRedirect()).location).toBe("/settings");
+			expect(await linkedAccounts()).toHaveLength(1);
+		});
+
+		it("links an unverified provider email with an ID token", async () => {
+			const { linkWithIdToken, linkedAccounts } = await setup({
+				explicitLinkingProviders: providers,
+			});
+			const res = await linkWithIdToken();
+			expect(res.error).toBeNull();
+			expect(res.data).toMatchObject({ status: true, redirect: false });
+			expect(await linkedAccounts()).toHaveLength(1);
+		});
+
+		it("does not link by email on sign-in", async () => {
+			const { signIn, linkedAccounts } = await setup({
+				explicitLinkingProviders: providers,
+			});
+			const { location, setCookie } = await signIn();
+			expect(location).toContain("error=account_not_linked");
+			expect(setCookie).not.toContain("session_token");
+			expect(await linkedAccounts()).toHaveLength(0);
+		});
+	});
+
+	it("lets the user sign in with the provider after an explicit link", async () => {
+		const { linkWithRedirect, signIn, linkedAccounts } = await setup({
+			explicitLinkingProviders: ["google"],
+		});
+		await linkWithRedirect();
+		const { location, setCookie } = await signIn();
+		expect(location).toBe("/dashboard");
+		expect(setCookie).toContain("session_token");
+		expect(await linkedAccounts()).toHaveLength(1);
+	});
+
+	it.each<{ name: string; accountLinking: AccountLinking }>([
+		{
+			name: "the provider is not listed",
+			accountLinking: { explicitLinkingProviders: ["facebook"] },
+		},
+		{
+			name: "account linking is disabled",
+			accountLinking: { enabled: false, explicitLinkingProviders: "all" },
+		},
+	])("refuses both flows when $name", async ({ accountLinking }) => {
+		const { linkWithRedirect, linkWithIdToken, linkedAccounts } =
+			await setup(accountLinking);
+		expect((await linkWithRedirect()).location).toContain(
+			"error=unable_to_link_account",
+		);
+		expect((await linkWithIdToken()).error?.code).toBe("LINKING_NOT_ALLOWED");
+		expect(await linkedAccounts()).toHaveLength(0);
+	});
+
+	it("still requires allowDifferentEmails for a different email", async () => {
+		const { linkWithRedirect, linkWithIdToken, linkedAccounts } = await setup(
+			{ explicitLinkingProviders: ["google"] },
+			"other@example.com",
+		);
+		expect((await linkWithRedirect()).location).toContain(
+			"error=email_does_not_match",
+		);
+		expect((await linkWithIdToken()).error?.code).toBe(
+			"LINKING_DIFFERENT_EMAILS_NOT_ALLOWED",
+		);
+		expect(await linkedAccounts()).toHaveLength(0);
+	});
+
+	it("links a different unverified email and keeps the user's own email", async () => {
+		const { linkWithRedirect, linkedAccounts, findUser, user } = await setup(
+			{
+				explicitLinkingProviders: ["google"],
+				allowDifferentEmails: true,
+				updateUserInfoOnLink: true,
+			},
+			"other@example.com",
+		);
+		expect((await linkWithRedirect()).location).toBe("/settings");
+		expect(await linkedAccounts()).toHaveLength(1);
+		expect(await findUser()).toMatchObject({
+			name: "Provider Name",
+			email: user.email,
+			emailVerified: true,
+		});
+	});
+});
+
 describe("oauth2 - updateUserInfoOnLink via callback", async () => {
 	const { auth, client, cookieSetter } = await getTestInstance({
 		socialProviders: {
