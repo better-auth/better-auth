@@ -45,7 +45,7 @@ export const googleRecaptcha = async ({
 	siteVerifyURL,
 	captchaResponse,
 	secretKey,
-	minScore = 0.5,
+	minScore,
 	remoteIP,
 	expectedAction,
 	allowedHostnames,
@@ -75,9 +75,14 @@ export const googleRecaptcha = async ({
 			status: 403,
 		});
 
+	const hasExplicitMinScore = minScore !== undefined;
+	const effectiveMinScore = minScore ?? 0.5;
+
 	if (
 		!response.data.success ||
-		(isV3(response.data) && response.data.score < minScore)
+		(isV3(response.data)
+			? response.data.score < effectiveMinScore
+			: hasExplicitMinScore)
 	) {
 		return verificationFailed();
 	}
