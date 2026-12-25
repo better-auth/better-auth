@@ -143,6 +143,65 @@ export function parseAccountOutput<T extends Account>(
 	return rest;
 }
 
+function validateFieldType(
+	key: string,
+	value: unknown,
+	field: DBFieldAttribute,
+): void {
+	if (value === null && !field.required) {
+		return;
+	}
+	const type = field.type;
+	let valid = true;
+	let expected: string;
+
+	if (Array.isArray(type)) {
+		expected = `one of: ${type.join(", ")}`;
+		valid = typeof value === "string" && type.includes(value);
+	} else {
+		expected = type;
+		switch (type) {
+			case "string":
+				valid = typeof value === "string";
+				break;
+			case "number":
+				valid = typeof value === "number" && Number.isFinite(value);
+				break;
+			case "boolean":
+				valid = typeof value === "boolean";
+				break;
+			case "date":
+				valid =
+					(value instanceof Date && !Number.isNaN(value.getTime())) ||
+					(typeof value === "string" && !Number.isNaN(Date.parse(value)));
+				break;
+			case "string[]":
+				valid =
+					Array.isArray(value) && value.every((item) => typeof item === "string");
+				break;
+			case "number[]":
+				valid =
+					Array.isArray(value) &&
+					value.every((item) => typeof item === "number" && Number.isFinite(item));
+				break;
+			case "json":
+				valid =
+					value !== undefined &&
+					typeof value !== "function" &&
+					typeof value !== "symbol" &&
+					typeof value !== "bigint";
+				break;
+		}
+	}
+
+	if (!valid) {
+		throw APIError.from("BAD_REQUEST", {
+			...BASE_ERROR_CODES.VALIDATION_ERROR,
+			message: `Invalid type for ${key}: expected ${expected}`,
+		});
+	}
+}
+
 export function parseInputData<T extends Record<string, any>>(
 	data: T,
 	schema: {
@@ -194,6 +253,9 @@ export function parseInputData<T extends Record<string, any>>(
 			if (field.transform?.input && data[key] !== undefined) {
 				parsedData[key] = field.transform?.input(data[key]);
 				continue;
+			}
+			if (data[key] !== undefined) {
+				validateFieldType(key, data[key], field);
 			}
 			parsedData[key] = data[key];
 			continue;
