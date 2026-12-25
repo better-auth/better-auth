@@ -13,6 +13,35 @@ import type { JWSAlgorithms, Jwk, JwtOptions } from "./types";
 export const DEFAULT_JWK_ALG = "EdDSA";
 
 /**
+ * Default grace period in seconds that rotated JWKS keys remain valid for verification.
+ */
+export const DEFAULT_JWKS_GRACE_PERIOD = 60 * 60 * 24 * 30;
+
+/**
+ * Returns whether a JWKS key is still valid for verification within `jwks.gracePeriod`.
+ * Keys without an `expiresAt` timestamp do not expire.
+ */
+export function isKeyWithinGracePeriod(
+	key: Pick<Jwk, "expiresAt">,
+	options?: JwtOptions | undefined,
+	now = Date.now(),
+): boolean {
+	if (!key.expiresAt) {
+		return true;
+	}
+	const expiresAtMs =
+		key.expiresAt instanceof Date
+			? key.expiresAt.getTime()
+			: new Date(key.expiresAt).getTime();
+	if (Number.isNaN(expiresAtMs)) {
+		return false;
+	}
+	const gracePeriodMs =
+		(options?.jwks?.gracePeriod ?? DEFAULT_JWKS_GRACE_PERIOD) * 1000;
+	return expiresAtMs + gracePeriodMs > now;
+}
+
+/**
  * Algorithm for new keys.
  */
 export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
