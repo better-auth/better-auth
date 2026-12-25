@@ -132,9 +132,11 @@ describe("device authorization plugin input validation", () => {
 		expect(options).toMatchInlineSnapshot(`
 			{
 			  "deviceCodeLength": 40,
+			  "storeDeviceCode": "plain",
 			  "expiresIn": "30m",
 			  "interval": "5s",
 			  "userCodeLength": 8,
+			  "storeUserCode": "plain",
 			}
 		`);
 	});
@@ -149,9 +151,11 @@ describe("device authorization plugin input validation", () => {
 		expect(options).toMatchInlineSnapshot(`
 			{
 			  "deviceCodeLength": 50,
+			  "storeDeviceCode": "plain",
 			  "expiresIn": "1m",
 			  "interval": "2s",
 			  "userCodeLength": 10,
+			  "storeUserCode": "plain",
 			}
 		`);
 	});
