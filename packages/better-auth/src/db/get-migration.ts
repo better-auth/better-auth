@@ -867,23 +867,27 @@ export async function getMigrations(
 					? `varchar(${tableIndexStringLength})`
 					: field.unique
 						? "varchar(255)"
-						: field.references
+						: field.references?.field === "id"
 							? "varchar(36)"
-							: field.sortable
+							: field.references
 								? "varchar(255)"
-								: field.index
+								: field.sortable
 									? "varchar(255)"
-									: "text",
+									: field.index
+										? "varchar(255)"
+										: "text",
 				mssql: tableIndexStringLength
 					? `varchar(${tableIndexStringLength})`
 					: field.unique || field.sortable
 						? "varchar(255)"
-						: field.references
+						: field.references?.field === "id"
 							? "varchar(36)"
-							: // mssql deprecated `text`, and the alternative is `varchar(max)`.
-								// Kysely type interface doesn't support `text`, so we set this to `varchar(8000)` as
-								// that's the max length for `varchar`
-								"varchar(8000)",
+							: field.references
+								? "varchar(255)"
+								: // mssql deprecated `text`, and the alternative is `varchar(max)`.
+									// Kysely type interface doesn't support `text`, so we set this to `varchar(8000)` as
+									// that's the max length for `varchar`
+									"varchar(8000)",
 			},
 			boolean: {
 				sqlite: "integer",
