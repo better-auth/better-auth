@@ -1646,26 +1646,35 @@ export interface OAuthOptions<
 		ctx: GenericEndpointContext;
 	}) => Promise<Record<string, string> | null>;
 	/**
-	 * DPoP proof validation settings.
+	 * DPoP proof validation settings, or `false` to turn DPoP off.
 	 *
 	 * DPoP is enabled by default when a client or resource asks for DPoP-bound
-	 * access tokens. These values tune proof validation without changing that
-	 * contract.
+	 * access tokens. The object form tunes proof validation without changing
+	 * that contract.
+	 *
+	 * Set `false` when your resource servers accept only bearer tokens. The
+	 * provider then stops advertising DPoP, ignores DPoP proofs and `dpop_jkt`
+	 * on new grants, and registers clients with
+	 * `dpop_bound_access_tokens: false`. Tokens that are already DPoP-bound stay
+	 * bound, including the tokens a bound refresh token is exchanged for. A
+	 * resource cannot set `dpopBoundAccessTokensRequired` with `false`.
 	 */
-	dpop?: {
-		/**
-		 * Accepted age of a DPoP proof JWT in seconds.
-		 *
-		 * @default 300
-		 */
-		proofMaxAgeSeconds?: number;
-		/**
-		 * Supported JWS algorithms for DPoP proof JWTs.
-		 *
-		 * @default ["EdDSA", "ES256", "ES512", "PS256", "RS256"]
-		 */
-		signingAlgorithms?: JWSAlgorithms[];
-	};
+	dpop?:
+		| false
+		| {
+				/**
+				 * Accepted age of a DPoP proof JWT in seconds.
+				 *
+				 * @default 300
+				 */
+				proofMaxAgeSeconds?: number;
+				/**
+				 * Supported JWS algorithms for DPoP proof JWTs.
+				 *
+				 * @default ["EdDSA", "ES256", "ES512", "PS256", "RS256"]
+				 */
+				signingAlgorithms?: JWSAlgorithms[];
+		  };
 }
 
 export interface OAuthAuthorizationQuery {

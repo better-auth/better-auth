@@ -224,6 +224,26 @@ oauthProvider({
 
 To verify DPoP-bound tokens in your API, see [Protect your API](/docs/plugins/oauth-provider/resource-server#verify-access-tokens).
 
+### Turn DPoP off
+
+If your APIs accept only bearer tokens, a client that sees DPoP in discovery can get a bound token that your APIs refuse. Set `dpop: false` to issue bearer tokens instead:
+
+```ts title="auth.ts"
+oauthProvider({
+  dpop: false,
+})
+```
+
+With `dpop: false`, the provider:
+
+* Leaves `dpop_signing_alg_values_supported` out of its metadata.
+* Ignores the `DPoP` header on the token request and `dpop_jkt` on the authorization request, and returns `token_type: "Bearer"`.
+* Registers a client that asks for `dpop_bound_access_tokens: true` with `false`, and ignores the stored value of existing clients.
+
+A resource cannot require bound tokens in this mode. The provider throws at startup if `resources` contains one with `dpopBoundAccessTokensRequired: true`, and the token endpoint returns `invalid_target` for one stored in the database.
+
+Tokens that are already bound stay bound. A bound refresh token still needs a proof from its key and returns bound tokens, so those clients must authorize again to get bearer tokens.
+
 ## Custom claims
 
 To add claims to access tokens, set `customAccessTokenClaims`. It receives `user`, `scopes`, `referenceId`, `resources`, and the client's `metadata`. It returns an object of claims to add. Use namespaced claim names, and see [RFC 9068 §2.2](https://datatracker.ietf.org/doc/html/rfc9068#section-2.2) for the claims the provider already sets. To stop a token from being issued, for example when the user has left the organization, throw from the callback.

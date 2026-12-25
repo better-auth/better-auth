@@ -252,6 +252,38 @@ describe("mcp plugin", async () => {
 		});
 
 		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12030
+		 */
+		it("does not advertise DPoP when it is turned off", async () => {
+			const bearerBaseUrl = "http://localhost:3013";
+			const resource = `${bearerBaseUrl}/mcp`;
+			const { customFetchImpl: bearerFetch } = await getTestInstance({
+				baseURL: bearerBaseUrl,
+				plugins: [
+					jwt(),
+					mcp({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resource,
+						dpop: false,
+					}),
+				],
+			});
+
+			const response = await bearerFetch(
+				`${bearerBaseUrl}/.well-known/oauth-protected-resource/mcp`,
+				{ method: "GET" },
+			);
+			expect(response.status).toBe(200);
+			const metadata = await response.json();
+			expect(metadata).toMatchObject({
+				resource,
+				bearer_methods_supported: ["header"],
+			});
+			expect(metadata).not.toHaveProperty("dpop_signing_alg_values_supported");
+		});
+
+		/**
 		 * Released behavior: the document is served at the path with the trailing
 		 * slash removed, and its `resource` stays the configured identifier.
 		 * @see https://www.rfc-editor.org/rfc/rfc9728#section-3.3

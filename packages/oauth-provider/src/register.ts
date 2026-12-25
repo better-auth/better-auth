@@ -19,6 +19,7 @@ import { generateRandomString } from "better-auth/crypto";
 import { toExpJWT } from "better-auth/plugins";
 import { assertValidClientJwks } from "./client-jwks";
 import { stripReservedOAuthClientMetadataExtensions } from "./client-metadata";
+import { resolveDpopBoundAccessTokens } from "./dpop";
 import {
 	getClientDiscoveries,
 	getSupportedAuthMethods,
@@ -1017,6 +1018,10 @@ async function persistOAuthClientRegistration(
 		client_secret: storedClientSecret,
 		client_id_issued_at: iat,
 		require_pkce: requirePKCE,
+		dpop_bound_access_tokens: resolveDpopBoundAccessTokens(
+			opts,
+			body.dpop_bound_access_tokens,
+		),
 		user_id: owner?.referenceId ? undefined : owner?.userId,
 		reference_id: owner?.referenceId,
 	});
