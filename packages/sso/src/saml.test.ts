@@ -20,9 +20,8 @@ import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { APIError } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
-import { anonymousClient } from "better-auth/client/plugins";
 import { parseSetCookieHeader, setCookieToHeader } from "better-auth/cookies";
-import { anonymous, bearer } from "better-auth/plugins";
+import { bearer } from "better-auth/plugins";
 import { getHttpTestInstance, getTestInstance } from "better-auth/test";
 import bodyParser from "body-parser";
 import type {
@@ -2234,72 +2233,6 @@ describe("SAML SSO", async () => {
 		expect(response.status).toBe(302);
 		const redirectLocation = response.headers.get("location") || "";
 		expect(redirectLocation).toContain("error=signup_disabled");
-	});
-
-	it("should link the anonymous account when the SAML response carries the session cookie", async () => {
-		const onLinkAccount = vi.fn();
-		const { auth, client, signInWithTestUser, cookieSetter } =
-			await getTestInstance(
-				{
-					plugins: [
-						anonymous({ onLinkAccount }),
-						sso({ saml: { enableInResponseToValidation: false } }),
-					],
-				},
-				{ clientOptions: { plugins: [anonymousClient()] } },
-			);
-		const { headers } = await signInWithTestUser();
-		await auth.api.registerSSOProvider({
-			body: {
-				providerId: "saml-guest-provider",
-				issuer: "http://localhost:8081",
-				domain: "http://localhost:8081",
-				samlConfig: {
-					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
-					cert: certificate,
-					wantAssertionsSigned: false,
-					signatureAlgorithm: "sha256",
-					digestAlgorithm: "sha256",
-					idpMetadata: { metadata: idpMetadata },
-					spMetadata: { metadata: spMetadata },
-					identifierFormat:
-						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
-				},
-			},
-			headers,
-		});
-		const guestHeaders = new Headers();
-		const guest = await client.signIn.anonymous({
-			fetchOptions: { onSuccess: cookieSetter(guestHeaders) },
-		});
-		const guestId = guest.data!.user.id;
-		const { data } = await betterFetch<{ samlResponse: string }>(
-			"http://localhost:8081/api/sso/saml2/idp/post",
-		);
-
-		const response = await auth.handler(
-			new Request(
-				"http://localhost:3000/api/auth/sso/saml2/sp/acs/saml-guest-provider",
-				{
-					method: "POST",
-					headers: {
-						"Content-Type": "application/x-www-form-urlencoded",
-						cookie: guestHeaders.get("cookie")!,
-					},
-					body: new URLSearchParams({ SAMLResponse: data!.samlResponse }),
-				},
-			),
-		);
-
-		expect(response.status).toBe(302);
-		expect(response.headers.get("location")).not.toContain("error=");
-		expect(onLinkAccount).toHaveBeenCalledOnce();
-		expect(onLinkAccount.mock.calls[0]![0]).toMatchObject({
-			anonymousUser: { user: { id: guestId } },
-			newUser: { user: { email: "test@email.com" } },
-		});
-		const { internalAdapter } = await auth.$context;
-		expect(await internalAdapter.findUserById(guestId)).toBeNull();
 	});
 
 	it("should reject SAML ACS (IdP-initiated) when disableImplicitSignUp is true and user doesn't exist", async () => {

@@ -349,7 +349,6 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 							ctx.path?.startsWith("/phone-number/verify") ||
 							ctx.path?.startsWith("/siwe/verify") ||
 							ctx.path?.startsWith("/sso/callback") ||
-							ctx.path?.startsWith("/sso/saml2/sp/acs") ||
 							ctx.path?.startsWith("/verify-email") ||
 							false
 						);
