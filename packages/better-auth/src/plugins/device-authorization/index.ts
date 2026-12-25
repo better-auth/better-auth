@@ -98,6 +98,18 @@ export const deviceAuthorizationOptionsSchema = z.object({
 		.describe(
 			"Function to generate a user code. If not provided, a default random string generator will be used.",
 		),
+	storeDeviceCode: z
+		.union([
+			z.enum(["plain", "hashed"]),
+			z.custom<{ hash: (code: string) => Promise<string> }>(val => typeof val === "object" && val !== null && "hash" in val && typeof val.hash === "function"),
+		])
+		.default("plain"),
+	storeUserCode: z
+		.union([
+			z.enum(["plain", "hashed"]),
+			z.custom<{ hash: (code: string) => Promise<string> }>(val => typeof val === "object" && val !== null && "hash" in val && typeof val.hash === "function"),
+		])
+		.default("plain"),
 	validateClient: z
 		.custom<(clientId: string) => boolean | Promise<boolean>>(
 			(val) => typeof val === "function",

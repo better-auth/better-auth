@@ -2,6 +2,8 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
+import { base64Url } from "@better-auth/utils/base64";
+import { createHMAC } from "@better-auth/utils/hash";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
 import { generateRandomString } from "../../crypto";
@@ -21,7 +23,47 @@ import { DEVICE_AUTHORIZATION_CODE_MAX_LENGTH } from "./schema";
 const defaultCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
 
-const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+$`, "i");
+const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+import type { GenericEndpointContext } from "@better-auth/core";
+import { createAuthEndpoint } from "@better-auth/core/api";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
+import { APIError } from "@better-auth/core/error";
+import { base64Url } from "@better-auth/utils/base64";
+import { createHMAC } from "@better-auth/utils/hash";
+import * as z from "zod";
+import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
+import { generateRandomString } from "../../crypto";
+import type { User } from "../../types";
+import type { Where } from "../../types/adapter";
+import { ms } from "../../utils/time";
+import type {
+	DeviceAuthorizationGrant,
+	DeviceAuthorizationOptions,
+	DeviceAuthorizationRequest,
+} from ".";
+import { DEVICE_AUTHORIZATION_ERROR_CODES } from "./error-codes";
+import type { DeviceCode } from "./schema";
+import { DEVICE_AUTHORIZATION_CODE_MAX_LENGTH } from "./schema";
+
+/* cspell:disable-next-line */
+const defaultCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
+
+, "i");
+
+async function hashDeviceAuthorizationCode(
+	ctx: GenericEndpointContext,
+	option: DeviceAuthorizationOptions["storeDeviceCode"] | DeviceAuthorizationOptions["storeUserCode"],
+	code: string,
+) {
+	if (option === "hashed") {
+		const hash = await createHMAC("SHA-256", ctx.context.secretConfig).digest(
+			new TextEncoder().encode(code),
+		);
+		return base64Url.encode(new Uint8Array(hash), { padding: false });
+	}
+	if (typeof option === "object") return option.hash(code);
+	return code;
+}
 
 function validateGeneratedCode(code: unknown, label: "device" | "user") {
 	if (typeof code !== "string") {
@@ -48,14 +90,16 @@ function normalizeUserCode(userCode: string) {
  */
 async function findDeviceCodeByUserCode(
 	ctx: GenericEndpointContext,
+	opts: DeviceAuthorizationOptions,
 	userCode: string,
 ) {
 	const findByUserCode = async (value: string) => {
+		const storedValue = await hashDeviceAuthorizationCode(ctx, opts.storeUserCode, value);
 		const deviceCode = await ctx.context.adapter.findOne<DeviceCode>({
 			model: "deviceCode",
-			where: [{ field: "userCode", value }],
+			where: [{ field: "userCode", value: storedValue }],
 		});
-		return deviceCode?.userCode === value ? deviceCode : null;
+		return deviceCode?.userCode === storedValue ? deviceCode : null;
 	};
 
 	const exactDeviceCode = await findByUserCode(userCode);
@@ -370,14 +414,18 @@ Follow [rfc8628#section-3.2](https://datatracker.ietf.org/doc/html/rfc8628#secti
 			) {
 				const deviceCode = await generateDeviceCode();
 				const userCode = await generateUserCode();
+				const [storedDeviceCode, storedUserCode] = await Promise.all([
+					hashDeviceAuthorizationCode(ctx, opts.storeDeviceCode, deviceCode),
+					hashDeviceAuthorizationCode(ctx, opts.storeUserCode, userCode),
+				]);
 
 				try {
 					await ctx.context.adapter.create({
 						model: "deviceCode",
 						data: {
 							...grantAuthorization?.deviceCodeFields,
-							deviceCode,
-							userCode,
+							deviceCode: storedDeviceCode,
+							userCode: storedUserCode,
 							userId: request.user_id || null, // An empty user_id is treated as omitted, per RFC 8628 section 3.1
 							expiresAt,
 							status: "pending",
@@ -479,6 +527,7 @@ export async function redeemDeviceCode<
 >(input: {
 	ctx: GenericEndpointContext;
 	deviceCode: string;
+	storedDeviceCode?: string;
 	authorizeRedemption: (
 		deviceCode: DeviceCode & DeviceCodeFields,
 	) =>
@@ -499,7 +548,7 @@ export async function redeemDeviceCode<
 		DeviceCode & DeviceCodeFields
 	>({
 		model: "deviceCode",
-		where: [{ field: "deviceCode", value: input.deviceCode }],
+		where: [{ field: "deviceCode", value: input.storedDeviceCode ?? input.deviceCode }],
 	});
 	if (!deviceCodeRecord) {
 		throw new APIError("BAD_REQUEST", {
@@ -679,6 +728,7 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 		},
 		async (ctx) => {
 			const { device_code, client_id } = ctx.body;
+			const storedDeviceCode = await hashDeviceAuthorizationCode(ctx, opts.storeDeviceCode, device_code);
 
 			if (opts.validateClient) {
 				const isValid = await opts.validateClient(client_id);
@@ -693,6 +743,7 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 			const { claimedDeviceCode, user } = await redeemDeviceCode({
 				ctx,
 				deviceCode: device_code,
+				storedDeviceCode,
 				authorizeRedemption: async (deviceCodeRecord) => {
 					if (
 						deviceCodeRecord.clientId &&
@@ -813,7 +864,7 @@ export const deviceVerify = <
 		},
 		async (ctx) => {
 			const { user_code } = ctx.query;
-			const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, user_code);
+			const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, opts, user_code);
 
 			if (!deviceCodeRecord) {
 				throw new APIError("BAD_REQUEST", {
@@ -952,7 +1003,7 @@ export const deviceApprove = createAuthEndpoint(
 		}
 
 		const { userCode } = ctx.body;
-		const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, userCode);
+		const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, opts, userCode);
 
 		if (!deviceCodeRecord) {
 			throw new APIError("BAD_REQUEST", {
@@ -1075,7 +1126,7 @@ export const deviceDeny = createAuthEndpoint(
 		}
 
 		const { userCode } = ctx.body;
-		const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, userCode);
+		const deviceCodeRecord = await findDeviceCodeByUserCode(ctx, opts, userCode);
 
 		if (!deviceCodeRecord) {
 			throw new APIError("BAD_REQUEST", {
