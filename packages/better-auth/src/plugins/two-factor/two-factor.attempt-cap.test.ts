@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -8,6 +8,10 @@ import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
 import { DEFAULT_TWO_FACTOR_ALLOWED_ATTEMPTS } from "./constant";
 import { createTotpCodes } from "./test-utils";
 import type { TwoFactorTable } from "./types";
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /**
  * A single 2FA sign-in challenge must grant only a bounded number of guesses.

@@ -4,7 +4,7 @@ import type {
 } from "@better-auth/core";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { createAdapterFactory } from "@better-auth/core/db/adapter";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../adapters/memory-adapter";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
@@ -15,6 +15,10 @@ import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
 import { createTotpCodes } from "./test-utils";
 import type { TwoFactorOptions, TwoFactorTable } from "./types";
 import { recordTwoFactorFailure } from "./verify-two-factor";
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /**
  * Account-level lockout caps consecutive failed second-factor verifications per

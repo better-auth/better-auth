@@ -1,4 +1,5 @@
 import { createOTP } from "@better-auth/utils/otp";
+import { vi } from "vitest";
 
 const PERIOD_MS = 30_000;
 
@@ -13,12 +14,17 @@ const MIN_VALID_MS = 10_000;
  * since each step verifies only once.
  *
  * Steps closest to leaving the window are skipped while they have less than
- * `MIN_VALID_MS` left, and when every unused step in the window is taken it
- * waits for the next step instead of failing. A slow request on CI therefore
- * cannot see its code expire before the server checks it.
+ * `MIN_VALID_MS` left, and a step whose code repeats the previous code is
+ * skipped because verifying that code spent both steps. When every unused
+ * step in the window is taken, the mocked clock advances to the next step
+ * instead of waiting in real time, so a slow request on CI cannot see its
+ * code expire before the server checks it and the helper cannot outrun the
+ * test timeout. Only `Date` is faked, and callers restore real timers after
+ * each test.
  */
 export function createTotpCodes(secret: string) {
 	let lastStep = Number.NEGATIVE_INFINITY;
+	let lastCode: string | undefined;
 	return async () => {
 		for (;;) {
 			const now = Date.now();
@@ -28,13 +34,16 @@ export function createTotpCodes(secret: string) {
 				step <= current + 1;
 				step++
 			) {
-				if ((step + 2) * PERIOD_MS - now >= MIN_VALID_MS) {
-					lastStep = step;
-					return createOTP(secret).hotp(step);
-				}
+				if ((step + 2) * PERIOD_MS - now < MIN_VALID_MS) continue;
+				const code = await createOTP(secret).hotp(step);
+				lastStep = step;
+				if (code === lastCode) continue;
+				lastCode = code;
+				return code;
 			}
 			const remaining = PERIOD_MS - (now % PERIOD_MS);
-			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(now + remaining + 50);
 		}
 	};
 }

@@ -8,6 +8,7 @@ import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
+import { createTotpCodes } from "./test-utils";
 import type { TwoFactorTable } from "./types";
 
 function createSecondaryStorage() {
@@ -643,6 +644,51 @@ describe("TOTP codes verify only once", () => {
 			200, 401,
 		]);
 		expect(responses.filter(hasSessionCookie)).toHaveLength(1);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13533
+ */
+describe("createTotpCodes", () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2026-01-01T00:00:10.000Z"));
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("advances the fake clock instead of waiting in real time", async () => {
+		const step = Math.floor(Date.now() / 30_000);
+		const nextTotp = createTotpCodes(SHARED_CODE_SECRET);
+		await nextTotp();
+		await nextTotp();
+		await nextTotp();
+
+		const started = performance.now();
+		const fourth = await nextTotp();
+
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(Date.now()).toBeGreaterThanOrEqual((step + 1) * 30_000);
+		expect(fourth).toBe(await createOTP(SHARED_CODE_SECRET).hotp(step + 2));
+	}, 3_000);
+
+	it("skips a step whose code repeats the previous code", async () => {
+		vi.setSystemTime(new Date((SHARED_CODE_STEP + 1) * 30_000 + 10_000));
+		const nextTotp = createTotpCodes(SHARED_CODE_SECRET);
+
+		const first = await nextTotp();
+		const second = await nextTotp();
+
+		expect(first).toBe(
+			await createOTP(SHARED_CODE_SECRET).hotp(SHARED_CODE_STEP),
+		);
+		expect(second).not.toBe(first);
+		expect(second).toBe(
+			await createOTP(SHARED_CODE_SECRET).hotp(SHARED_CODE_STEP + 2),
+		);
 	});
 });
 

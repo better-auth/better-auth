@@ -2,7 +2,7 @@ import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { createOTP } from "@better-auth/utils/otp";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -13,6 +13,10 @@ import { username } from "../username";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
 import { createTotpCodes } from "./test-utils";
 import type { TwoFactorTable, UserWithTwoFactor } from "./types";
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /**
  * Regression coverage for the duplicate `Set-Cookie` leak on a 2FA-required
