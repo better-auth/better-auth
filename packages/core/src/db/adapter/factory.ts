@@ -263,6 +263,7 @@ export const createAdapterFactory =
 					}
 				} else if (
 					config.supportsJSON === false &&
+					newValue !== null &&
 					typeof newValue === "object" &&
 					fieldAttributes.type === "json"
 				) {
@@ -595,6 +596,7 @@ export const createAdapterFactory =
 
 				if (
 					fieldAttr.type === "json" &&
+					value !== null &&
 					typeof value === "object" &&
 					!config.supportsJSON
 				) {

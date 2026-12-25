@@ -507,6 +507,178 @@ describe("createAdapterFactory serial id where values", () => {
 	});
 });
 
+describe("createAdapterFactory json null handling when supportsJSON is false", () => {
+	function createJsonCapturingAdapter() {
+		const seenCreates: Record<string, unknown>[] = [];
+		const seenUpdates: Record<string, unknown>[] = [];
+		const seenWhere: CleanedWhere[][] = [];
+		const adapter = createAdapterFactory({
+			config: {
+				adapterId: "test-adapter",
+				adapterName: "Test Adapter",
+				supportsJSON: false,
+			},
+			adapter: () =>
+				createCustomAdapter({
+					create: async ({ data }) => {
+						seenCreates.push(data);
+						return data;
+					},
+					update: async ({ update, where }) => {
+						seenUpdates.push(update as Record<string, unknown>);
+						seenWhere.push(where);
+						return update;
+					},
+					updateMany: async ({ update, where }) => {
+						seenUpdates.push(update as Record<string, unknown>);
+						seenWhere.push(where);
+						return 1;
+					},
+					findMany: async <T>(
+						params: Parameters<CustomAdapter["findMany"]>[0],
+					) => {
+						if (params.where) {
+							seenWhere.push(params.where);
+						}
+						return [] as T[];
+					},
+				}),
+		})({
+			user: {
+				additionalFields: {
+					metadata: { type: "json", required: false },
+				},
+			},
+		});
+		return { adapter, seenCreates, seenUpdates, seenWhere };
+	}
+
+	it("preserves null in create, update, and updateMany while stringifying non-null JSON values", async () => {
+		const { adapter, seenCreates, seenUpdates } = createJsonCapturingAdapter();
+
+		await adapter.create({
+			model: "user",
+			data: {
+				name: "Null User",
+				email: "null@example.com",
+				emailVerified: false,
+				metadata: null,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await adapter.create({
+			model: "user",
+			data: {
+				name: "Object User",
+				email: "obj@example.com",
+				emailVerified: false,
+				metadata: { role: "admin" },
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await adapter.create({
+			model: "user",
+			data: {
+				name: "Array User",
+				email: "arr@example.com",
+				emailVerified: false,
+				metadata: [1, "two"],
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await adapter.update({
+			model: "user",
+			where: [{ field: "id", value: "user-1" }],
+			update: { metadata: null },
+		});
+		await adapter.updateMany({
+			model: "user",
+			where: [{ field: "id", value: "user-1" }],
+			update: { metadata: null },
+		});
+
+		expect(seenCreates.map((row) => row.metadata)).toEqual([
+			null,
+			'{"role":"admin"}',
+			'[1,"two"]',
+		]);
+		expect(seenUpdates.map((row) => row.metadata)).toEqual([null, null]);
+	});
+
+	it("preserves null in eq and ne where clauses while stringifying non-null JSON filters", async () => {
+		const { adapter, seenWhere } = createJsonCapturingAdapter();
+
+		await adapter.findMany({
+			model: "user",
+			where: [{ field: "metadata", operator: "eq", value: null }],
+		});
+		await adapter.findMany({
+			model: "user",
+			where: [{ field: "metadata", operator: "ne", value: null }],
+		});
+		await adapter.findMany({
+			model: "user",
+			where: [{ field: "metadata", operator: "eq", value: ["a", "b"] }],
+		});
+		await adapter.findMany({
+			model: "user",
+			where: [
+				{
+					field: "metadata",
+					operator: "eq",
+					value: { role: "admin" } as unknown as Where["value"],
+				},
+			],
+		});
+
+		expect(seenWhere.map(([w]) => w!.value)).toEqual([
+			null,
+			null,
+			'["a","b"]',
+			'{"role":"admin"}',
+		]);
+	});
+
+	it("decodes both SQL null and legacy stringified 'null' outputs as null", async () => {
+		const rows = [
+			{ id: "1", metadata: null },
+			{ id: "2", metadata: "null" },
+			{ id: "3", metadata: '{"ok":true}' },
+		];
+		const adapter = createAdapterFactory({
+			config: {
+				adapterId: "test-adapter",
+				adapterName: "Test Adapter",
+				supportsJSON: false,
+			},
+			adapter: () =>
+				createCustomAdapter({
+					findMany: async <T>() => rows as T[],
+				}),
+		})({
+			user: {
+				additionalFields: {
+					metadata: { type: "json", required: false },
+				},
+			},
+		});
+
+		const result = await adapter.findMany<{ id: string; metadata: unknown }>({
+			model: "user",
+			select: ["id", "metadata"],
+		});
+
+		expect(result).toEqual([
+			{ id: "1", metadata: null },
+			{ id: "2", metadata: null },
+			{ id: "3", metadata: { ok: true } },
+		]);
+	});
+});
+
 /**
  * @see https://cwe.mitre.org/data/definitions/367.html
  */

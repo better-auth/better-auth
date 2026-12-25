@@ -2,6 +2,12 @@ import { DatabaseSync } from "node:sqlite";
 import {
 	DummyDriver,
 	Kysely,
+	MssqlAdapter,
+	MssqlIntrospector,
+	MssqlQueryCompiler,
+	MysqlAdapter,
+	MysqlIntrospector,
+	MysqlQueryCompiler,
 	PostgresAdapter,
 	PostgresIntrospector,
 	PostgresQueryCompiler,
@@ -236,6 +242,440 @@ describe("kysely-adapter", () => {
 				update: { json: { done: true } },
 			});
 			expect(parameters).toEqual([[{ done: true }, 1, 2, 3, 4]]);
+		});
+	});
+
+	it("stores SQL NULL and queries IS NULL / IS NOT NULL for optional json fields on SQLite", async ({
+		onTestFinished,
+	}) => {
+		const sqlite = new DatabaseSync(":memory:");
+		sqlite.exec(`
+			CREATE TABLE testModel (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				metadata TEXT
+			);
+		`);
+		const db = new Kysely<unknown>({
+			dialect: new NodeSqliteDialect({ database: sqlite }),
+		});
+		onTestFinished(() => db.destroy());
+		const adapter = kyselyAdapter(db, { type: "sqlite" })({
+			plugins: [
+				{
+					id: "json-null-test",
+					schema: {
+						testModel: {
+							fields: {
+								name: { type: "string", required: true },
+								metadata: { type: "json", required: false },
+							},
+						},
+					},
+				},
+			],
+		});
+
+		await adapter.create({
+			model: "testModel",
+			data: { id: "omitted", name: "Omitted" },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "testModel",
+			data: { id: "explicit-null", name: "Explicit Null", metadata: null },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "testModel",
+			data: { id: "populated", name: "Populated", metadata: { role: "admin" } },
+			forceAllowId: true,
+		});
+		await adapter.create({
+			model: "testModel",
+			data: { id: "cleared", name: "Cleared", metadata: { temp: true } },
+			forceAllowId: true,
+		});
+		await adapter.update({
+			model: "testModel",
+			where: [{ field: "id", value: "cleared" }],
+			update: { metadata: null },
+		});
+
+		const rawRows = sqlite
+			.prepare("SELECT id, metadata FROM testModel ORDER BY id")
+			.all() as Array<{ id: string; metadata: string | null }>;
+		expect(rawRows).toEqual([
+			{ id: "cleared", metadata: null },
+			{ id: "explicit-null", metadata: null },
+			{ id: "omitted", metadata: null },
+			{ id: "populated", metadata: '{"role":"admin"}' },
+		]);
+
+		const nullRows = await adapter.findMany<{ id: string; metadata: unknown }>({
+			model: "testModel",
+			where: [{ field: "metadata", operator: "eq", value: null }],
+			sortBy: { field: "id", direction: "asc" },
+		});
+		expect(nullRows.map((row) => row.id)).toEqual([
+			"cleared",
+			"explicit-null",
+			"omitted",
+		]);
+
+		const nonNullRows = await adapter.findMany<{
+			id: string;
+			metadata: unknown;
+		}>({
+			model: "testModel",
+			where: [{ field: "metadata", operator: "ne", value: null }],
+		});
+		expect(nonNullRows).toEqual([
+			{ id: "populated", name: "Populated", metadata: { role: "admin" } },
+		]);
+	});
+
+	describe("legacy serialized json 'null' query compatibility", () => {
+		const compatPlugin = {
+			id: "json-legacy-compat",
+			schema: {
+				record: {
+					fields: {
+						grp: { type: "string" as const, required: true },
+						tag: { type: "string" as const, required: false },
+						note: { type: "string" as const, required: false },
+						metadata: { type: "json" as const, required: false },
+						mappedMeta: {
+							type: "json" as const,
+							required: false,
+							fieldName: "meta_json",
+						},
+					},
+				},
+			},
+		};
+
+		it("treats SQL NULL and legacy 'null' text equivalently on SQLite across eq/ne null, compound AND/OR, updateMany, and count", async ({
+			onTestFinished,
+		}) => {
+			const sqlite = new DatabaseSync(":memory:");
+			sqlite.exec(`
+				CREATE TABLE record (
+					id TEXT PRIMARY KEY,
+					grp TEXT NOT NULL,
+					tag TEXT,
+					note TEXT,
+					metadata TEXT,
+					meta_json TEXT
+				);
+			`);
+			const db = new Kysely<unknown>({
+				dialect: new NodeSqliteDialect({ database: sqlite }),
+			});
+			onTestFinished(() => db.destroy());
+			const adapter = kyselyAdapter(db, { type: "sqlite" })({
+				plugins: [compatPlugin],
+			});
+
+			await adapter.create({
+				model: "record",
+				data: { id: "a-omitted", grp: "a", tag: "x", note: "null" },
+				forceAllowId: true,
+			});
+			await adapter.create({
+				model: "record",
+				data: {
+					id: "a-sql-null",
+					grp: "a",
+					tag: "x",
+					note: "ok",
+					metadata: null,
+				},
+				forceAllowId: true,
+			});
+			sqlite
+				.prepare(
+					"INSERT INTO record (id, grp, tag, note, metadata, meta_json) VALUES (?, ?, ?, ?, ?, ?)",
+				)
+				.run("a-legacy-null", "a", "x", "ok", "null", "null");
+			await adapter.create({
+				model: "record",
+				data: {
+					id: "a-obj",
+					grp: "a",
+					tag: "x",
+					note: "ok",
+					metadata: { role: "admin" },
+				},
+				forceAllowId: true,
+			});
+			await adapter.create({
+				model: "record",
+				data: {
+					id: "a-arr",
+					grp: "a",
+					tag: "x",
+					note: "ok",
+					metadata: [1, "two"],
+				},
+				forceAllowId: true,
+			});
+			sqlite
+				.prepare(
+					"INSERT INTO record (id, grp, tag, note, metadata) VALUES (?, ?, ?, ?, ?)",
+				)
+				.run("a-json-hello", "a", "x", "ok", '"hello"');
+			sqlite
+				.prepare(
+					"INSERT INTO record (id, grp, tag, note, metadata) VALUES (?, ?, ?, ?, ?)",
+				)
+				.run("a-json-str-null", "a", "x", "ok", '"null"');
+			await adapter.create({
+				model: "record",
+				data: {
+					id: "a-vip-obj",
+					grp: "a",
+					tag: "vip",
+					note: "ok",
+					metadata: { vip: true },
+				},
+				forceAllowId: true,
+			});
+			sqlite
+				.prepare(
+					"INSERT INTO record (id, grp, tag, note, metadata) VALUES (?, ?, ?, ?, ?)",
+				)
+				.run("b-legacy-null", "b", "x", "ok", "null");
+
+			const eqNull = await adapter.findMany<{ id: string; metadata: unknown }>({
+				model: "record",
+				where: [
+					{ field: "grp", value: "a" },
+					{ field: "metadata", operator: "eq", value: null },
+				],
+				sortBy: { field: "id", direction: "asc" },
+			});
+			expect(eqNull.map((r) => [r.id, r.metadata])).toEqual([
+				["a-legacy-null", null],
+				["a-omitted", null],
+				["a-sql-null", null],
+			]);
+
+			const neNull = await adapter.findMany<{ id: string; metadata: unknown }>({
+				model: "record",
+				where: [
+					{ field: "grp", value: "a" },
+					{ field: "metadata", operator: "ne", value: null },
+				],
+				sortBy: { field: "id", direction: "asc" },
+			});
+			expect(neNull.map((r) => [r.id, r.metadata])).toEqual([
+				["a-arr", [1, "two"]],
+				["a-json-hello", "hello"],
+				["a-json-str-null", "null"],
+				["a-obj", { role: "admin" }],
+				["a-vip-obj", { vip: true }],
+			]);
+
+			// Compound AND + OR: grp = 'a' AND (metadata eq null OR tag = 'vip')
+			const eqCompound = await adapter.findMany<{ id: string }>({
+				model: "record",
+				where: [
+					{ field: "grp", value: "a", connector: "AND" },
+					{ field: "metadata", operator: "eq", value: null, connector: "OR" },
+					{ field: "tag", value: "vip", connector: "OR" },
+				],
+				sortBy: { field: "id", direction: "asc" },
+			});
+			expect(eqCompound.map((r) => r.id)).toEqual([
+				"a-legacy-null",
+				"a-omitted",
+				"a-sql-null",
+				"a-vip-obj",
+			]);
+
+			// Compound AND + OR: grp = 'a' AND (metadata ne null OR tag = 'vip')
+			const neCompound = await adapter.findMany<{ id: string }>({
+				model: "record",
+				where: [
+					{ field: "grp", value: "a", connector: "AND" },
+					{ field: "metadata", operator: "ne", value: null, connector: "OR" },
+					{ field: "tag", value: "vip", connector: "OR" },
+				],
+				sortBy: { field: "id", direction: "asc" },
+			});
+			expect(neCompound.map((r) => r.id)).toEqual([
+				"a-arr",
+				"a-json-hello",
+				"a-json-str-null",
+				"a-obj",
+				"a-vip-obj",
+			]);
+
+			// Non-json string column containing literal 'null' must not match eq null
+			expect(
+				await adapter.findMany({
+					model: "record",
+					where: [{ field: "note", operator: "eq", value: null }],
+				}),
+			).toEqual([]);
+			expect(
+				await adapter.count({
+					model: "record",
+					where: [
+						{ field: "grp", value: "a" },
+						{ field: "metadata", operator: "eq", value: null },
+					],
+				}),
+			).toBe(3);
+
+			// Custom fieldName mapping + findOne + deleteMany
+			const foundLegacy = await adapter.findOne<{ id: string }>({
+				model: "record",
+				where: [
+					{ field: "id", value: "a-legacy-null" },
+					{ field: "mappedMeta", operator: "eq", value: null },
+				],
+			});
+			expect(foundLegacy?.id).toBe("a-legacy-null");
+
+			// updateMany matching eq null normalizes legacy 'null' rows as well
+			const updated = await adapter.updateMany({
+				model: "record",
+				where: [
+					{ field: "grp", value: "b" },
+					{ field: "metadata", operator: "eq", value: null },
+				],
+				update: { metadata: null },
+			});
+			expect(updated).toBe(1);
+			expect(
+				sqlite
+					.prepare("SELECT metadata FROM record WHERE id = ?")
+					.get("b-legacy-null"),
+			).toEqual({ metadata: null });
+
+			const deleted = await adapter.deleteMany({
+				model: "record",
+				where: [
+					{ field: "grp", value: "b" },
+					{ field: "metadata", operator: "eq", value: null },
+				],
+			});
+			expect(deleted).toBe(1);
+		});
+
+		const compileQueries = (type: "mysql" | "mssql" | "postgres") => {
+			const queries: Array<{ sql: string; parameters: readonly unknown[] }> =
+				[];
+			const dialect =
+				type === "mysql"
+					? {
+							createAdapter: () => new MysqlAdapter(),
+							createDriver: () => new DummyDriver(),
+							createIntrospector: (db: Kysely<any>) =>
+								new MysqlIntrospector(db),
+							createQueryCompiler: () => new MysqlQueryCompiler(),
+						}
+					: type === "mssql"
+						? {
+								createAdapter: () => new MssqlAdapter(),
+								createDriver: () => new DummyDriver(),
+								createIntrospector: (db: Kysely<any>) =>
+									new MssqlIntrospector(db),
+								createQueryCompiler: () => new MssqlQueryCompiler(),
+							}
+						: {
+								createAdapter: () => new PostgresAdapter(),
+								createDriver: () => new DummyDriver(),
+								createIntrospector: (db: Kysely<any>) =>
+									new PostgresIntrospector(db),
+								createQueryCompiler: () => new PostgresQueryCompiler(),
+							};
+			const db = new Kysely<unknown>({
+				dialect,
+				log: (event) => {
+					queries.push({
+						sql: event.query.sql,
+						parameters: [...event.query.parameters],
+					});
+				},
+			});
+			const adapter = kyselyAdapter(db, { type })({
+				plugins: [compatPlugin],
+			});
+			return { adapter, queries };
+		};
+
+		it("compiles MySQL/MariaDB JSON null comparisons with CAST(... AS CHAR) and leaves non-json columns untouched", async () => {
+			const { adapter, queries } = compileQueries("mysql");
+
+			await adapter.findMany({
+				model: "record",
+				where: [
+					{ field: "grp", value: "a", connector: "AND" },
+					{ field: "metadata", operator: "eq", value: null, connector: "OR" },
+					{ field: "tag", value: "vip", connector: "OR" },
+				],
+			});
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "ne", value: null }],
+			});
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "note", operator: "eq", value: null }],
+			});
+
+			expect(queries[0]!.sql).toContain(
+				"(`record`.`metadata` is null or CAST(`record`.`metadata` AS CHAR) = ?)",
+			);
+			expect(queries[0]!.parameters).toEqual(["a", "null", "vip", 100]);
+			expect(queries[1]!.sql).toContain(
+				"(`record`.`metadata` is not null and CAST(`record`.`metadata` AS CHAR) <> ?)",
+			);
+			expect(queries[1]!.parameters).toEqual(["null", 100]);
+			expect(queries[2]!.sql).not.toContain("CAST(");
+		});
+
+		it("compiles MSSQL text-backed json null comparisons with parenthesized 'null' checks", async () => {
+			const { adapter, queries } = compileQueries("mssql");
+
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "eq", value: null }],
+			});
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "ne", value: null }],
+			});
+
+			expect(queries[0]!.sql).toContain(
+				'("record"."metadata" is null or "record"."metadata" = @1)',
+			);
+			expect(queries[0]!.parameters).toEqual(["null"]);
+			expect(queries[1]!.sql).toContain(
+				'("record"."metadata" is not null and "record"."metadata" <> @1)',
+			);
+			expect(queries[1]!.parameters).toEqual(["null"]);
+		});
+
+		it("does not add legacy 'null' predicates on PostgreSQL where supportsJSON is true", async () => {
+			const { adapter, queries } = compileQueries("postgres");
+
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "eq", value: null }],
+			});
+			await adapter.findMany({
+				model: "record",
+				where: [{ field: "metadata", operator: "ne", value: null }],
+			});
+
+			expect(queries[0]!.sql).toContain('"record"."metadata" is null');
+			expect(queries[0]!.parameters).toEqual([100]);
+			expect(queries[1]!.sql).toContain('"record"."metadata" is not null');
+			expect(queries[1]!.parameters).toEqual([100]);
 		});
 	});
 });
