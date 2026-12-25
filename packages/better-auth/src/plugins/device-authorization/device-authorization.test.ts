@@ -12,8 +12,7 @@ import type { DeviceAuthorizationGrant } from ".";
 import { deviceAuthorization, deviceAuthorizationOptionsSchema } from ".";
 import { deviceAuthorizationClient } from "./client";
 import type { DeviceCode } from "./schema";
-import { base64Url } from "@better-auth/utils/base64";
-import { createHMAC } from "@better-auth/utils/hash";
+import { createHMAC } from "@better-auth/utils/hmac";
 
 describe("device approval session authority", () => {
 	it("does not claim a device code for a revoked cached session", async () => {
@@ -113,33 +112,20 @@ describe("device approval session authority", () => {
 	});
 });
 
-async function hashStoredCode(secret: string, value: string) {
-	const digest = await createHMAC("SHA-256", secret).digest(new TextEncoder().encode(value));
-	return base64Url.encode(new Uint8Array(digest), { padding: false });
-}
-
 describe("device authorization code storage", () => {
-	it("stores keyed hashes while returning original codes to the client", async () => {
+	it("stores keyed digests while returning the raw codes to the client", async () => {
 		const { auth } = await getTestInstance({ plugins: [deviceAuthorization({ storeDeviceCode: "hashed", storeUserCode: "hashed" })] });
 		const response = await auth.api.deviceCode({ body: { client_id: "test-client" } });
 		const ctx = await auth.$context;
-		const raw = await ctx.adapter.findOne<DeviceCode>({ model: "deviceCode", where: [{ field: "deviceCode", value: response.device_code }] });
-		expect(raw).toBeNull();
-		const expectedDevice = await hashStoredCode(ctx.secretConfig, response.device_code);
-		const expectedUser = await hashStoredCode(ctx.secretConfig, response.user_code);
-		const row = await ctx.adapter.findOne<DeviceCode>({ model: "deviceCode", where: [{ field: "deviceCode", value: expectedDevice }] });
-		expect(row?.deviceCode).toBe(expectedDevice);
-		expect(row?.userCode).toBe(expectedUser);
-	});
-
-	it("supports custom hashers for both codes", async () => {
-		const hash = vi.fn(async (value: string) => `hashed:${value}`);
-		const { auth } = await getTestInstance({ plugins: [deviceAuthorization({ storeDeviceCode: { hash }, storeUserCode: { hash } })] });
-		const response = await auth.api.deviceCode({ body: { client_id: "test-client" } });
-		expect(hash).toHaveBeenCalledWith(response.device_code);
-		expect(hash).toHaveBeenCalledWith(response.user_code);
+		const digest = async (code: string) => createHMAC("SHA-256", "base64urlnopad").sign(ctx.secret, code);
+		const plain = await ctx.adapter.findOne<DeviceCode>({ model: "deviceCode", where: [{ field: "deviceCode", value: response.device_code }] });
+		expect(plain).toBeNull();
+		const row = await ctx.adapter.findOne<DeviceCode>({ model: "deviceCode", where: [{ field: "deviceCode", value: await digest(response.device_code) }] });
+		expect(row?.deviceCode).toBe(await digest(response.device_code));
+		expect(row?.userCode).toBe(await digest(response.user_code));
 	});
 });
+
 describe("device authorization plugin input validation", () => {
 	it("basic validation", async () => {
 		const options = deviceAuthorizationOptionsSchema.parse({});

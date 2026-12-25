@@ -98,32 +98,16 @@ export const deviceAuthorizationOptionsSchema = z.object({
 		.describe(
 			"Function to generate a user code. If not provided, a default random string generator will be used.",
 		),
-	storeDeviceCode: z
-		.union([
-			z.enum(["plain", "hashed"]),
-			z.custom<{ hash: (code: string) => Promise<string> }>(
-				(val) =>
-					typeof val === "object" &&
-					val !== null &&
-					"hash" in val &&
-					typeof val.hash === "function",
-			),
-		])
-		.default("plain")
-		.describe("How device codes are stored. Defaults to plain text."),
-	storeUserCode: z
-		.union([
-			z.enum(["plain", "hashed"]),
-			z.custom<{ hash: (code: string) => Promise<string> }>(
-				(val) =>
-					typeof val === "object" &&
-					val !== null &&
-					"hash" in val &&
-					typeof val.hash === "function",
-			),
-		])
-		.default("plain")
-		.describe("How user codes are stored. Defaults to plain text."),
+	/**
+	 * How device codes are persisted.
+	 * @default "plain"
+	 */
+	storeDeviceCode: z.enum(["plain", "hashed"]).default("plain"),
+	/**
+	 * How user codes are persisted. The built-in hasher is keyed with the application secret.
+	 * @default "plain"
+	 */
+	storeUserCode: z.enum(["plain", "hashed"]).default("plain"),
 	validateClient: z
 		.custom<(clientId: string) => boolean | Promise<boolean>>(
 			(val) => typeof val === "function",

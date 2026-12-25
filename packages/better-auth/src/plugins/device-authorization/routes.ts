@@ -2,8 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
-import { base64Url } from "@better-auth/utils/base64";
-import { createHMAC } from "@better-auth/utils/hash";
+import { createHMAC } from "@better-auth/utils/hmac";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
 import { generateRandomString } from "../../crypto";
@@ -27,8 +26,7 @@ const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+import type { Ge
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
-import { base64Url } from "@better-auth/utils/base64";
-import { createHMAC } from "@better-auth/utils/hash";
+import { createHMAC } from "@better-auth/utils/hmac";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
 import { generateRandomString } from "../../crypto";
@@ -52,16 +50,15 @@ const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
 
 async function hashDeviceAuthorizationCode(
 	ctx: GenericEndpointContext,
-	option: DeviceAuthorizationOptions["storeDeviceCode"] | DeviceAuthorizationOptions["storeUserCode"],
+	option: "plain" | "hashed",
 	code: string,
 ) {
 	if (option === "hashed") {
-		const digest = await createHMAC("SHA-256", ctx.context.secretConfig).digest(
-			new TextEncoder().encode(code),
+		return createHMAC("SHA-256", "base64urlnopad").sign(
+			ctx.context.secret,
+			code,
 		);
-		return base64Url.encode(new Uint8Array(digest), { padding: false });
 	}
-	if (typeof option === "object") return option.hash(code);
 	return code;
 }
 
