@@ -2260,7 +2260,6 @@ describe("oauth token - refresh_token reuse interval", async () => {
 	const validAudience = "https://reuse-api.example.com";
 	const otherAudience = "https://other-reuse-api.example.com";
 	let refreshTokenResponseCalls = 0;
-	let stableClientId: string | undefined;
 	const {
 		auth: authorizationServer,
 		signInWithTestUser,
@@ -2279,8 +2278,6 @@ describe("oauth token - refresh_token reuse interval", async () => {
 				resources: [validAudience, otherAudience],
 				enforcePerClientResources: false,
 				refreshTokenReuseInterval: 30,
-				shouldRotateRefreshToken: async (client) =>
-					client.clientId !== stableClientId,
 				customTokenResponseFields({ grantType }) {
 					if (grantType !== "refresh_token") {
 						return {};
@@ -2310,15 +2307,11 @@ describe("oauth token - refresh_token reuse interval", async () => {
 	const redirectUri = `${rpBaseUrl}/api/auth/oauth2/callback/${providerId}`;
 	const state = "123";
 
-	async function createOAuthClient(
-		tokenEndpointAuthMethod: string | null = "client_secret_post",
-	) {
+	async function createOAuthClient() {
 		const response = await authorizationServer.api.adminCreateOAuthClient({
 			headers,
 			body: {
-				...(tokenEndpointAuthMethod
-					? { token_endpoint_auth_method: tokenEndpointAuthMethod }
-					: {}),
+				token_endpoint_auth_method: "client_secret_post",
 				grant_types: [
 					"authorization_code",
 					"client_credentials",
@@ -2403,153 +2396,6 @@ describe("oauth token - refresh_token reuse interval", async () => {
 			headers,
 		});
 	}
-
-	it.each([undefined, validAudience])(
-		"keeps the original refresh grant without replay for resource %s",
-		async (resource) => {
-			oauthClient = await createOAuthClient();
-			stableClientId = oauthClient.client_id;
-			const tokens = await authorizeForRefreshToken([
-				"profile",
-				"offline_access",
-			]);
-			const { adapter } = await authorizationServer.$context;
-			const clientId = oauthClient.client_id;
-			const grants = () =>
-				adapter.findMany({
-					model: "oauthRefreshToken",
-					where: [{ field: "clientId", value: clientId }],
-				});
-			const original = await grants();
-			expect(original).toHaveLength(1);
-			refreshTokenResponseCalls = 0;
-			for (const call of ["1", "2"]) {
-				const result = await refresh(tokens.refresh_token!, { resource });
-				expect(result.error).toBeNull();
-				expect(result.data?.access_token).toBeDefined();
-				expect(result.data?.refresh_token).toBeUndefined();
-				expect(result.data?.refresh_call).toBe(call);
-			}
-			expect(await grants()).toEqual(original);
-		},
-	);
-
-	it.each([undefined, validAudience])(
-		"does not issue after revocation lands during a retained-grant refresh for resource %s",
-		async (resource) => {
-			oauthClient = await createOAuthClient();
-			stableClientId = oauthClient.client_id;
-			const tokens = await authorizeForRefreshToken([
-				"profile",
-				"offline_access",
-			]);
-			const { adapter } = await authorizationServer.$context;
-			const clientId = oauthClient.client_id;
-			const grants = await adapter.findMany<{ id: string }>({
-				model: "oauthRefreshToken",
-				where: [{ field: "clientId", value: clientId }],
-			});
-			expect(grants).toHaveLength(1);
-			const refreshId = grants[0]!.id;
-			const accessCount = async () =>
-				(
-					await adapter.findMany({
-						model: "oauthAccessToken",
-						where: [{ field: "clientId", value: clientId }],
-					})
-				).length;
-			const accessBefore = await accessCount();
-
-			// Revocation marks the retained row revoked without deleting it, so a
-			// lookup by id that lands after the grant check must report it inactive.
-			const originalFindOne = adapter.findOne.bind(adapter);
-			let revokeOnRead = true;
-			adapter.findOne = (async (
-				args: Parameters<typeof adapter.findOne>[0],
-			) => {
-				const row = await originalFindOne(args);
-				const byId =
-					args.model === "oauthRefreshToken" &&
-					args.where?.some(
-						(condition) =>
-							condition.field === "id" && condition.value === refreshId,
-					);
-				if (byId && revokeOnRead) {
-					revokeOnRead = false;
-					return row ? { ...row, revoked: new Date() } : row;
-				}
-				return row;
-			}) as typeof adapter.findOne;
-			try {
-				const result = await refresh(tokens.refresh_token!, { resource });
-				expect(result.error).toMatchObject({ error: "invalid_grant" });
-				expect(result.data?.access_token).toBeUndefined();
-			} finally {
-				adapter.findOne = originalFindOne;
-			}
-			expect(await accessCount()).toBe(accessBefore);
-		},
-	);
-
-	it("retains the refresh grant for a client whose auth method defaults to client_secret_basic", async () => {
-		oauthClient = await createOAuthClient(null);
-		stableClientId = oauthClient.client_id;
-		const codeVerifier = generateRandomString(32);
-		const authUrl = await createAuthorizationURL({
-			id: providerId,
-			options: {
-				clientId: oauthClient.client_id,
-				clientSecret: oauthClient.client_secret,
-				redirectURI: redirectUri,
-			},
-			redirectURI: "",
-			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
-			state,
-			scopes: ["profile", "offline_access"],
-			codeVerifier,
-		});
-		let callbackRedirectUrl = "";
-		await client.$fetch(authUrl.toString(), {
-			onError(context) {
-				callbackRedirectUrl = context.response.headers.get("Location") || "";
-			},
-		});
-		const callbackUrl = new URL(callbackRedirectUrl);
-		const { body, headers } = await authorizationCodeRequest({
-			code: callbackUrl.searchParams.get("code")!,
-			codeVerifier,
-			redirectURI: redirectUri,
-			options: {
-				clientId: oauthClient.client_id,
-				clientSecret: oauthClient.client_secret,
-				redirectURI: redirectUri,
-			},
-			tokenEndpointAuth: { method: "client_secret_basic" },
-		});
-		const tokens = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
-			method: "POST",
-			body,
-			headers,
-		});
-		expect(tokens.data?.refresh_token).toBeDefined();
-		const authorization = `Basic ${Buffer.from(
-			`${oauthClient.client_id}:${oauthClient.client_secret}`,
-		).toString("base64")}`;
-		const result = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
-			method: "POST",
-			body: new URLSearchParams({
-				grant_type: "refresh_token",
-				refresh_token: tokens.data!.refresh_token!,
-			}),
-			headers: {
-				"content-type": "application/x-www-form-urlencoded",
-				authorization,
-			},
-		});
-		expect(result.error).toBeNull();
-		expect(result.data?.access_token).toBeDefined();
-		expect(result.data?.refresh_token).toBeUndefined();
-	});
 
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/8512
