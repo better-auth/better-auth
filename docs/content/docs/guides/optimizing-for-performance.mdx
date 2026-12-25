@@ -174,7 +174,7 @@ Optimizing database performance is essential to get the best out of Better Auth.
 | twoFactor     | `secret`                               | twoFactor    |
 
 <Callout>
-  We intend to add indexing support in our schema generation tool in the future.
+  The CLI's `generate` and `migrate` commands create these indexes. On an existing table, `migrate` only indexes the columns it adds, so create any missing index by hand.
 </Callout>
 
 ## Bundle Size Optimization
