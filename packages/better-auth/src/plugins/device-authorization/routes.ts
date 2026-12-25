@@ -22,31 +22,7 @@ import { DEVICE_AUTHORIZATION_CODE_MAX_LENGTH } from "./schema";
 const defaultCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
 
-const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+import type { GenericEndpointContext } from "@better-auth/core";
-import { createAuthEndpoint } from "@better-auth/core/api";
-import { isUniqueViolation } from "@better-auth/core/db/internal";
-import { APIError } from "@better-auth/core/error";
-import { createHMAC } from "@better-auth/utils/hmac";
-import * as z from "zod";
-import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
-import { generateRandomString } from "../../crypto";
-import type { User } from "../../types";
-import type { Where } from "../../types/adapter";
-import { ms } from "../../utils/time";
-import type {
-	DeviceAuthorizationGrant,
-	DeviceAuthorizationOptions,
-	DeviceAuthorizationRequest,
-} from ".";
-import { DEVICE_AUTHORIZATION_ERROR_CODES } from "./error-codes";
-import type { DeviceCode } from "./schema";
-import { DEVICE_AUTHORIZATION_CODE_MAX_LENGTH } from "./schema";
-
-/* cspell:disable-next-line */
-const defaultCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
-
-, "i");
+const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+$`, "i");
 
 async function hashDeviceAuthorizationCode(
 	ctx: GenericEndpointContext,
@@ -799,6 +775,7 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 export const deviceVerify = <
 	Grant extends DeviceAuthorizationGrant | undefined,
 >(
+	opts: DeviceAuthorizationOptions,
 	grant: Grant,
 ) =>
 	createAuthEndpoint(
@@ -940,7 +917,7 @@ export const deviceVerify = <
 		},
 	);
 
-export const deviceApprove = createAuthEndpoint(
+export const deviceApprove = (opts: DeviceAuthorizationOptions) => createAuthEndpoint(
 	"/device/approve",
 	{
 		method: "POST",
@@ -1064,7 +1041,7 @@ export const deviceApprove = createAuthEndpoint(
 	},
 );
 
-export const deviceDeny = createAuthEndpoint(
+export const deviceDeny = (opts: DeviceAuthorizationOptions) => createAuthEndpoint(
 	"/device/deny",
 	{
 		method: "POST",
