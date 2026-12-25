@@ -22,7 +22,10 @@ import { symmetricEncrypt } from "../../crypto";
 import { derivePurposeKey } from "../../crypto/purpose";
 import { parseAccountOutput } from "../../db/schema";
 import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
-import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
+import {
+	resolveOAuthAccountKeyForAPI,
+	toOAuthProfileRecord,
+} from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
@@ -31,6 +34,7 @@ import {
 	getOAuthCallbackPath,
 	setTokenUtil,
 } from "../../oauth2/utils";
+import { assertValidUserInfo } from "../../utils/validate-user-info";
 import {
 	freshSessionMiddleware,
 	getSessionFromCtx,
@@ -333,6 +337,26 @@ export const linkSocialAccount = createAuthEndpoint(
 				linkingUserInfo.data,
 			);
 
+			const emailVerified =
+				parseStringBoolean(linkingUserInfo.user.emailVerified) ?? false;
+
+			await assertValidUserInfo(c, {
+				user: {
+					...linkingUserInfo.user,
+					id: session.user.id,
+					email: linkingUserInfo.user.email,
+					emailVerified,
+				},
+				source: {
+					action: "link-account",
+					method: "oauth",
+					oauth: {
+						providerId: provider.id,
+						profile: toOAuthProfileRecord(linkingUserInfo.data),
+					},
+				},
+			});
+
 			const linkedAccount =
 				await c.context.internalAdapter.findAccountByKey(accountKey);
 
@@ -383,8 +407,6 @@ export const linkSocialAccount = createAuthEndpoint(
 			const isTrustedProvider = c.context.trustedProviders.includes(
 				provider.id,
 			);
-			const emailVerified =
-				parseStringBoolean(linkingUserInfo.user.emailVerified) ?? false;
 			if (
 				(!isTrustedProvider && !emailVerified) ||
 				c.context.options.account?.accountLinking?.enabled === false
