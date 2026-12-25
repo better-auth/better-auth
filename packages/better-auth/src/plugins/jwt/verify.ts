@@ -3,7 +3,7 @@ import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { base64 } from "@better-auth/utils/base64";
 import type { JWTPayload } from "jose";
 import { importJWK, jwtVerify } from "jose";
-import { getJwksAdapter, getKeyAlg } from "./adapter";
+import { getJwksAdapter, getKeyAlg, isKeyWithinGracePeriod } from "./adapter";
 import type { JwtOptions } from "./types";
 
 /**
@@ -42,6 +42,13 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		const key = keys.find((k) => k.id === kid);
 		if (!key) {
 			ctx.context.logger.debug(`No JWKS key found for kid: ${kid}`);
+			return null;
+		}
+
+		if (!isKeyWithinGracePeriod(key, options)) {
+			ctx.context.logger.debug(
+				`JWKS key expired past grace period for kid: ${kid}`,
+			);
 			return null;
 		}
 

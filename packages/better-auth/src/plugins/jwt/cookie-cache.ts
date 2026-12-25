@@ -12,7 +12,7 @@ import {
 	SESSION_COOKIE_JWT_ISSUER,
 	SESSION_COOKIE_JWT_TYPE,
 } from "../../cookies/jwt";
-import { getJwksAdapter, getKeyAlg } from "./adapter";
+import { getJwksAdapter, getKeyAlg, isKeyWithinGracePeriod } from "./adapter";
 import { resolveSigningKey } from "./sign";
 import type { JwtOptions } from "./types";
 
@@ -46,6 +46,13 @@ async function importLocalPublicKey(
 	if (!key) {
 		ctx.context.logger.debug(
 			`No JWKS key found for cookie-cache JWT kid: ${kid}`,
+		);
+		return null;
+	}
+
+	if (!isKeyWithinGracePeriod(key, options)) {
+		ctx.context.logger.debug(
+			`JWKS key expired past grace period for cookie-cache JWT kid: ${kid}`,
 		);
 		return null;
 	}
