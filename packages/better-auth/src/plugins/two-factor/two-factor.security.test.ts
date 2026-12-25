@@ -2,7 +2,7 @@ import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { createOTP } from "@better-auth/utils/otp";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -11,7 +11,12 @@ import { DEFAULT_SECRET } from "../../utils/constants";
 import { phoneNumber } from "../phone-number";
 import { username } from "../username";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
+import { createTotpCodes } from "./test-utils";
 import type { TwoFactorTable, UserWithTwoFactor } from "./types";
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /**
  * Regression coverage for the duplicate `Set-Cookie` leak on a 2FA-required
@@ -453,8 +458,8 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
-	const enrollCode = await createOTP(secret).totp();
-	await auth.api.verifyTOTP({ body: { code: enrollCode }, headers });
+	const nextTotp = createTotpCodes(secret);
+	await auth.api.verifyTOTP({ body: { code: await nextTotp() }, headers });
 	const verified = await db.findOne<UserWithTwoFactor>({
 		model: "user",
 		where: [{ field: "id", value: userId }],
@@ -595,16 +600,20 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 	it("two concurrent verifications of the same challenge yield exactly one session", async () => {
 		const challengeHeaders = await startChallenge();
 		const sessionsBefore = await countSessions();
-		const code = await createOTP(secret).totp();
+		// Distinct unused codes, so TOTP replay protection cannot reject the
+		// second request and hide a regression in the challenge gate.
+		const firstCode = await nextTotp();
+		const secondCode = await nextTotp();
+		expect(firstCode).not.toBe(secondCode);
 
 		const [first, second] = await Promise.all([
 			auth.api.verifyTOTP({
-				body: { code },
+				body: { code: firstCode },
 				headers: challengeHeaders,
 				asResponse: true,
 			}),
 			auth.api.verifyTOTP({
-				body: { code },
+				body: { code: secondCode },
 				headers: challengeHeaders,
 				asResponse: true,
 			}),
