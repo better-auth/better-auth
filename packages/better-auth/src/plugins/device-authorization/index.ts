@@ -278,8 +278,8 @@ export const deviceAuthorization = <
 			deviceCode: deviceCode(opts, grant),
 			deviceToken: deviceToken(opts, grant),
 			deviceVerify: deviceVerify(opts, grant),
-			deviceApprove(opts),
-			deviceDeny(opts),
+			deviceApprove: deviceApprove(opts),
+			deviceDeny: deviceDeny(opts),
 		},
 		rateLimit: [
 			{
