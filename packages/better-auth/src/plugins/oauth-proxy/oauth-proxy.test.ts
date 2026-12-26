@@ -1,3 +1,4 @@
+import type { BetterAuthOptions } from "@better-auth/core";
 import type { OAuthProvider } from "@better-auth/core/oauth2";
 import type { GoogleProfile } from "@better-auth/core/social-providers";
 import { HttpResponse, http } from "msw";
@@ -209,7 +210,12 @@ describe("oauth-proxy", async () => {
 			},
 		};
 
-		async function createAccountLinkingFlow() {
+		async function createAccountLinkingFlow(
+			accountLinking: NonNullable<
+				BetterAuthOptions["account"]
+			>["accountLinking"] = {},
+			idToken = testIdToken,
+		) {
 			const preview = await getTestInstance({
 				baseURL: "http://preview.example.com",
 				secret: "preview-main-secret",
@@ -221,7 +227,7 @@ describe("oauth-proxy", async () => {
 				],
 				socialProviders,
 				account: {
-					accountLinking: { allowDifferentEmails: true },
+					accountLinking: { allowDifferentEmails: true, ...accountLinking },
 				},
 			});
 			const production = await getTestInstance(
@@ -248,7 +254,7 @@ describe("oauth-proxy", async () => {
 							return HttpResponse.json({
 								access_token: accessToken,
 								refresh_token: "test",
-								id_token: testIdToken,
+								id_token: idToken,
 								expires_in: 3600,
 								refresh_token_expires_in: 86400,
 								scope,
@@ -360,6 +366,49 @@ describe("oauth-proxy", async () => {
 			expect(sessionsAfter.map((session) => session.id)).toEqual(
 				sessionsBefore.map((session) => session.id),
 			);
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12938
+		 */
+		it.each([
+			{
+				name: "links a provider in explicitLinkingProviders",
+				explicitLinkingProviders: ["google"],
+				redirect: "/settings",
+				linked: 1,
+			},
+			{
+				name: "refuses a provider that is not listed",
+				explicitLinkingProviders: ["facebook"],
+				redirect: "error=unable_to_link_account",
+				linked: 0,
+			},
+		])("$name when its email is unverified", async (testCase) => {
+			const idToken = await signJWT(
+				{
+					sub: "unverified-google-sub",
+					email: "unverified@example.com",
+					email_verified: false,
+					name: "Unverified User",
+				},
+				DEFAULT_SECRET,
+			);
+			const { completeLink, preview, user } = await createAccountLinkingFlow(
+				{ explicitLinkingProviders: testCase.explicitLinkingProviders },
+				idToken,
+			);
+
+			const { finalRedirect } = await completeLink("access-token", "openid");
+
+			expect(finalRedirect).toContain(testCase.redirect);
+			const context = await preview.auth.$context;
+			const accounts = await context.internalAdapter.findAccounts(user.id);
+			expect(
+				accounts.filter(
+					(account) => account.accountId === "unverified-google-sub",
+				),
+			).toHaveLength(testCase.linked);
 		});
 
 		it("links an account directly with an ID token", async () => {

@@ -94,6 +94,30 @@ async function isLinkSessionLive(
 	);
 }
 
+/**
+ * Whether a signed-in user may link this provider account on purpose, through
+ * `linkSocial()` and its callback. Implicit linking on sign-in has its own
+ * gate in `handleOAuthUserInfo`, which must not read
+ * `explicitLinkingProviders`: there, the email is the only link between the
+ * provider account and the local user.
+ */
+export function isExplicitLinkingAllowed(
+	c: GenericEndpointContext,
+	providerId: string,
+	emailVerified: boolean,
+): boolean {
+	const accountLinking = c.context.options.account?.accountLinking;
+	if (accountLinking?.enabled === false) return false;
+	if (emailVerified || c.context.trustedProviders.includes(providerId)) {
+		return true;
+	}
+	const explicitLinkingProviders = accountLinking?.explicitLinkingProviders;
+	return (
+		explicitLinkingProviders === "all" ||
+		explicitLinkingProviders?.includes(providerId) === true
+	);
+}
+
 export async function linkOAuthAccount(
 	c: GenericEndpointContext,
 	opts: LinkOAuthAccountOptions,
@@ -129,12 +153,8 @@ export async function linkOAuthAccount(
 		return linkOAuthAccountFailure(error.body.code, error.body.message);
 	}
 
-	const isTrustedProvider = c.context.trustedProviders.includes(
-		account.providerId,
-	);
 	if (
-		(!isTrustedProvider && !userInfo.emailVerified) ||
-		c.context.options.account?.accountLinking?.enabled === false
+		!isExplicitLinkingAllowed(c, account.providerId, userInfo.emailVerified)
 	) {
 		c.context.logger.error("Unable to link account - untrusted provider");
 		return linkOAuthAccountFailure(
