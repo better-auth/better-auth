@@ -6052,6 +6052,73 @@ describe("oauth2", async () => {
 			);
 		});
 
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/11605
+		 */
+		it("does not block init on an IdP that accepts the connection but never answers", async () => {
+			// Runs the real discovery limit 100x faster.
+			const abortAfter = AbortSignal.timeout.bind(AbortSignal);
+			const timeoutSpy = vi
+				.spyOn(AbortSignal, "timeout")
+				.mockImplementation((ms) => abortAfter(ms / 100));
+			const idp = { answers: false, fetches: 0 };
+			const idpServer = createServer((_req, res) => {
+				idp.fetches++;
+				if (!idp.answers) return;
+				res.setHeader("content-type", "application/json");
+				res.end(
+					JSON.stringify({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+					}),
+				);
+			});
+			await new Promise<void>((resolve) =>
+				idpServer.listen(0, "127.0.0.1", resolve),
+			);
+			const origin = `http://127.0.0.1:${(idpServer.address() as AddressInfo).port}`;
+			onTestFinished(() => {
+				timeoutSpy.mockRestore();
+				idpServer.closeAllConnections();
+				idpServer.close();
+			});
+
+			const { auth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "hanging-idp",
+									clientId: "client",
+									clientSecret: "secret",
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const signUp = await auth.api.signUpEmail({
+				body: {
+					email: "hanging-idp@example.test",
+					password: "correct-horse-battery-staple",
+					name: "Test",
+				},
+			});
+			expect(signUp.token).toEqual(expect.any(String));
+			expect(idp.fetches).toBe(1);
+
+			idp.answers = true;
+			const signIn = await auth.api.signInSocial({
+				body: { provider: "hanging-idp", callbackURL: "/" },
+			});
+			expect(signIn.url).toContain(`${origin}/authorize`);
+			expect(idp.fetches).toBe(2);
+		});
+
 		it("recovers a provider requested through the popup start endpoint", async () => {
 			const { idp, config, authorizeUrl } = flakyDiscovery("popup-idp");
 			const { auth } = await getTestInstance(
