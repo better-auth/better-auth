@@ -170,4 +170,62 @@ describe("mcp: --rovo", () => {
 			expect(fs.readFileSync(configPath, "utf-8")).toBe(malformed);
 		},
 	);
+
+	it("updates the target file when ~/.rovo/mcp.json is a symlink", async () => {
+		const targetPath = path.join(dir, "dotfiles-mcp.json");
+		const configPath = path.join(dir, ".rovo", "mcp.json");
+		fs.mkdirSync(path.dirname(configPath), { recursive: true });
+		fs.writeFileSync(
+			targetPath,
+			JSON.stringify({
+				mcpServers: {
+					other: { url: "https://example.com/mcp", transport: "http" },
+				},
+			}),
+		);
+		try {
+			fs.symlinkSync(targetPath, configPath);
+		} catch (error) {
+			if (
+				process.platform === "win32" &&
+				error instanceof Error &&
+				"code" in error &&
+				error.code === "EPERM"
+			) {
+				return;
+			}
+			throw error;
+		}
+
+		await mcp.parseAsync(["node", "mcp", "--rovo"]);
+
+		expect(process.exitCode).toBeUndefined();
+		expect(fs.lstatSync(configPath).isSymbolicLink()).toBe(true);
+		expect(JSON.parse(fs.readFileSync(targetPath, "utf-8"))).toEqual({
+			mcpServers: {
+				other: { url: "https://example.com/mcp", transport: "http" },
+				"better-auth": {
+					url: "https://mcp.better-auth.com/mcp",
+					transport: "http",
+				},
+			},
+		});
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"preserves restrictive permissions on existing ~/.rovo/mcp.json",
+		async () => {
+			const configPath = path.join(dir, ".rovo", "mcp.json");
+			fs.mkdirSync(path.dirname(configPath), { recursive: true });
+			fs.writeFileSync(configPath, JSON.stringify({ mcpServers: {} }), {
+				mode: 0o600,
+			});
+			fs.chmodSync(configPath, 0o600);
+
+			await mcp.parseAsync(["node", "mcp", "--rovo"]);
+
+			expect(process.exitCode).toBeUndefined();
+			expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
+		},
+	);
 });

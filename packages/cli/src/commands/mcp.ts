@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -221,10 +222,14 @@ function handleRovoAction() {
 	const configPath = path.join(os.homedir(), ".rovo", "mcp.json");
 
 	try {
+		let targetPath = configPath;
+		let existingMode: number | undefined;
 		let existingConfig: Record<string, unknown> = {};
 		let existingServers: Record<string, unknown> = {};
 		if (fs.existsSync(configPath)) {
-			const existingContent = fs.readFileSync(configPath, "utf8");
+			targetPath = fs.realpathSync(configPath);
+			existingMode = fs.statSync(targetPath).mode & 0o777;
+			const existingContent = fs.readFileSync(targetPath, "utf8");
 			const parsed: unknown = JSON.parse(existingContent);
 			if (!isRecord(parsed)) {
 				throw new Error("Invalid Rovo MCP config: expected a JSON object");
@@ -246,11 +251,17 @@ function handleRovoAction() {
 			},
 		};
 
-		fs.mkdirSync(path.dirname(configPath), { recursive: true });
-		const tempPath = `${configPath}.${process.pid}.tmp`;
+		fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+		const tempPath = `${targetPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 		try {
-			fs.writeFileSync(tempPath, JSON.stringify(mergedConfig, null, 2));
-			fs.renameSync(tempPath, configPath);
+			fs.writeFileSync(tempPath, JSON.stringify(mergedConfig, null, 2), {
+				mode: 0o600,
+				flag: "wx",
+			});
+			if (existingMode !== undefined) {
+				fs.chmodSync(tempPath, existingMode);
+			}
+			fs.renameSync(tempPath, targetPath);
 		} catch (error) {
 			if (fs.existsSync(tempPath)) {
 				fs.unlinkSync(tempPath);
