@@ -1,4 +1,5 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
+import type { User } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
@@ -6,6 +7,7 @@ import * as z from "zod";
 import { sessionMiddleware } from "../../../api";
 import type { SymmetricDecryptOptions } from "../../../crypto";
 import { symmetricDecrypt } from "../../../crypto";
+import { parseUserOutput } from "../../../db/schema";
 import { shouldRequirePassword } from "../../../utils/password";
 import { PACKAGE_VERSION } from "../../../version";
 import type { BackupCodeOptions } from "../backup-codes";
@@ -343,6 +345,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 			// adding TOTP to an OTP-only account (twoFactorEnabled=true),
 			// and pre-migration rows where verified is null/undefined.
 			if (twoFactor.verified !== true) {
+				let replacement: { token: string; user: User } | null = null;
 				if (!user.twoFactorEnabled) {
 					// session.session is guaranteed non-null here: the sign-in guard
 					// above already rejected isSignIn && verified === false.
@@ -353,7 +356,12 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 							twoFactorEnabled: true,
 						},
 					);
-					await replaceSession(ctx, activeSession, updatedUser);
+					const newSession = await replaceSession(
+						ctx,
+						activeSession,
+						updatedUser,
+					);
+					replacement = { token: newSession.token, user: updatedUser };
 				}
 				// Mark verified only after all session operations succeed.
 				// This keeps the gate on twoFactorEnabled (retry-safe) and ensures
@@ -363,6 +371,13 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					update: { verified: true },
 					where: [{ field: "id", value: twoFactor.id }],
 				});
+				// `valid` would answer with the session that was just replaced.
+				if (replacement) {
+					return ctx.json({
+						token: replacement.token,
+						user: parseUserOutput(ctx.context.options, replacement.user),
+					});
+				}
 			}
 			return valid(ctx);
 		},
