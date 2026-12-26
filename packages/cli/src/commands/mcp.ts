@@ -252,7 +252,7 @@ function handleRovoAction() {
 	}
 
 	console.log(chalk.bold.white("\n✨ Next Steps:"));
-	console.log(chalk.gray("• Restart Rovo CLI to load the new MCP server"));
+	console.log(chalk.gray("• Restart Rovo CLI and approve the server when prompted"));
 	console.log(
 		chalk.gray("• You can now use Better Auth features directly in Rovo CLI"),
 	);
