@@ -12,6 +12,7 @@ import type { DeviceAuthorizationGrant } from ".";
 import { deviceAuthorization, deviceAuthorizationOptionsSchema } from ".";
 import { deviceAuthorizationClient } from "./client";
 import type { DeviceCode } from "./schema";
+import { createHMAC } from "@better-auth/utils/hmac";
 
 describe("device approval session authority", () => {
 	it("does not claim a device code for a revoked cached session", async () => {
@@ -111,15 +112,31 @@ describe("device approval session authority", () => {
 	});
 });
 
+describe("device authorization code storage", () => {
+	it("stores keyed digests while returning the raw codes to the client", async () => {
+		const { auth } = await getTestInstance({ plugins: [deviceAuthorization({ storeDeviceCode: "hashed", storeUserCode: "hashed" })] });
+		const response = await auth.api.deviceCode({ body: { client_id: "test-client" } });
+		const ctx = await auth.$context;
+		const digest = async (code: string) => createHMAC("SHA-256", "base64urlnopad").sign(ctx.secret, code);
+		const plain = await ctx.adapter.findOne<DeviceCode>({ model: "deviceCode", where: [{ field: "deviceCode", value: response.device_code }] });
+		expect(plain).toBeNull();
+		const row = await ctx.adapter.findOne<DeviceCode>({ model: "deviceCode", where: [{ field: "deviceCode", value: await digest(response.device_code) }] });
+		expect(row?.deviceCode).toBe(await digest(response.device_code));
+		expect(row?.userCode).toBe(await digest(response.user_code));
+	});
+});
+
 describe("device authorization plugin input validation", () => {
 	it("basic validation", async () => {
 		const options = deviceAuthorizationOptionsSchema.parse({});
 		expect(options).toMatchInlineSnapshot(`
 			{
 			  "deviceCodeLength": 40,
+			  "storeDeviceCode": "plain",
 			  "expiresIn": "30m",
 			  "interval": "5s",
 			  "userCodeLength": 8,
+			  "storeUserCode": "plain",
 			}
 		`);
 	});
@@ -134,9 +151,11 @@ describe("device authorization plugin input validation", () => {
 		expect(options).toMatchInlineSnapshot(`
 			{
 			  "deviceCodeLength": 50,
+			  "storeDeviceCode": "plain",
 			  "expiresIn": "1m",
 			  "interval": "2s",
 			  "userCodeLength": 10,
+			  "storeUserCode": "plain",
 			}
 		`);
 	});
