@@ -256,10 +256,6 @@ async function forEachBounded<T>(
 	);
 }
 
-/**
- * `listSessions` reads the database when that store is authoritative, and the
- * cached session can still point at the deleted team after the row is cleared.
- */
 function readActiveTeamId(session: object) {
 	if (!("activeTeamId" in session)) {
 		return undefined;
@@ -268,6 +264,10 @@ function readActiveTeamId(session: object) {
 	return typeof value === "string" || value === null ? value : undefined;
 }
 
+/**
+ * `listSessions` reads the database when that store is authoritative, and the
+ * cached session can still point at the deleted team after the row is cleared.
+ */
 function sessionListReadsDatabase(ctx: GenericEndpointContext) {
 	const session = ctx.context.options.session;
 	return (
