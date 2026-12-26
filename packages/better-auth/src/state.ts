@@ -319,6 +319,7 @@ export async function parseGenericState(
 			getAuthStateVerificationIdentifier(state),
 		);
 		if (!consumed) {
+			assertStateNotExpired(parsedData);
 			throw new StateError("State mismatch: verification not found", {
 				code: "state_mismatch",
 				details: { state },
