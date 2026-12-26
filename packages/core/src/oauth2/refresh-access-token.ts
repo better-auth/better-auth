@@ -6,7 +6,7 @@ import type {
 	TokenEndpointSecretAuthentication,
 } from "./token-endpoint-auth";
 import { applyTokenEndpointAuth } from "./token-endpoint-auth";
-import { parseScopeField } from "./utils";
+import { parseScopeField, tokenExpiresAt } from "./utils";
 
 interface RefreshAccessTokenRequestInput {
 	refreshToken: string;
@@ -181,19 +181,8 @@ export async function refreshAccessToken({
 		idToken: data.id_token,
 	};
 
-	if (data.expires_in) {
-		const now = new Date();
-		tokens.accessTokenExpiresAt = new Date(
-			now.getTime() + data.expires_in * 1000,
-		);
-	}
-
-	if (data.refresh_token_expires_in) {
-		const now = new Date();
-		tokens.refreshTokenExpiresAt = new Date(
-			now.getTime() + data.refresh_token_expires_in * 1000,
-		);
-	}
+	tokens.accessTokenExpiresAt = tokenExpiresAt(data.expires_in);
+	tokens.refreshTokenExpiresAt = tokenExpiresAt(data.refresh_token_expires_in);
 
 	return tokens;
 }

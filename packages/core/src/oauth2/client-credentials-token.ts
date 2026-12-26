@@ -6,7 +6,7 @@ import type {
 	TokenEndpointSecretAuthentication,
 } from "./token-endpoint-auth";
 import { applyTokenEndpointAuth } from "./token-endpoint-auth";
-import { parseScopeField } from "./utils";
+import { parseScopeField, tokenExpiresAt } from "./utils";
 
 interface ClientCredentialsTokenRequestInput {
 	options: AwaitableFunction<ProviderOptions>;
@@ -129,12 +129,7 @@ export async function clientCredentialsToken({
 		scopes: data.scope == null ? undefined : parseScopeField(data.scope),
 	};
 
-	if (data.expires_in) {
-		const now = new Date();
-		tokens.accessTokenExpiresAt = new Date(
-			now.getTime() + data.expires_in * 1000,
-		);
-	}
+	tokens.accessTokenExpiresAt = tokenExpiresAt(data.expires_in);
 
 	return tokens;
 }
