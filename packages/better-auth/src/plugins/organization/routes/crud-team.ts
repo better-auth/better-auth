@@ -1,3 +1,4 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
@@ -229,6 +230,137 @@ const removeTeamBodySchema = z.object({
 		.optional(),
 });
 
+const MEMBER_SCAN_CONCURRENCY = 8;
+
+async function forEachBounded<T>(
+	items: readonly T[],
+	concurrency: number,
+	visit: (item: T) => Promise<void>,
+) {
+	if (items.length === 0) {
+		return;
+	}
+	let nextIndex = 0;
+	const workerCount = Math.min(concurrency, items.length);
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (nextIndex < items.length) {
+				const index = nextIndex;
+				nextIndex += 1;
+				const item = items[index];
+				if (item !== undefined) {
+					await visit(item);
+				}
+			}
+		}),
+	);
+}
+
+function readActiveTeamId(session: object) {
+	if (!("activeTeamId" in session)) {
+		return undefined;
+	}
+	const value = session.activeTeamId;
+	return typeof value === "string" || value === null ? value : undefined;
+}
+
+/**
+ * `listSessions` reads the database when that store is authoritative, and the
+ * cached session can still point at the deleted team after the row is cleared.
+ */
+function sessionListReadsDatabase(ctx: GenericEndpointContext) {
+	const session = ctx.context.options.session;
+	return (
+		Boolean(ctx.context.options.secondaryStorage) &&
+		session?.storeSessionInDatabase === true &&
+		session.preserveSessionInDatabase !== true
+	);
+}
+
+async function clearCachedSessionIfStillOnTeam(
+	ctx: GenericEndpointContext,
+	token: string,
+	teamId: string,
+) {
+	const current = await ctx.context.internalAdapter.findSession(token);
+	if (!current || readActiveTeamId(current.session) !== teamId) {
+		return;
+	}
+	// Read again immediately before the write. A team switch can land after
+	// the scan observed the deleted team.
+	const live = await ctx.context.internalAdapter.findSession(token);
+	if (!live || readActiveTeamId(live.session) !== teamId) {
+		return;
+	}
+	await ctx.context.internalAdapter.updateSession(token, {
+		activeTeamId: null,
+	});
+}
+
+async function clearDeletedTeamFromSessions(
+	ctx: GenericEndpointContext,
+	adapter: {
+		listMembers: (data: {
+			organizationId: string;
+			limit: number;
+			offset: number;
+		}) => Promise<{ members: { userId: string }[] }>;
+	},
+	teamId: string,
+	organizationId: string,
+) {
+	const sessionsInDatabase =
+		!ctx.context.options.secondaryStorage ||
+		Boolean(ctx.context.options.session?.storeSessionInDatabase);
+
+	if (sessionsInDatabase) {
+		// Match the deleted team in the write itself. A session that switched
+		// teams after the scan is left alone.
+		await ctx.context.adapter.updateMany({
+			model: "session",
+			where: [{ field: "activeTeamId", value: teamId }],
+			update: { activeTeamId: null },
+		});
+	}
+
+	if (!ctx.context.options.secondaryStorage) {
+		return;
+	}
+
+	const listReadsDatabase = sessionListReadsDatabase(ctx);
+	const pageSize = 100;
+	let offset = 0;
+	while (true) {
+		const { members } = await adapter.listMembers({
+			organizationId,
+			limit: pageSize,
+			offset,
+		});
+		await forEachBounded(members, MEMBER_SCAN_CONCURRENCY, async (member) => {
+			const sessions = await ctx.context.internalAdapter.listSessions(
+				member.userId,
+			);
+			for (const listed of sessions) {
+				let activeTeamId = readActiveTeamId(listed);
+				if (listReadsDatabase) {
+					const cached = await ctx.context.internalAdapter.findSession(
+						listed.token,
+					);
+					activeTeamId = cached ? readActiveTeamId(cached.session) : undefined;
+				}
+				if (activeTeamId !== teamId) {
+					continue;
+				}
+				await clearCachedSessionIfStillOnTeam(ctx, listed.token, teamId);
+			}
+		});
+		if (members.length < pageSize) {
+			break;
+		}
+		offset += members.length;
+	}
+}
+
 export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 	createAuthEndpoint(
 		"/organization/remove-team",
@@ -283,7 +415,7 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 					organizationId,
 				});
 
-				if (!member || session.session?.activeTeamId === ctx.body.teamId) {
+				if (!member) {
 					throw APIError.from(
 						"FORBIDDEN",
 						ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_TEAM,
@@ -380,6 +512,23 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 					});
 				}
 			});
+
+			// Clear the deleted team before the after hook. A rejected hook must
+			// not leave sessions pointing at a team that is already gone. The
+			// session table is absent when sessions live only in secondary
+			// storage, so this walks the stores that are actually configured.
+			await clearDeletedTeamFromSessions(ctx, adapter, team.id, organizationId);
+			if (session?.session.activeTeamId === team.id) {
+				const updatedSession = await ctx.context.internalAdapter.findSession(
+					session.session.token,
+				);
+				if (updatedSession) {
+					await setSessionCookie(ctx, {
+						session: updatedSession.session,
+						user: session.user,
+					});
+				}
+			}
 
 			// Run afterDeleteTeam hook
 			if (options?.organizationHooks?.afterDeleteTeam) {
