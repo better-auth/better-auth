@@ -44,4 +44,18 @@ describe("clientCredentialsToken", () => {
 		expect(tokens.accessToken).toBe("access-token");
 		expect(tokens.scopes).toBeUndefined();
 	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-5.1
+	 */
+	it("records an expires_in value of 0", async () => {
+		mockedBetterFetch.mockResolvedValueOnce({
+			data: { access_token: "access-token", expires_in: 0 },
+			error: null,
+		});
+
+		const tokens = await clientCredentialsToken(request);
+
+		expect(tokens.accessTokenExpiresAt).toBeInstanceOf(Date);
+	});
 });

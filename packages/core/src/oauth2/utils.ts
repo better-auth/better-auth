@@ -22,22 +22,36 @@ export function parseScopeField(scope: unknown): string[] {
 	return [];
 }
 
-export function getOAuth2Tokens(data: Record<string, any>): OAuth2Tokens {
-	const getDate = (seconds: number) => {
-		const now = new Date();
-		return new Date(now.getTime() + seconds * 1000);
-	};
+/**
+ * Convert a token lifetime in seconds into an absolute expiry.
+ *
+ * `0` is a real lifetime: the token is already expired. A missing value stays
+ * `undefined` so callers can tell the provider omitted `expires_in`.
+ */
+export function tokenExpiresAt(seconds: unknown): Date | undefined {
+	if (typeof seconds === "number") {
+		if (!Number.isFinite(seconds)) {
+			return undefined;
+		}
+		return new Date(Date.now() + seconds * 1000);
+	}
+	if (typeof seconds === "string" && seconds !== "") {
+		const value = Number(seconds);
+		if (!Number.isFinite(value)) {
+			return undefined;
+		}
+		return new Date(Date.now() + value * 1000);
+	}
+	return undefined;
+}
 
+export function getOAuth2Tokens(data: Record<string, any>): OAuth2Tokens {
 	return {
 		tokenType: data.token_type,
 		accessToken: data.access_token,
 		refreshToken: data.refresh_token,
-		accessTokenExpiresAt: data.expires_in
-			? getDate(data.expires_in)
-			: undefined,
-		refreshTokenExpiresAt: data.refresh_token_expires_in
-			? getDate(data.refresh_token_expires_in)
-			: undefined,
+		accessTokenExpiresAt: tokenExpiresAt(data.expires_in),
+		refreshTokenExpiresAt: tokenExpiresAt(data.refresh_token_expires_in),
 		scopes: parseScopeField(data.scope),
 		idToken: data.id_token,
 		// Preserve the raw token response for provider-specific fields

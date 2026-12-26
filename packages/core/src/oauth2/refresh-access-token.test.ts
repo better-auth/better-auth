@@ -46,6 +46,31 @@ describe("refreshAccessToken", () => {
 	});
 
 	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-5.1
+	 */
+	it("records expires_in and refresh_token_expires_in values of 0", async () => {
+		mockedBetterFetch.mockResolvedValueOnce({
+			data: {
+				access_token: "new-access-token",
+				refresh_token: "new-refresh-token",
+				expires_in: 0,
+				refresh_token_expires_in: 0,
+				token_type: "Bearer",
+			},
+			error: null,
+		});
+
+		const tokens = await refreshAccessToken({
+			refreshToken: "old-refresh-token",
+			options: { clientId: "test-client", clientSecret: "test-secret" },
+			tokenEndpoint: "https://example.com/token",
+		});
+
+		expect(tokens.accessTokenExpiresAt).toBeInstanceOf(Date);
+		expect(tokens.refreshTokenExpiresAt).toBeInstanceOf(Date);
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/7682
 	 */
 	it("should set refreshTokenExpiresAt when refresh_token_expires_in is returned", async () => {

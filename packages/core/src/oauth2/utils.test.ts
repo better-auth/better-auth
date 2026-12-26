@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseStringBoolean } from "./utils";
+import { getOAuth2Tokens, parseStringBoolean } from "./utils";
 
 describe("parseStringBoolean", () => {
 	it("reads booleans and their exact string forms", () => {
@@ -27,5 +27,27 @@ describe("parseStringBoolean", () => {
 		]) {
 			expect(parseStringBoolean(value)).toBeUndefined();
 		}
+	});
+});
+
+describe("getOAuth2Tokens", () => {
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-5.1
+	 */
+	it("records an access token that expires immediately", () => {
+		const before = Date.now();
+		const tokens = getOAuth2Tokens({
+			access_token: "access-token",
+			expires_in: 0,
+			refresh_token_expires_in: 0,
+		});
+		expect(tokens.accessTokenExpiresAt).toBeInstanceOf(Date);
+		expect(tokens.accessTokenExpiresAt!.getTime()).toBeGreaterThanOrEqual(
+			before,
+		);
+		expect(tokens.accessTokenExpiresAt!.getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
+		expect(tokens.refreshTokenExpiresAt).toBeInstanceOf(Date);
 	});
 });
