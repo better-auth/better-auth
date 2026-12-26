@@ -23,6 +23,8 @@ export const ORGANIZATION_ERROR_CODES = defineErrorCodes({
 		"You are not allowed to create a new team",
 	TEAM_ALREADY_EXISTS: "Team already exists",
 	TEAM_NOT_FOUND: "Team not found",
+	OWNER_ROLE_CHANGE_REQUIRED:
+		"Change the owner's role before they leave or are removed from the organization",
 	YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER:
 		"You cannot leave the organization as the only owner",
 	YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER:
