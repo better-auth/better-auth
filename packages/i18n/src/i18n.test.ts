@@ -377,6 +377,61 @@ describe("i18n plugin", async () => {
 		});
 	});
 
+	describe("options set to undefined", () => {
+		it("falls back to the default detection when detection is undefined", async () => {
+			const { auth: authWithUndefinedDetection } = await getTestInstance({
+				plugins: [
+					i18n({
+						translations,
+						detection: undefined,
+					}),
+				],
+			});
+
+			const response = await authWithUndefinedDetection.api.signInEmail({
+				body: {
+					email: "nonexistent@example.com",
+					password: "wrongpassword",
+				},
+				headers: {
+					"Accept-Language": "fr",
+				},
+				asResponse: true,
+			});
+
+			expect(response.status).toBe(401);
+			const body = await response.json();
+			expect(body.code).toBe("INVALID_EMAIL_OR_PASSWORD");
+			expect(body.message).toBe("Email ou mot de passe invalide");
+		});
+
+		it("falls back to the default cookie name when localeCookie is undefined", async () => {
+			const { auth: authWithUndefinedCookie } = await getTestInstance({
+				plugins: [
+					i18n({
+						translations,
+						detection: ["cookie"],
+						localeCookie: undefined,
+					}),
+				],
+			});
+
+			const response = await authWithUndefinedCookie.api.signInEmail({
+				body: {
+					email: "nonexistent@example.com",
+					password: "wrongpassword",
+				},
+				headers: {
+					Cookie: "locale=de",
+				},
+				asResponse: true,
+			});
+
+			const body = await response.json();
+			expect(body.message).toBe("Ungültige E-Mail oder Passwort");
+		});
+	});
+
 	describe("built-in locales", () => {
 		it("should export all expected built-in locales", () => {
 			const expectedLocales = [

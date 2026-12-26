@@ -83,12 +83,14 @@ export const i18n = <Locales extends string[]>(
 		);
 	}
 
+	// Options set to `undefined` fall back to their defaults, and the validated
+	// `defaultLocale` above is kept, so a spread of `options` can't override them.
 	const opts = {
-		defaultLocale,
-		detection: ["header"] as LocaleDetectionStrategy[],
-		localeCookie: "locale",
-		userLocaleField: "locale",
 		...options,
+		defaultLocale,
+		detection: options.detection ?? (["header"] as LocaleDetectionStrategy[]),
+		localeCookie: options.localeCookie ?? "locale",
+		userLocaleField: options.userLocaleField ?? "locale",
 	};
 
 	async function detectLocale(
