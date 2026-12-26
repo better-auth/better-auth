@@ -17,6 +17,8 @@ import { signJWT } from "../../crypto";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { genericOAuth } from "../generic-oauth";
+import { siwe } from "../siwe";
+import { siweClient } from "../siwe/client";
 import { anonymous } from ".";
 import { anonymousClient } from "./client";
 
@@ -351,6 +353,59 @@ describe("anonymous", async () => {
 		expect(linkAccountFn).toHaveBeenCalledWith(expect.any(Object));
 	});
 
+	it("should link the anonymous account on SIWE sign-in", async () => {
+		const onLinkAccount = vi.fn();
+		const domain = "example.com";
+		const nonce = "A1b2C3d4E5f6G7h8J";
+		const { auth, client, sessionSetter } = await getTestInstance(
+			{
+				plugins: [
+					anonymous({ onLinkAccount }),
+					siwe({
+						domain,
+						getNonce: async () => nonce,
+						verifyMessage: async () => true,
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [anonymousClient(), siweClient()] },
+				disableTestUser: true,
+			},
+		);
+		const headers = new Headers();
+		const anonymousUser = await client.signIn.anonymous({
+			fetchOptions: { onSuccess: sessionSetter(headers) },
+		});
+		const anonymousUserId = anonymousUser.data!.user.id;
+
+		await client.siwe.nonce();
+		const { data } = await client.siwe.verify(
+			{
+				message:
+					`${domain} wants you to sign in with your Ethereum account:\n` +
+					"0x000000000000000000000000000000000000dEaD\n\n" +
+					"Sign in.\n\n" +
+					`URI: https://${domain}\n` +
+					"Version: 1\n" +
+					"Chain ID: 1\n" +
+					`Nonce: ${nonce}\n` +
+					"Issued At: 2024-01-01T00:00:00.000Z",
+				signature: "valid_signature",
+			},
+			{ headers },
+		);
+
+		expect(data?.success).toBe(true);
+		expect(onLinkAccount).toHaveBeenCalledOnce();
+		expect(onLinkAccount.mock.calls[0]![0]).toMatchObject({
+			anonymousUser: { user: { id: anonymousUserId } },
+			newUser: { user: { id: data!.user.id } },
+		});
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findUserById(anonymousUserId)).toBeNull();
+	});
+
 	it("should work with generateName", async () => {
 		const { client, sessionSetter } = await getTestInstance(
 			{
@@ -612,6 +667,7 @@ describe("anonymous", async () => {
 					options: {},
 					secret: "secret",
 					setNewSession: vi.fn(),
+					getPlugin: () => null,
 				},
 				headers: new Headers(),
 				query: {},
@@ -728,6 +784,10 @@ describe("anonymous linking through generic oauth (Expo)", async () => {
 
 	beforeAll(async () => {
 		await server.issuer.keys.generate("RS256");
+		// Only the ID token has an audience, so align its subject with UserInfo.
+		server.service.on("beforeTokenSigning", (token) => {
+			if (token.payload.aud) token.payload.sub = "anon-generic-oauth";
+		});
 	});
 
 	server.service.on("beforeUserinfo", (userInfoResponse) => {
@@ -778,5 +838,62 @@ describe("anonymous linking through generic oauth (Expo)", async () => {
 		});
 
 		expect(linkAccountFn).toHaveBeenCalledWith(expect.any(Object));
+	});
+});
+
+describe("anonymous sign-in origin validation", async () => {
+	const { auth } = await getTestInstance(
+		{
+			plugins: [anonymous()],
+			advanced: {
+				disableCSRFCheck: false,
+				disableOriginCheck: false,
+			},
+		},
+		{
+			disableTestUser: true,
+		},
+	);
+	const signIn = (headers?: Record<string, string>) =>
+		auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-in/anonymous", {
+				method: "POST",
+				headers,
+			}),
+		);
+
+	it("should reject a request from an untrusted origin", async () => {
+		const response = await signIn({
+			origin: "https://untrusted.example",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "no-cors",
+		});
+
+		expect(response.status).toBe(403);
+		expect(response.headers.getSetCookie()).toEqual([]);
+	});
+
+	it("should reject an untrusted origin without Fetch Metadata", async () => {
+		const response = await signIn({
+			origin: "https://untrusted.example",
+		});
+
+		expect(response.status).toBe(403);
+	});
+
+	it("should accept a request from the app's own origin", async () => {
+		const response = await signIn({
+			origin: "http://localhost:3000",
+			"Sec-Fetch-Site": "same-origin",
+			"Sec-Fetch-Mode": "cors",
+		});
+
+		expect(response.status).toBe(200);
+	});
+
+	it("should accept a request without origin headers", async () => {
+		const response = await signIn();
+
+		expect(response.status).toBe(200);
 	});
 });

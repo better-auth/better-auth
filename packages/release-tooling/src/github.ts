@@ -11,6 +11,7 @@ export interface GitHubPullRequest {
 	labels: string[];
 	isFork: boolean;
 	changedFiles: string[];
+	addedFiles: string[];
 	diff: string;
 }
 
@@ -21,6 +22,7 @@ export interface GitHubRepository {
 
 export interface GitHubReader {
 	getPullRequest(number: number): Promise<GitHubPullRequest | null>;
+	getCommitAuthors(sha: string): Promise<string[]>;
 	getReleaseBody(tag: string): Promise<string | null>;
 }
 
@@ -32,6 +34,25 @@ interface GitHubReaderOptions {
 	requestTimeoutMs?: number;
 }
 
+// GitHub resolves co-author trailers to accounts, including private emails.
+const commitAuthorsQuery = `
+	query ($owner: String!, $repo: String!, $oid: GitObjectID!) {
+		repository(owner: $owner, name: $repo) {
+			object(oid: $oid) {
+				... on Commit {
+					authors(first: 100) {
+						nodes {
+							user {
+								login
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+`;
+
 export function parseGitHubRepository(value: string): GitHubRepository {
 	const [owner, repo, ...extra] = value.split("/");
 	if (!owner || !repo || extra.length > 0) {
@@ -40,13 +61,12 @@ export function parseGitHubRepository(value: string): GitHubRepository {
 	return { owner, repo };
 }
 
-export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
-	const { repository } = options;
-	const { owner, repo } = repository;
-	const repositorySlug = `${owner}/${repo}`;
+export function createOctokit(
+	options: Omit<GitHubReaderOptions, "repository">,
+): Octokit {
 	const fetchImplementation = options.fetch ?? globalThis.fetch;
 	const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
-	const octokit = new Octokit({
+	return new Octokit({
 		auth: options.token,
 		baseUrl: options.baseUrl ?? "https://api.github.com",
 		userAgent: "better-auth-release-tooling",
@@ -60,6 +80,13 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 			}) satisfies typeof fetch,
 		},
 	});
+}
+
+export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
+	const { repository } = options;
+	const { owner, repo } = repository;
+	const repositorySlug = `${owner}/${repo}`;
+	const octokit = createOctokit(options);
 
 	return {
 		async getPullRequest(number) {
@@ -102,8 +129,27 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 				),
 				isFork: pullRequest.data.head.repo?.full_name !== repositorySlug,
 				changedFiles: files.map((file) => file.filename),
+				addedFiles: files
+					.filter((file) => file.status === "added")
+					.map((file) => file.filename),
 				diff,
 			};
+		},
+
+		async getCommitAuthors(sha) {
+			const response = await octokit.graphql<{
+				repository: {
+					object: {
+						authors: { nodes: { user: { login: string } | null }[] };
+					} | null;
+				};
+			}>(commitAuthorsQuery, {
+				owner,
+				repo,
+				oid: sha,
+			});
+			const nodes = response.repository.object?.authors.nodes ?? [];
+			return nodes.flatMap(({ user }) => (user ? [user.login] : []));
 		},
 
 		async getReleaseBody(tag) {

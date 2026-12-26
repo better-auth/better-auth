@@ -5,140 +5,155 @@ title: Encore Integration
 description: Integrate Better Auth with Encore.
 ---
 
-Better Auth can be integrated with your [Encore](https://encore.dev) application (an open source TypeScript framework with automated infrastructure and observability).
+The [Encore Cloud SDK v2](https://encore.dev/docs/quick-start) works with your choice of API framework. This guide uses [Express 5](/docs/integrations/express) to handle Better Auth requests at `/api/auth/*` and return the signed-in user's profile at `/profile`.
 
-Before you start, make sure you have a Better Auth instance configured. If you haven't done that yet, check out the [installation](/docs/installation).
+### Getting started
 
-### Getting Started
-
-Install the Encore CLI and create a new application. This will scaffold a TypeScript project with the required structure:
+Install the [Encore CLI](https://encore.dev/docs/installation) and Node.js 22.18 or later. To start from scratch, create a TypeScript project that uses ES modules.
 
 ```bash title="Terminal"
-brew install encoredev/tap/encore # if you don't have Encore installed
-encore app create my-app --example=ts/hello-world
-cd my-app
-npm install better-auth
+mkdir encore-auth && cd encore-auth
+npm init -y
+npm pkg set type=module
+npm install better-auth express@5
+npm install -D @types/express@5 @types/node
 ```
 
-### Mount the handler
+If you already use Better Auth with Express, start here in your project root. Keep your auth instance, database and middleware. Skip `encore app init` if you already have an `encore.app.json` file.
 
-To handle auth requests, mount Better Auth on a catch-all endpoint using Encore's `api.raw()`:
-
-```ts title="auth/handler.ts"
-import { api } from "encore.dev/api";
-import { toNodeHandler } from "better-auth/node";
-import { auth } from "./auth"; // Your Better Auth instance
-
-export const authHandler = api.raw(
-  { expose: true, path: "/api/auth/*path", method: "*" },
-  toNodeHandler(auth)
-);
+```bash title="Terminal"
+npm install @encore.dev/sdk
+encore app init
 ```
 
-<Callout>
-  Encore's `api.raw()` provides Node.js request/response types. We use `toNodeHandler` from `better-auth/node` to bridge these to Better Auth's Web API handler.
-</Callout>
+### Configure Better Auth
 
-### CORS
+For a new project, create `auth.ts` in the project root. This local example uses [Node.js SQLite](/docs/adapters/sqlite) and email/password authentication. If you already have an auth instance, set its local `baseURL` to the gateway URL below and keep your other options.
 
-If your frontend runs on a different origin, configure CORS in your `encore.app` file to allow credentials (cookies) to be sent with requests:
+```ts title="auth.ts"
+import { DatabaseSync } from "node:sqlite";
+import { betterAuth } from "better-auth";
 
-```json title="encore.app"
+export const auth = betterAuth({
+  baseURL: "http://api.localhost:4000",
+  database: new DatabaseSync("auth.sqlite"),
+  emailAndPassword: { enabled: true },
+});
+```
+
+For the new SQLite example only, generate a local secret and [create the tables](/docs/installation#create-database-tables). Run `encore run` later in this same shell so it inherits the secret. Keep the secret and database files out of version control.
+
+```bash title="Terminal"
+export BETTER_AUTH_SECRET="$(openssl rand -base64 32)"
+printf 'auth.sqlite*\n' >> .gitignore
+npx auth@latest migrate
+```
+
+### Route requests through Encore
+
+Add these files next to `encore.app.json`. The gateway is named `api`, so its default local URL is `http://api.localhost:4000`. If you have an existing gateway and service, merge the two routes into your service's `expose` list using your gateway's name.
+
+```json title="encore.gateway.json"
 {
-  "id": "your-app",
-  "global_cors": {
-    "allow_origins_with_credentials": ["http://localhost:3000"]
+  "name": "api"
+}
+```
+
+```json title="encore.service.json"
+{
+  "name": "accounts",
+  "lang": "typescript",
+  "entry": "server.ts",
+  "api": {
+    "specs": [{ "name": "accounts", "type": "http", "prefix": "/" }],
+    "expose": [
+      { "gateway": "api", "path": "/api/auth/{*rest}" },
+      { "gateway": "api", "path": "/profile" }
+    ]
   }
 }
 ```
 
-### Trusted Origins
+### Mount the handler and protect a route
 
-When requests come from a different origin, they are blocked by default. Add trusted origins to your Better Auth config:
+The gateway forwards both paths to Express. Better Auth handles sign-up, sign-in and other requests under `/api/auth`. The profile route passes the request headers, including the session cookie, to `auth.api.getSession()` before returning user data.
 
-```ts title="auth/auth.ts"
-export const auth = betterAuth({
-  trustedOrigins: ["http://localhost:3000", "https://your-app.com"],
-  // ... rest of config
+```ts title="server.ts"
+import { run } from "@encore.dev/sdk";
+import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
+import express from "express";
+import { auth } from "./auth.ts";
+
+const app = express();
+
+app.all("/api/auth/*splat", toNodeHandler(auth));
+app.use(express.json());
+
+app.get("/profile", async (req, res) => {
+  const session = await auth.api.getSession({
+    headers: fromNodeHeaders(req.headers),
+  });
+
+  if (!session?.user) {
+    res.sendStatus(401);
+    return;
+  }
+
+  res.json({ id: session.user.id, email: session.user.email });
 });
+
+await run(app);
 ```
 
-### Local Development
+<Callout type="warn">
+  Mount `toNodeHandler(auth)` before `express.json()` so Better Auth can read
+  the request body. If you already mounted the handler, keep it in place and
+  replace `app.listen(...)` with `await run(app)`.
+</Callout>
 
-Start your app with the Encore CLI. Make sure Docker is running as Encore uses it to manage local infrastructure:
+### Test locally
+
+Start the service from your project root.
 
 ```bash title="Terminal"
 encore run
 ```
 
-<Callout type="tip">
-  Open the local dashboard at `localhost:9400` to see traces for all requests, including auth handler execution and session validation. Useful for debugging auth issues.
-</Callout>
+In another terminal, check that the auth handler responds and that `/profile` returns `401` without a session.
 
-### Protecting Endpoints
-
-Encore has a built-in auth handler pattern for protecting endpoints. Create an auth handler that validates Better Auth sessions:
-
-```ts title="auth/gateway.ts"
-import { APIError, Gateway, Header } from "encore.dev/api";
-import { authHandler } from "encore.dev/auth";
-import { auth } from "./auth";
-
-interface AuthParams {
-  authorization: Header<"Authorization">;
-  cookie: Header<"Cookie">;
-}
-
-interface AuthData {
-  userID: string;
-  email: string;
-  name: string;
-}
-
-const handler = authHandler(async (params: AuthParams): Promise<AuthData> => {
-  const headers = new Headers();
-  if (params.authorization) {
-    headers.set("Authorization", params.authorization);
-  }
-  if (params.cookie) {
-    headers.set("Cookie", params.cookie);
-  }
-
-  const session = await auth.api.getSession({ headers });
-
-  if (!session?.user) {
-    throw APIError.unauthenticated("invalid session");
-  }
-
-  return {
-    userID: session.user.id,
-    email: session.user.email,
-    name: session.user.name,
-  };
-});
-
-export const gateway = new Gateway({ authHandler: handler });
+```bash title="Terminal"
+curl -i http://api.localhost:4000/api/auth/ok
+curl -i http://api.localhost:4000/profile
 ```
 
-Then protect any endpoint with `auth: true`:
+For the fresh SQLite example, create a test account and send its session cookie with the next request. You should get `200` and the user's ID and email.
 
-```ts
-import { api } from "encore.dev/api";
-import { getAuthData } from "~encore/auth";
-
-export const getProfile = api(
-  { expose: true, auth: true, method: "GET", path: "/profile" },
-  async () => {
-    const authData = getAuthData()!;
-    return { id: authData.userID, email: authData.email };
-  }
-);
+```bash title="Terminal"
+cookies=$(mktemp)
+curl -fsS -o /dev/null -c "$cookies" http://api.localhost:4000/api/auth/sign-up/email \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Sam","email":"sam@example.com","password":"local-demo-only-42"}'
+curl -i -b "$cookies" http://api.localhost:4000/profile
+rm -f "$cookies"
 ```
 
-<Callout type="tip">
-  If you want to manage session cookies directly in your Encore endpoints, check out Encore's [typed cookie support](https://encore.dev/docs/ts/primitives/cookies).
-</Callout>
+### Connect a frontend
 
-### Learn More
+If your frontend runs on another origin, add its exact origin to `trustedOrigins` in `betterAuth()` and allow credentials in the gateway's [CORS policy](https://encore.dev/docs/ts/primitives/gateways#configuring-cors). For example, a frontend on the same host at port 3000 uses `trustedOrigins: ["http://api.localhost:3000"]` and this local gateway configuration.
 
-For a complete walkthrough including database setup and deployment, see the [Better Auth with Encore tutorial](https://encore.dev/blog/betterauth-tutorial).
+```json title="encore.gateway.json"
+{
+  "name": "api",
+  "cors": {
+    "local": {
+      "allow_origins_with_credentials": ["http://api.localhost:3000"]
+    }
+  }
+}
+```
+
+Point your Better Auth client's `baseURL` at `http://api.localhost:4000`. Use `credentials: "include"` when fetching `/profile` from the frontend so the browser sends the session cookie. See [Cookies](/docs/concepts/cookies) if your frontend and API are on different sites.
+
+### Deployment
+
+Before deploying to your own [AWS account](https://encore.dev/docs/platform/deploy/aws) or [Google Cloud project](https://encore.dev/docs/platform/deploy/gcp), use a persistent database and configure a stable `BETTER_AUTH_SECRET` for each environment. Update the server and client base URLs, trusted origins and gateway CORS policy for your deployed domains. You can keep an existing database or use [Encore's PostgreSQL walkthrough](https://encore.dev/blog/betterauth-tutorial).

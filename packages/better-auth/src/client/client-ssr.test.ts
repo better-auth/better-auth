@@ -1,5 +1,9 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSSRApp, h, ref } from "vue";
+import { renderToString } from "vue/server-renderer";
+import { getTestInstance } from "../test-utils/test-instance";
+import { getGlobalBroadcastChannel } from "./broadcast-channel";
 import { createAuthClient as createVueClient } from "./vue";
 
 afterEach(() => {
@@ -133,3 +137,74 @@ it.each([
 		);
 	},
 );
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12233
+ */
+it("does not subscribe session refresh listeners on the server", async () => {
+	const { client } = await getTestInstance(undefined, {
+		disableTestUser: true,
+	});
+	const subscribe = vi.spyOn(getGlobalBroadcastChannel(), "subscribe");
+
+	// SSR mounts the session store but never unmounts it.
+	client.useSession.listen(() => {});
+
+	expect(subscribe).not.toHaveBeenCalled();
+});
+
+it("refetches the session on the server when the session signal fires", async () => {
+	const { client } = await getTestInstance(undefined, {
+		disableTestUser: true,
+	});
+	client.useSession.listen(() => {});
+
+	// Electron's main process has no window and relies on this refetch.
+	client.$store.notify("$sessionSignal");
+
+	await vi.waitFor(() => {
+		expect(client.useSession.get().isPending).toBe(false);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12862
+ */
+describe("shared Vue client across SSR requests", () => {
+	const fakeUseFetch = async () => ({ data: ref(null), error: ref(null) });
+
+	async function renderRequests(count: number, useSession: () => unknown) {
+		for (let request = 0; request < count; request++) {
+			await renderToString(
+				createSSRApp({
+					async setup() {
+						await useSession();
+						return () => h("div", "Hello");
+					},
+				}),
+			);
+		}
+	}
+
+	it("leaves the session atom's listener count unchanged after each SSR render", async () => {
+		// The test helper returns a vanilla client, not the Vue composable under test.
+		// Keep one Vue client alive across requests, as in lib/auth-client.ts.
+		const client = createVueClient({ baseURL: "http://localhost:3000" });
+		const session = client.$store.atoms.session!;
+
+		const baseline = session.lc;
+		await renderRequests(3, () => client.useSession());
+
+		expect(session.lc).toBe(baseline);
+	});
+
+	it("leaves the session signal's listener count unchanged after each SSR render of useSession(useFetch)", async () => {
+		const client = createVueClient({ baseURL: "http://localhost:3000" });
+		const sessionSignal = client.$store.atoms.$sessionSignal!;
+
+		const baseline = sessionSignal.lc;
+		await renderRequests(3, () => client.useSession(fakeUseFetch));
+
+		expect(sessionSignal.lc).toBe(baseline);
+	});
+});

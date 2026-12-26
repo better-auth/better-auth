@@ -41,6 +41,7 @@ import {
 } from "../join-relation-key";
 import {
 	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
 	insensitiveInArray,
 	insensitiveNe,
@@ -50,19 +51,6 @@ import { findDrizzleSchemaProblems } from "../schema-check";
 
 export interface DB {
 	[key: string]: any;
-}
-
-function escapeLikePattern(
-	value: string | number | boolean | string[] | number[] | Date | null,
-): string {
-	if (value == null) return "";
-	// Escape the backslash first so the `\` added for `%` and `_` is not
-	// re-escaped, and a literal backslash in the input stays literal under the
-	// `ESCAPE '\'` clause.
-	return String(value)
-		.replace(/\\/g, "\\\\")
-		.replace(/%/g, "\\%")
-		.replace(/_/g, "\\_");
 }
 
 function readDriverRowCount(result: unknown): unknown {
@@ -891,9 +879,11 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 
 							const query = db.query[queryModel].findMany({
-								where: where
-									? convertNewWhereClause(where, model, modelKey)
-									: undefined,
+								// drizzle-orm 1.0.0-rc.5+ throws on an explicit `undefined`
+								// filter, so leave the key out when there is no `where`.
+								...(where
+									? { where: convertNewWhereClause(where, model, modelKey) }
+									: {}),
 								with: includes,
 								columns:
 									select?.length && select.length > 0

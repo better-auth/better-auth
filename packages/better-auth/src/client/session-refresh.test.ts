@@ -14,6 +14,7 @@ describe("session-refresh", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllGlobals();
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		delete (globalThis as any)[Symbol.for("better-auth:broadcast-channel")];
@@ -223,7 +224,6 @@ describe("session-refresh", () => {
 
 	it("should refetch on $sessionSignal even when offline", async () => {
 		const onlineManager = getGlobalOnlineManager();
-		onlineManager.setOnline(false);
 		const sessionSignal = atom(false);
 		const mockFetchSession = vi.fn(async () => {});
 
@@ -238,6 +238,9 @@ describe("session-refresh", () => {
 		});
 
 		manager.init();
+		onlineManager.setOnline(false);
+		expect(onlineManager.isOnline).toBe(false);
+		expect(mockFetchSession).not.toHaveBeenCalled();
 
 		sessionSignal.set(!sessionSignal.get());
 		await vi.runAllTimersAsync();
@@ -347,5 +350,162 @@ describe("session-refresh", () => {
 		expect(mockFetchSession).toHaveBeenCalledTimes(1);
 
 		secondManager.cleanup();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11389
+	 */
+	it("cleans up after the DOM globals are torn down", () => {
+		const manager = createSessionRefreshManager({
+			fetchSession: vi.fn(async () => {}),
+			sessionSignal: atom(false),
+		});
+		manager.init();
+		const removeFromWindow = vi.spyOn(window, "removeEventListener");
+		const removeFromDocument = vi.spyOn(document, "removeEventListener");
+
+		// Test environments such as happy-dom remove these globals on teardown.
+		vi.stubGlobal("window", undefined);
+		vi.stubGlobal("document", undefined);
+		Reflect.deleteProperty(globalThis, "window");
+		Reflect.deleteProperty(globalThis, "document");
+
+		expect(() => manager.cleanup()).not.toThrow();
+		expect(removeFromWindow).toHaveBeenCalledWith(
+			"storage",
+			expect.any(Function),
+		);
+		expect(removeFromWindow).toHaveBeenCalledWith(
+			"online",
+			expect.any(Function),
+			false,
+		);
+		expect(removeFromWindow).toHaveBeenCalledWith(
+			"offline",
+			expect.any(Function),
+			false,
+		);
+		expect(removeFromDocument).toHaveBeenCalledWith(
+			"visibilitychange",
+			expect.any(Function),
+			false,
+		);
+	});
+
+	/**
+	 * @see https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-online
+	 */
+	describe("connectivity on remount", () => {
+		const mount = () => {
+			const fetchSession = vi.fn(async () => {});
+			const manager = createSessionRefreshManager({
+				fetchSession,
+				sessionSignal: atom(false),
+			});
+			manager.init();
+			return { manager, fetchSession };
+		};
+
+		it("reads connectivity again when a client mounts after all clients unmounted", () => {
+			const onlineManager = getGlobalOnlineManager();
+			const first = mount();
+			first.manager.cleanup();
+
+			// The browser went offline while no listener was attached.
+			vi.stubGlobal("navigator", { onLine: false });
+			const second = mount();
+
+			expect(onlineManager.isOnline).toBe(false);
+			second.manager.triggerRefetch({ event: "visibilitychange" });
+			expect(second.fetchSession).not.toHaveBeenCalled();
+
+			second.manager.cleanup();
+		});
+
+		it("comes back online on remount without fetching during setup", () => {
+			const onlineManager = getGlobalOnlineManager();
+			const first = mount();
+			window.dispatchEvent(new Event("offline"));
+			expect(onlineManager.isOnline).toBe(false);
+			first.manager.cleanup();
+
+			// The browser came back online while no listener was attached.
+			vi.stubGlobal("navigator", { onLine: true });
+			const listener = vi.fn();
+			const unsubscribe = onlineManager.subscribe(listener);
+			const second = mount();
+
+			expect(onlineManager.isOnline).toBe(true);
+			expect(listener).not.toHaveBeenCalled();
+			expect(second.fetchSession).not.toHaveBeenCalled();
+			second.manager.triggerRefetch({ event: "visibilitychange" });
+			expect(second.fetchSession).toHaveBeenCalledOnce();
+
+			unsubscribe();
+			second.manager.cleanup();
+		});
+
+		it("keeps the last known state when the runtime does not report connectivity", () => {
+			const onlineManager = getGlobalOnlineManager();
+			const first = mount();
+			window.dispatchEvent(new Event("offline"));
+			first.manager.cleanup();
+
+			vi.stubGlobal("navigator", { product: "ReactNative" });
+			const second = mount();
+
+			expect(onlineManager.isOnline).toBe(false);
+			second.manager.cleanup();
+		});
+
+		it("does not change connectivity or fetch when another client mounts", () => {
+			const onlineManager = getGlobalOnlineManager();
+			vi.stubGlobal("navigator", { onLine: true });
+			const first = mount();
+			onlineManager.setOnline(false);
+			const listener = vi.fn();
+			const unsubscribe = onlineManager.subscribe(listener);
+
+			const second = mount();
+
+			expect(onlineManager.isOnline).toBe(false);
+			expect(listener).not.toHaveBeenCalled();
+			expect(first.fetchSession).not.toHaveBeenCalled();
+			expect(second.fetchSession).not.toHaveBeenCalled();
+
+			unsubscribe();
+			second.manager.cleanup();
+			first.manager.cleanup();
+		});
+	});
+
+	/**
+	 * @see https://github.com/facebook/react-native/blob/897cca8273c689dfa99568e33aea7bc4baf0e8aa/packages/react-native/Libraries/Core/setUpNavigator.js
+	 */
+	it("polls when the runtime does not report connectivity", async () => {
+		Reflect.deleteProperty(
+			globalThis,
+			Symbol.for("better-auth:online-manager"),
+		);
+		// React Native defines navigator without onLine.
+		vi.stubGlobal("navigator", {
+			product: "ReactNative",
+		});
+		const mockFetchSession = vi.fn(async () => {});
+		const manager = createSessionRefreshManager({
+			fetchSession: mockFetchSession,
+			sessionSignal: atom(false),
+			options: {
+				sessionOptions: {
+					refetchInterval: 5,
+				},
+			},
+		});
+		manager.init();
+
+		await vi.advanceTimersByTimeAsync(5000);
+		manager.cleanup();
+
+		expect(mockFetchSession).toHaveBeenCalledOnce();
 	});
 });

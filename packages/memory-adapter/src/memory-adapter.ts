@@ -119,11 +119,35 @@ function rowChanged(baseRow: any, cloneRow: any): boolean {
 	return JSON.stringify(baseRow) !== JSON.stringify(cloneRow);
 }
 
+/**
+ * Serial ids come from a counter shared by every adapter and transaction on
+ * the same live database. A transaction writes to its own clone, so an id read
+ * only from the table being written could be picked twice by overlapping
+ * transactions, and the later commit would overwrite the other's row. The
+ * table's highest id is still read as a floor, for rows seeded into the
+ * database directly or created with a forced id. The row count is not a safe
+ * next id, since it can equal a stored row's id once an earlier row is deleted.
+ */
+const lastSerialIdsByDb = new WeakMap<MemoryDB, Map<string, number>>();
+
 export const memoryAdapter = (
 	db: MemoryDB,
 	config?: MemoryAdapterConfig | undefined,
 ) => {
 	let lazyOptions: BetterAuthOptions | null = null;
+	const lastSerialIds = lastSerialIdsByDb.get(db) ?? new Map<string, number>();
+	lastSerialIdsByDb.set(db, lastSerialIds);
+	const reserveSerialId = (
+		model: string,
+		rows: Record<string, unknown>[] | undefined,
+	) => {
+		let max = lastSerialIds.get(model) ?? 0;
+		for (const row of rows ?? []) {
+			if (typeof row.id === "number" && row.id > max) max = row.id;
+		}
+		lastSerialIds.set(model, max + 1);
+		return max + 1;
+	};
 
 	/**
 	 * Build an adapter factory whose operations read and write `activeDb`.
@@ -145,18 +169,6 @@ export const memoryAdapter = (
 				usePlural: false,
 				debugLogs: config?.debugLogs || false,
 				supportsArrays: true,
-				customTransformInput(props) {
-					const useNumberId =
-						props.options.advanced?.database?.generateId === "serial";
-					if (
-						useNumberId &&
-						props.field === "id" &&
-						props.action === "create"
-					) {
-						return activeDb[props.model]!.length + 1;
-					}
-					return props.data;
-				},
 				transaction: async (cb) => {
 					// Copy-on-write isolation: run the callback against a clone, then
 					// replay its delta onto the live db on success. On failure the clone
@@ -231,6 +243,7 @@ export const memoryAdapter = (
 					modelKey: string,
 					join?: JoinConfig,
 					select?: string[],
+					sortBy?: { field: string; direction: "asc" | "desc" },
 				): any[] {
 					const baseRecords = (() => {
 						const table = activeDb[model];
@@ -285,9 +298,14 @@ export const memoryAdapter = (
 									}
 									return record[field].endsWith(value);
 								case "ne":
-									return isInsensitive
-										? !insensitiveCompare(record[field], value)
-										: record[field] !== value;
+									if (isInsensitive) {
+										return !insensitiveCompare(record[field], value);
+									}
+									// Mirror `eq null`: an unset field is null.
+									if (value === null) {
+										return record[field] != null;
+									}
+									return record[field] !== value;
 								case "gt":
 									return value != null && Boolean(record[field] > value);
 								case "gte":
@@ -314,42 +332,41 @@ export const memoryAdapter = (
 							}
 						};
 
-						let records = table.filter((record: any) => {
-							if (!where.length || where.length === 0) {
+						const andGroup = where.filter(
+							(clause) => clause.connector === "AND" || !clause.connector,
+						);
+						const orGroup = where.filter((clause) => clause.connector === "OR");
+
+						const records = table.filter((record: any) => {
+							if (!where.length) {
 								return true;
 							}
 
-							let result = evalClause(record, where[0]!);
-							for (const clause of where) {
-								const clauseResult = evalClause(record, clause);
+							const andMatches =
+								andGroup.length === 0 ||
+								andGroup.every((clause) => evalClause(record, clause));
+							const orMatches =
+								orGroup.length === 0 ||
+								orGroup.some((clause) => evalClause(record, clause));
 
-								if (clause.connector === "OR") {
-									result = result || clauseResult;
-								} else {
-									result = result && clauseResult;
-								}
-							}
-
-							return result;
+							return andMatches && orMatches;
 						});
-						if (select?.length && select.length > 0) {
-							records = records.map((record: any) =>
-								Object.fromEntries(
-									Object.entries(record).filter(([key]) =>
-										select.includes(
-											getDefaultFieldName({
-												model: modelKey,
-												field: key,
-											}),
-										),
-									),
-								),
-							);
-						}
-						return records;
+						return applySortToRecords(records, sortBy, modelKey);
 					})();
 
-					if (!join) return baseRecords;
+					// Sorting and joins read the full record, so only the output is narrowed.
+					const pickSelected = (record: Record<string, unknown>) => {
+						if (!select?.length) return record;
+						return Object.fromEntries(
+							Object.entries(record).filter(([key]) =>
+								select.includes(
+									getDefaultFieldName({ model: modelKey, field: key }),
+								),
+							),
+						);
+					};
+
+					if (!join) return baseRecords.map(pickSelected);
 
 					// Group results by base model and nest joined data as arrays
 					const grouped = new Map<string, any>();
@@ -360,7 +377,7 @@ export const memoryAdapter = (
 						const baseId = String(baseRecord.id);
 
 						if (!grouped.has(baseId)) {
-							const nested: Record<string, any> = { ...baseRecord };
+							const nested = { ...pickSelected(baseRecord) };
 
 							// Initialize joined data structures based on isUnique
 							for (const [joinModel, joinAttr] of Object.entries(join)) {
@@ -424,12 +441,12 @@ export const memoryAdapter = (
 							options.advanced?.database?.generateId === "serial";
 						if (useNumberId) {
 							// @ts-expect-error
-							data.id = activeDb[model]!.length + 1;
+							data.id = reserveSerialId(model, activeDb[model]);
 						}
 						if (!activeDb[model]) {
 							activeDb[model] = [];
 						}
-						activeDb[model]!.push(data);
+						activeDb[model].push(data);
 						return data;
 					},
 					findOne: async ({ model, modelKey = model, where, select, join }) => {
@@ -470,6 +487,7 @@ export const memoryAdapter = (
 							modelKey,
 							join,
 							select,
+							sortBy,
 						);
 
 						if (join) {
@@ -478,9 +496,6 @@ export const memoryAdapter = (
 							if (!resArray.length) {
 								return [];
 							}
-
-							// Apply sorting to nested objects
-							applySortToRecords(resArray, sortBy, modelKey);
 
 							// Apply offset and limit
 							let paginatedRecords = resArray;
@@ -496,12 +511,12 @@ export const memoryAdapter = (
 
 						// Without join - original logic
 						const resArray = res as any[];
-						let table = applySortToRecords(resArray, sortBy, modelKey);
+						let table = resArray;
 						if (offset !== undefined) {
-							table = table!.slice(offset);
+							table = table.slice(offset);
 						}
 						if (limit !== undefined) {
-							table = table!.slice(0, limit);
+							table = table.slice(0, limit);
 						}
 						return table || [];
 					},

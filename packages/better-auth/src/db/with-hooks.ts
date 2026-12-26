@@ -37,7 +37,7 @@ export function getWithHooks(
 			  }
 			| undefined,
 	) {
-		const context = tryGetCurrentAuthEndpointContext();
+		const context = tryGetCurrentAuthEndpointContext() ?? null;
 		let actualData = data;
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.create?.before;
@@ -106,12 +106,14 @@ export function getWithHooks(
 		model: BaseModelNames,
 		customUpdateFn?:
 			| {
-					fn: (data: Record<string, any>) => void | Promise<any>;
+					fn?: (data: Record<string, any>) => void | Promise<any>;
 					executeMainFn?: boolean;
+					/** Runs after a successful update and before the `update.after` hooks. */
+					onUpdated?: (updated: T) => Promise<void>;
 			  }
 			| undefined,
 	) {
-		const context = tryGetCurrentAuthEndpointContext();
+		const context = tryGetCurrentAuthEndpointContext() ?? null;
 		let actualData = data;
 
 		for (const { source, hooks } of hooksEntries) {
@@ -141,7 +143,7 @@ export function getWithHooks(
 			}
 		}
 
-		const customUpdated = customUpdateFn
+		const customUpdated = customUpdateFn?.fn
 			? await customUpdateFn.fn(actualData)
 			: null;
 
@@ -153,6 +155,19 @@ export function getWithHooks(
 						where,
 					})
 				: customUpdated;
+		// Nothing matched, so there is no record to hand to the after hooks.
+		if (!updated) return updated;
+
+		// The update already happened, so the after hooks run even when this
+		// fails; the failure is rethrown once they are queued.
+		let onUpdatedError: { error: unknown } | undefined;
+		if (customUpdateFn?.onUpdated) {
+			try {
+				await customUpdateFn.onUpdated(updated);
+			} catch (error) {
+				onUpdatedError = { error };
+			}
+		}
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.after;
@@ -172,6 +187,7 @@ export function getWithHooks(
 				});
 			}
 		}
+		if (onUpdatedError) throw onUpdatedError.error;
 		return updated;
 	}
 
@@ -186,7 +202,7 @@ export function getWithHooks(
 			  }
 			| undefined,
 	) {
-		const context = tryGetCurrentAuthEndpointContext();
+		const context = tryGetCurrentAuthEndpointContext() ?? null;
 		let actualData = data;
 
 		for (const { source, hooks } of hooksEntries) {
@@ -261,19 +277,14 @@ export function getWithHooks(
 			  }
 			| undefined,
 	) {
-		const context = tryGetCurrentAuthEndpointContext();
-		let entityToDelete: T | null = null;
-
-		try {
-			const entities = await (await getCurrentAdapter(adapter)).findMany<T>({
-				model,
-				where,
-				limit: 1,
-			});
-			entityToDelete = entities[0] || null;
-		} catch {
-			// If we can't find the entity, we'll still proceed with deletion
-		}
+		const context = tryGetCurrentAuthEndpointContext() ?? null;
+		const currentAdapter = await getCurrentAdapter(adapter);
+		const entities = await currentAdapter.findMany<T>({
+			model,
+			where,
+			limit: 1,
+		});
+		const entityToDelete = entities[0] || null;
 
 		if (entityToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -345,17 +356,12 @@ export function getWithHooks(
 			  }
 			| undefined,
 	) {
-		const context = tryGetCurrentAuthEndpointContext();
-		let entitiesToDelete: T[] = [];
-
-		try {
-			entitiesToDelete = await (await getCurrentAdapter(adapter)).findMany<T>({
-				model,
-				where,
-			});
-		} catch {
-			// If we can't find the entities, we'll still proceed with deletion
-		}
+		const context = tryGetCurrentAuthEndpointContext() ?? null;
+		const currentAdapter = await getCurrentAdapter(adapter);
+		const entitiesToDelete = await currentAdapter.findMany<T>({
+			model,
+			where,
+		});
 
 		for (const entity of entitiesToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -438,7 +444,7 @@ export function getWithHooks(
 		consumeFn: () => Promise<T | null>,
 		preSnapshot?: T | null,
 	): Promise<T | null> {
-		const context = tryGetCurrentAuthEndpointContext();
+		const context = tryGetCurrentAuthEndpointContext() ?? null;
 		const beforeHooks = hooksEntries.flatMap(({ source, hooks }) => {
 			const fn = hooks[model]?.delete?.before;
 			return fn ? [{ source, fn }] : [];

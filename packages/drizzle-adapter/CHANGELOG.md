@@ -1,5 +1,63 @@
 # @better-auth/drizzle-adapter
 
+## 1.7.32
+
+### Patch Changes
+
+- [#12994](https://github.com/better-auth/better-auth/pull/12994) [`de8ab19`](https://github.com/better-auth/better-auth/commit/de8ab19511caf0571afbfaddf8920705f8ca3c69) Thanks [@emmanuel-log](https://github.com/emmanuel-log)! - The `relations-v2` Drizzle schema generator no longer emits a table-level `uniqueIndex(...)` for fields that are both `unique: true` and `index: true`, such as `organization.slug`. These fields already get a column-level `.unique()`, so the extra index created a second, identical unique index in the database.
+
+## 1.7.31
+
+### Patch Changes
+
+- [#12935](https://github.com/better-auth/better-auth/pull/12935) [`78879e3`](https://github.com/better-auth/better-auth/commit/78879e39c23a93f0923ff1ebd6096425dbb6ab73) Thanks [@bhupendpatil](https://github.com/bhupendpatil)! - `contains`, `starts_with` and `ends_with` filters now match `%`, `_` and `\` literally in the Kysely adapter, the Drizzle adapter, and the Prisma adapter on PostgreSQL and MySQL, instead of treating them as SQL `LIKE` wildcards. For example, an admin user search for `a_b` no longer also matches `axb`. On MSSQL, the Kysely adapter also matches `[` literally.
+
+  The shared adapter test suite now asserts that these operators match LIKE wildcards literally. Prisma on SQLite cannot match them literally, because SQLite has no default LIKE escape character and Prisma cannot add an `ESCAPE` clause.
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12940](https://github.com/better-auth/better-auth/pull/12940) [`35df753`](https://github.com/better-auth/better-auth/commit/35df7535de4064fa7b5a116eacd08aa97a41fb28) Thanks [@elango5292](https://github.com/elango5292)! - The `relations-v2` Drizzle adapter no longer throws `Unexpected 'undefined' in filter value` on drizzle-orm 1.0.0-rc.5 and later when a joined `findMany` has no `where`, such as listing an organization's members or invitations. The query now returns the rows unfiltered.
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+## 1.7.23
+
+## 1.7.22
+
+### Patch Changes
+
+- [#12333](https://github.com/better-auth/better-auth/pull/12333) [`6536174`](https://github.com/better-auth/better-auth/commit/6536174213f63a8d544cd0d018659515bab5f8ad) Thanks [@bytaesu](https://github.com/bytaesu)! - Fix `getSession` failing with "Failed to get session" when a `user.additionalFields` entry references a table outside the Better Auth schema, including with database joins enabled on Drizzle and Prisma. Join resolution now matches `references.model` against schema keys only.
+
+## 1.7.21
+
+## 1.7.20
+
+## 1.7.19
+
+## 1.7.18
+
+## 1.7.17
+
+## 1.7.16
+
+### Patch Changes
+
+- [#12198](https://github.com/better-auth/better-auth/pull/12198) [`f25081a`](https://github.com/better-auth/better-auth/commit/f25081ac0476a9a4295f7a9736ae7239974c7b1e) Thanks [@bytaesu](https://github.com/bytaesu)! - On MySQL with `generateId: "serial"`, the default adapter now uses the ID returned by the insert to retrieve the created row correctly on connection pools. Existing lookup fallbacks are preserved when Drizzle does not return a generated ID.
+
+## 1.7.15
+
 ## 1.7.14
 
 ## 1.7.13

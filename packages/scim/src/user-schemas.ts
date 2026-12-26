@@ -56,6 +56,7 @@ export function hasUniqueSCIMDefinedTypes(
 	return new Set(definedTypes).size === definedTypes.length;
 }
 
+/** One attribute descriptor advertised by SCIM schema discovery. */
 export interface SCIMDiscoveryAttribute {
 	name: string;
 	subAttributes?: readonly SCIMDiscoveryAttribute[];

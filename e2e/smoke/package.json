@@ -17,7 +17,8 @@
     "@expo/metro-config": "57.0.12",
     "@types/babel__core": "^7.20.5",
     "better-auth": "workspace:*",
-    "ioredis": "^5.11.1",
+    "esbuild": "^0.28.1",
+    "ioredis": "^6.2.0",
     "msw": "^2.14.6",
     "oauth4webapi": "3.8.8"
   },

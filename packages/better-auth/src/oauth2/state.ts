@@ -24,8 +24,10 @@ export function generateIdTokenNonce(provider: {
  * by name instead of by position.
  */
 export interface GenerateStateOptions {
-	/** Link target when this flow links a provider identity to an existing user. */
-	link?: { email: string; userId: string } | undefined;
+	/**
+	 * Link target when this flow links a provider identity to an existing user.
+	 */
+	link?: StateData["link"];
 	/** Extra data to round-trip through state; `false` writes none. */
 	additionalData?: Record<string, any> | false | undefined;
 	/** The `state` nonce already used to build the authorization URL. Minted when omitted. */
@@ -71,7 +73,7 @@ export async function generateState(
 	await setOAuthState(stateData);
 
 	try {
-		return generateGenericState(c, stateData);
+		return await generateGenericState(c, stateData);
 	} catch (error) {
 		c.context.logger.error("Failed to create verification", error);
 		throw new APIError("INTERNAL_SERVER_ERROR", {

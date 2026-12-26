@@ -19,6 +19,7 @@ import { signJWT } from "../../crypto";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { createAccessControl } from "../access";
+import { phoneNumber } from "../phone-number";
 import { admin } from "./admin";
 import { ADMIN_ERROR_CODES, adminClient } from "./client";
 import type { UserWithRole } from "./types";
@@ -368,7 +369,7 @@ describe("Admin plugin", async () => {
 	});
 
 	it("should allow to filter users by role", async () => {
-		await client.admin.listUsers({
+		const res = await client.admin.listUsers({
 			query: {
 				filterValue: "admin",
 				filterField: "role",
@@ -378,6 +379,10 @@ describe("Admin plugin", async () => {
 				headers: adminHeaders,
 			},
 		});
+		expect(res.error).toBeNull();
+		expect(res.data?.users.length).toBe(1);
+		expect(res.data?.users[0]?.role).toBe("admin");
+		expect(res.data?.total).toBe(1);
 	});
 
 	/**
@@ -2034,6 +2039,38 @@ describe("access control", async () => {
 		expect(res.error?.code).toBe("YOU_ARE_NOT_ALLOWED_TO_SET_USERS_EMAIL");
 	});
 
+	it.for([{ phoneNumber: "+15550000001" }, { phoneNumberVerified: true }])(
+		"should require user:set-phone to update %o via update-user",
+		async (data) => {
+			const supportHeaders = new Headers();
+			await client.signUp.email(
+				{
+					email: `support-phone-${Object.keys(data)[0]}@test.com`,
+					password: "password",
+					name: "Support",
+				},
+				{
+					onSuccess: cookieSetter(supportHeaders),
+				},
+			);
+			const { user: adminUser } = await signInWithTestUser();
+
+			const res = await client.admin.updateUser(
+				{
+					userId: adminUser.id,
+					data,
+				},
+				{
+					headers: supportHeaders,
+				},
+			);
+			expect(res.error?.status).toBe(403);
+			expect(res.error?.code).toBe(
+				"YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PHONE_NUMBER",
+			);
+		},
+	);
+
 	it("should validate on the client", async () => {
 		const canCreateOrder = client.admin.checkRolePermission({
 			role: "admin",
@@ -2811,5 +2848,235 @@ describe("admin create-user password length", async () => {
 		});
 
 		expect(hash).not.toHaveBeenCalled();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11706
+ */
+describe("admin create-user failures", async () => {
+	const { auth } = await getTestInstance({
+		emailAndPassword: {
+			enabled: true,
+			password: {
+				hash: async (password) => {
+					if (password === "rejected-password") {
+						throw new Error("rejected by hasher");
+					}
+					return `hashed:${password}`;
+				},
+				verify: async ({ hash, password }) => hash === `hashed:${password}`,
+			},
+		},
+		databaseHooks: {
+			account: {
+				create: {
+					before: async (account) => {
+						if (account.password === "hashed:rejected-account") {
+							throw new Error("rejected by account hook");
+						}
+					},
+				},
+			},
+		},
+		plugins: [admin()],
+	});
+
+	it("should not leave a user behind when hashing the password fails", async () => {
+		const body = {
+			email: "hash-first@test.com",
+			name: "Hash First",
+		};
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "rejected-password",
+				},
+			}),
+		).rejects.toThrow("rejected by hasher");
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "accepted-password",
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				email: body.email,
+			},
+		});
+	});
+
+	it("should not leave a user behind when creating the credential account fails", async () => {
+		const body = {
+			email: "link-fails@test.com",
+			name: "Link Fails",
+		};
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "rejected-account",
+				},
+			}),
+		).rejects.toThrow("rejected by account hook");
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "accepted-password",
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				email: body.email,
+			},
+		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12301
+ */
+describe("admin revoke-user-session when the session is not deleted", () => {
+	async function revokeAnotherUsersSession(vetoDeletion: boolean) {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [admin()],
+			databaseHooks: vetoDeletion
+				? { session: { delete: { before: async () => false } } }
+				: {},
+		});
+		const { user, headers } = await signInWithTestUser();
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { role: "admin" },
+		});
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "revoke-target@test.com",
+				password: "password1234",
+				name: "Revoke Target",
+			},
+		});
+		expect(target.token).toEqual(expect.any(String));
+
+		const response = await auth.api.revokeUserSession({
+			body: { sessionToken: target.token! },
+			headers,
+		});
+		const { internalAdapter } = await auth.$context;
+		const remaining = await internalAdapter.findSession(target.token!);
+		return { response, remaining };
+	}
+
+	it("does not report success when a delete.before hook vetoes the deletion", async () => {
+		const { response, remaining } = await revokeAnotherUsersSession(true);
+
+		expect(remaining).not.toBeNull();
+		expect(response.success).not.toBe(true);
+	});
+
+	it("reports success and ends the session when the deletion succeeds", async () => {
+		const { response, remaining } = await revokeAnotherUsersSession(false);
+
+		expect(response).toMatchObject({ success: true });
+		expect(remaining).toBeNull();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11667
+ */
+describe("admin remove-user when a user delete.before hook vetoes it", () => {
+	it("fails and keeps the user and their sessions", async () => {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [admin()],
+			databaseHooks: { user: { delete: { before: async () => false } } },
+		});
+		const { user, headers } = await signInWithTestUser();
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { role: "admin" },
+		});
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "remove-target@test.com",
+				password: "password1234",
+				name: "Remove Target",
+			},
+		});
+
+		const error = await auth.api
+			.removeUser({ body: { userId: target.user.id }, headers })
+			.catch((error: unknown) => error);
+
+		expect(error).toMatchObject({ body: { code: "FAILED_TO_DELETE_USER" } });
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findUserById(target.user.id)).not.toBeNull();
+		expect(await internalAdapter.findSession(target.token!)).not.toBeNull();
+	});
+});
+
+describe("admin update-user phone number with default roles", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance(
+		{
+			plugins: [
+				admin(),
+				phoneNumber({
+					async sendOTP() {},
+				}),
+			],
+			databaseHooks: {
+				user: {
+					create: {
+						before: async (user) => {
+							if (user.name !== "Admin") return;
+							return {
+								data: {
+									...user,
+									role: "admin",
+								},
+							};
+						},
+					},
+				},
+			},
+		},
+		{
+			testUser: {
+				name: "Admin",
+			},
+		},
+	);
+
+	it("lets the default admin role change another user's phone number", async () => {
+		const { headers } = await signInWithTestUser();
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "phone-target@test.com",
+				password: "password",
+				name: "Target",
+			},
+		});
+
+		const updated = await auth.api.adminUpdateUser({
+			body: {
+				userId: target.user.id,
+				data: {
+					phoneNumber: "+15550000003",
+				},
+			},
+			headers,
+		});
+
+		expect(updated).toMatchObject({ phoneNumber: "+15550000003" });
 	});
 });

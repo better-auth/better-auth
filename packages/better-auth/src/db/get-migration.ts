@@ -25,6 +25,7 @@ import {
 	createKyselyAdapter,
 	getMssqlSchema,
 	getPostgresSchema,
+	introspectPostgresTables,
 	toIntrospectedTables,
 	toPhysicalSchema,
 } from "@better-auth/kysely-adapter";
@@ -36,10 +37,14 @@ import type {
 	CreateTableBuilder,
 	Kysely,
 	RawBuilder,
+	TableMetadata,
 } from "kysely";
 import { sql } from "kysely";
 import { buildSchema } from "./get-schema";
 
+/**
+ * @see https://www.postgresql.org/docs/current/datatype.html
+ */
 const postgresMap = {
 	string: ["character varying", "varchar", "text", "uuid"],
 	number: [
@@ -56,6 +61,9 @@ const postgresMap = {
 	date: ["timestamptz", "timestamp", "date"],
 	json: ["json", "jsonb"],
 };
+/**
+ * @see https://dev.mysql.com/doc/refman/8.0/en/data-types.html
+ */
 const mysqlMap = {
 	string: ["varchar", "text", "uuid"],
 	number: [
@@ -72,6 +80,9 @@ const mysqlMap = {
 	json: ["json"],
 };
 
+/**
+ * @see https://www.sqlite.org/datatype3.html
+ */
 const sqliteMap = {
 	string: ["TEXT"],
 	number: ["INTEGER", "REAL", "BIGINT"],
@@ -80,12 +91,15 @@ const sqliteMap = {
 	json: ["TEXT"],
 };
 
+/**
+ * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/data-types-transact-sql
+ */
 const mssqlMap = {
 	string: ["varchar", "nvarchar", "uniqueidentifier"],
 	number: ["int", "bigint", "smallint", "decimal", "float", "double"],
 	boolean: ["bit", "smallint"],
 	date: ["datetime2", "date", "datetime"],
-	json: ["varchar", "nvarchar"],
+	json: ["varchar", "nvarchar", "json"],
 };
 
 const map = {
@@ -548,13 +562,15 @@ export function matchType(
 	function normalize(type: string) {
 		return type.toLowerCase().split("(")[0]!.trim();
 	}
+	const types = map[dbType];
 	if (fieldType === "string[]" || fieldType === "number[]") {
-		return columnDataType.toLowerCase().includes("json");
+		return types.json
+			.map((t) => t.toLowerCase())
+			.includes(normalize(columnDataType));
 	}
-	const types = map[dbType]!;
 	const expected = Array.isArray(fieldType)
 		? types["string"].map((t) => t.toLowerCase())
-		: types[fieldType]!.map((t) => t.toLowerCase());
+		: types[fieldType].map((t) => t.toLowerCase());
 	return expected.includes(normalize(columnDataType));
 }
 
@@ -609,9 +625,8 @@ export async function getMigrations(
 		process.exit(1);
 	}
 
-	const allTableMetadata = await db.introspection.getTables();
 	let target: MigrationTarget;
-	let tableMetadata = allTableMetadata;
+	let tableMetadata: TableMetadata[];
 	switch (dbType) {
 		case "postgres": {
 			const schema = schemaName ?? (await getPostgresSchema(db));
@@ -639,15 +654,8 @@ export async function getMigrations(
 				);
 			}
 
-			/**
-			 * Kysely 0.28 does not expose `isForeign`, while 0.29 adds foreign table metadata.
-			 * @see https://github.com/kysely-org/kysely/pull/1494
-			 */
-			tableMetadata = allTableMetadata.filter(
-				(table) =>
-					table.schema === schema &&
-					!table.isView &&
-					!("isForeign" in table && table.isForeign),
+			tableMetadata = (await introspectPostgresTables(db, [schema])).filter(
+				(table) => !table.isView && !table.isForeign,
 			);
 			logger.debug(
 				`Found ${tableMetadata.length} table(s) in schema '${schema}': ${tableMetadata.map((table) => table.name).join(", ") || "(none)"}`,
@@ -660,23 +668,25 @@ export async function getMigrations(
 			logger.debug(
 				`SQL Server migration: Using schema '${schema}' (from the current user's default schema)`,
 			);
-			tableMetadata = allTableMetadata.filter(
+			tableMetadata = (await db.introspection.getTables()).filter(
 				(table) => table.schema === schema,
 			);
 			break;
 		}
 		case "mysql":
 			target = { type: "mysql" };
+			tableMetadata = await db.introspection.getTables();
 			break;
 		case "sqlite":
 			target = { type: "sqlite" };
+			tableMetadata = await db.introspection.getTables();
 			break;
 	}
 
 	const databaseIndexMap = await getDatabaseIndexMap(
 		db,
 		target,
-		allTableMetadata.map((table) => table.name),
+		tableMetadata.map((table) => table.name),
 		introspectIndexes,
 	);
 	const databaseColumnBounds = await getDatabaseColumnBounds(db, target);
@@ -951,7 +961,7 @@ export async function getMigrations(
 			return typeMap.foreignKeyId[provider];
 		}
 		if (Array.isArray(type)) {
-			return "text";
+			return typeMap.string[provider];
 		}
 		if (!(type in typeMap)) {
 			throw new Error(

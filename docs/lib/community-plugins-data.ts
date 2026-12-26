@@ -55,6 +55,27 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
+		name: "@evensurface/better-auth-referral",
+		url: "https://github.com/evensurface/better-auth-referral",
+		description: "A Better Auth plugin for adding user referrals to your app.",
+		author: {
+			name: "Shivam Gupta",
+			github: "shivamrun",
+			avatar: "https://github.com/shivamrun.png",
+		},
+	},
+	{
+		name: "@evensurface/better-auth-context-dev",
+		url: "https://github.com/evensurface/better-auth-context-dev",
+		description:
+			"Context.dev OAuth plugin for Better Auth with sign-in, account linking, and access to web search, scraping, and other Context.dev features using the user's authorized workspace credits.",
+		author: {
+			name: "Shivam Gupta",
+			github: "shivamrun",
+			avatar: "https://github.com/shivamrun.png",
+		},
+	},
+	{
 		name: "better-auth-attio-plugin",
 		url: "https://github.com/tobimori/better-auth-attio-plugin",
 		description: "Sync your products Better Auth users & workspaces with Attio",
@@ -138,6 +159,17 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "alexasomba",
 			github: "alexasomba",
 			avatar: "https://github.com/alexasomba.png",
+		},
+	},
+	{
+		name: "better-auth-bachs",
+		url: "https://github.com/grtsnx/better-auth-bachs",
+		description:
+			"Bachs billing plugin for Better Auth — hosted checkout, subscriptions, organization billing, payments, customer portal, and secure webhooks via the official @bachs/sdk.",
+		author: {
+			name: "Greatness Abolade",
+			github: "grtsnx",
+			avatar: "https://github.com/grtsnx.png",
 		},
 	},
 	{
@@ -315,34 +347,13 @@ export const communityPlugins: CommunityPlugin[] = [
 	},
 	{
 		name: "@dbsc-toolkit/better-auth",
-		url: "https://www.npmjs.com/package/@dbsc-toolkit/better-auth",
+		url: "https://github.com/SulimanAbdulrazzaq/dbsc-toolkit",
 		description:
 			"Device Bound Session Credentials (DBSC) — binds sessions to a device-resident key so a stolen cookie can't be replayed from another machine. Native binding via TPM or Secure Enclave on Chromium 145+, with a Web Crypto polyfill for Firefox, Safari, and older Chromium.",
 		author: {
 			name: "SulimanAbdulrazzaq",
 			github: "SulimanAbdulrazzaq",
 			avatar: "https://github.com/SulimanAbdulrazzaq.png",
-		},
-	},
-	{
-		name: "@marinedotsh/better-auth-referral",
-		url: "https://github.com/marinedotsh/better-auth-referral",
-		description: "A Better Auth plugin for adding user referrals to your app.",
-		author: {
-			name: "Shivam Gupta",
-			github: "shivamrun",
-			avatar: "https://github.com/shivamrun.png",
-		},
-	},
-	{
-		name: "@amank-root/better-auth-razorpay",
-		url: "https://github.com/Amank-root/better-auth-razorpay",
-		description:
-			"Full Razorpay integration plugin for Better Auth — subscriptions, one-time payments, invoices, refunds, customers, add-ons, items, and webhook handling.",
-		author: {
-			name: "Aman Kushwaha",
-			github: "Amank-root",
-			avatar: "https://github.com/Amank-root.png",
 		},
 	},
 	{
@@ -376,14 +387,13 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
-		name: "better-inbox",
-		url: "https://github.com/better-inbox/better-inbox",
-		description:
-			"In-app notifications for Better Auth apps. One plugin, one migration, one component — notifications live in your database, addressed to your users.",
+		name: "BYO (byo-oss)",
+		url: "https://byo.dev",
+		description: "Open-source packages for better-auth apps.",
 		author: {
-			name: "stewartjarod",
-			github: "stewartjarod",
-			avatar: "https://github.com/stewartjarod.png",
+			name: "byo-oss",
+			github: "byo-oss",
+			avatar: "https://github.com/byo-oss.png",
 		},
 	},
 	{
@@ -527,6 +537,149 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "Seifeddine Largat",
 			github: "slargat",
 			avatar: "https://github.com/slargat.png",
+		},
+	},
+	{
+		name: "better-auth-trustware",
+		url: "https://github.com/danielmerja/better-auth-trustware",
+		description:
+			"Crypto billing for Better Auth, settled through Trustware: subscriptions with renewal invoices and grace periods, one-time purchases, prorated plan changes, trials, organization billing, and feature and limit access control.",
+		author: {
+			name: "Daniel Merja",
+			github: "danielmerja",
+			avatar: "https://github.com/danielmerja.png",
+		},
+	},
+	{
+		name: "@mockatoo/connect-better-auth",
+		url: "https://github.com/mockatoo/connectors/tree/main/packages/connect-better-auth",
+		description:
+			"Hosted mock OAuth provider for development, E2E tests, CI and coding agents. Drop-in mocks of the Google, GitHub, Microsoft, Apple, Discord, LinkedIn, X and Facebook providers, so app code and the real token exchange stay unchanged, with no app registration or real accounts.",
+		author: {
+			name: "Tianhui Michael Li",
+			github: "tianhuil",
+			avatar: "https://github.com/tianhuil.png",
+		},
+	},
+	{
+		name: "@mailkite/better-auth-inbox",
+		url: "https://github.com/mailkite/mailkite-better-auth-inbox",
+		description:
+			"Give your app a real mailbox. Receive inbound email as signature-verified webhooks, then list, read, thread and reply through session-scoped endpoints — scoped per user or per organization.",
+		author: {
+			name: "MailKite",
+			github: "mailkite",
+			avatar: "https://github.com/mailkite.png",
+		},
+	},
+	{
+		name: "@seereal/better-auth",
+		url: "https://github.com/SeeReal-email/integrations/tree/main/better-auth",
+		description:
+			"Blocks disposable, undeliverable and mistyped emails at sign-up, magic link, email OTP and change email using the SeeReal API. Fails open if the API is slow or down.",
+		author: {
+			name: "SeeReal",
+			github: "SeeReal-email",
+			avatar: "https://github.com/SeeReal-email.png",
+		},
+	},
+	{
+		name: "vpndetection-better-auth",
+		url: "https://github.com/vpndetection-io/sdk-nodejs-better-auth",
+		description:
+			"Checks the address behind each sign-up with the VPNDetection API and refuses the kinds of address you choose (VPN, Tor, relay, proxy or hosting) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "VPNDetection",
+			github: "vpndetection-io",
+			avatar: "https://github.com/vpndetection-io.png",
+		},
+	},
+	{
+		name: "@agentregistrar/better-auth-wag",
+		url: "https://github.com/agentregistrar/better-auth-wag",
+		description:
+			"OAuth Provider companion plugin for Workload Authorization Grant (WAG / RFC 7523 jwt-bearer) and MCP Enterprise-Managed Authorization (ID-JAG).",
+		author: {
+			name: "Agent Registrar",
+			github: "agentregistrar",
+			avatar: "https://github.com/agentregistrar.png",
+		},
+	},
+	{
+		name: "better-auth-claude-billing",
+		url: "https://github.com/uziiuzair/better-auth-claude-billing",
+		description:
+			"Claude Platform linked billing: users link their own Claude organization, and the Claude API calls you make for them are billed to it, not you. No API key changes hands.",
+		author: {
+			name: "Uzair Hayat",
+			github: "uziiuzair",
+			avatar: "https://github.com/uziiuzair.png",
+		},
+	},
+	{
+		name: "better-auth-nitro-ui",
+		url: "https://github.com/rohanskalkat/better-auth-nitro-ui",
+		description:
+			"Server and client plugins that run Better Auth in NitroUI apps on iOS, Android, and macOS — secure cookie storage, browser OAuth sessions, deep links, and session refetch.",
+		author: {
+			name: "rohanskalkat",
+			github: "rohanskalkat",
+			avatar: "https://github.com/rohanskalkat.png",
+		},
+	},
+	{
+		name: "better-auth-rebac",
+		url: "https://github.com/JonasLaux/better-auth-rebac",
+		description:
+			"Type-safe relationship-based authorization for individual resources, with direct and team roles stored in one PostgreSQL table.",
+		author: {
+			name: "Jonas Laux",
+			github: "JonasLaux",
+			avatar: "https://github.com/JonasLaux.png",
+		},
+	},
+	{
+		name: "internetdata-better-auth",
+		url: "https://github.com/internetdata/sdk-nodejs-better-auth",
+		description:
+			"Looks up the address behind each sign-up with the InternetData API and refuses the ones your rule matches (a country, a network, or a VPN, proxy, Tor or hosting address) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "InternetData",
+			github: "internetdata",
+			avatar: "https://github.com/internetdata.png",
+		},
+	},
+	{
+		name: "@rolebook/better-auth",
+		url: "https://github.com/rolebook-authz/rolebook/tree/main/packages/better-auth",
+		description:
+			"Authorization for Better Auth applications. Role-based and attribute-based permissions, resource sharing and invitations, with data stored in your own database.",
+		author: {
+			name: "Rolebook",
+			github: "rolebook-authz",
+			avatar: "https://github.com/rolebook-authz.png",
+		},
+	},
+	{
+		name: "better-nudge",
+		url: "https://github.com/Benoitded/better-nudge",
+		description:
+			"Reminder email sequences written in code, with a dry run by default, one-click unsubscribe, email preferences, and an admin to preview and switch them live.",
+		author: {
+			name: "Benoitded",
+			github: "Benoitded",
+			avatar: "https://github.com/Benoitded.png",
+		},
+	},
+	{
+		name: "@studid/better-auth-studid",
+		url: "https://github.com/andrwagn/better-auth-studid",
+		description:
+			"Sign in with your university. Users log in with their own university account (SAML, eduGAIN, thousands of institutions); the user record gets the institution, the roles (student, staff, faculty) and a stable anonymous ID.",
+		author: {
+			name: "Studid",
+			github: "andrwagn",
+			avatar: "https://github.com/andrwagn.png",
 		},
 	},
 ];

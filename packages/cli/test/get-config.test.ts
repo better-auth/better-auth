@@ -35,6 +35,50 @@ describe("getConfig", async () => {
 		await fs.rm(tmpDir, { recursive: true });
 	});
 
+	it("names a --config file that does not exist", async () => {
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(
+			getConfig({ cwd: tmpDir, configPath: "auht.ts" }),
+		).rejects.toThrow();
+
+		expect(error).toHaveBeenCalledWith(
+			`Couldn't find the config file ${path.join(tmpDir, "auht.ts")}.`,
+		);
+	});
+
+	it("resolves a --config path without an extension", async () => {
+		await fs.writeFile(
+			path.join(tmpDir, "auth.ts"),
+			`import { betterAuth } from "better-auth";\nexport const auth = betterAuth({});\n`,
+		);
+
+		const config = await getConfig({
+			cwd: tmpDir,
+			configPath: "auth",
+		});
+
+		expect(config).not.toBe(null);
+	});
+
+	it("shows where the config threw without the CLI stack", async () => {
+		await fs.writeFile(
+			path.join(tmpDir, "auth.ts"),
+			`throw new Error("DATABASE_URL is not set");\n`,
+		);
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(
+			getConfig({ cwd: tmpDir, configPath: "auth.ts" }),
+		).rejects.toThrow();
+
+		expect(error).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/^Couldn't load your auth config in .*auth\.ts\.\nDATABASE_URL is not set\n {2}at auth\.ts:\d+:\d+$/,
+			),
+		);
+	});
+
 	it("should resolve resolver type alias", async () => {
 		const authPath = path.join(tmpDir, "server", "auth");
 		const dbPath = path.join(tmpDir, "server", "db");
@@ -363,10 +407,9 @@ describe("getConfig", async () => {
 		).rejects.toThrowError();
 
 		expect(consoleErrorSpy).toHaveBeenCalledWith(
-			expect.stringContaining("Couldn't read your auth config."),
-			expect.objectContaining({
-				code: "MODULE_NOT_FOUND",
-			}),
+			expect.stringMatching(
+				/^Couldn't load your auth config in .*auth\.ts\.\nCannot find module/,
+			),
 		);
 	});
 
@@ -969,6 +1012,97 @@ describe("getConfig", async () => {
 		const config = await getConfig({
 			cwd: tmpDir,
 			configPath: "auth.ts",
+		});
+
+		expect(config).not.toBe(null);
+		expect(config?.emailAndPassword?.enabled).toBe(true);
+	});
+
+	it("should load configs that import server-only", async () => {
+		await fs.writeFile(
+			path.join(tmpDir, "tsconfig.json"),
+			`{
+				"compilerOptions": {}
+			}`,
+		);
+		// Same behavior as the real package outside the react-server condition.
+		const pkgDir = path.join(tmpDir, "node_modules", "server-only");
+		await fs.mkdir(pkgDir, { recursive: true });
+		await fs.writeFile(
+			path.join(pkgDir, "package.json"),
+			JSON.stringify({ name: "server-only", main: "index.js" }),
+		);
+		await fs.writeFile(
+			path.join(pkgDir, "index.js"),
+			`throw new Error("This module cannot be imported from a Client Component module. It should only be used from a Server Component.");`,
+		);
+
+		await fs.writeFile(
+			path.join(tmpDir, "auth.ts"),
+			`import "server-only";
+			 import { betterAuth } from "better-auth";
+
+			 export const auth = betterAuth({
+					emailAndPassword: {
+						enabled: true,
+					},
+			 });`,
+		);
+
+		const config = await getConfig({
+			cwd: tmpDir,
+			configPath: "auth.ts",
+			shouldThrowOnError: true,
+		});
+
+		expect(config).not.toBe(null);
+		expect(config?.emailAndPassword?.enabled).toBe(true);
+	});
+
+	it("should load configs whose CommonJS dependency requires server-only", async () => {
+		await fs.writeFile(
+			path.join(tmpDir, "tsconfig.json"),
+			`{
+				"compilerOptions": {}
+			}`,
+		);
+		const serverOnlyDir = path.join(tmpDir, "node_modules", "server-only");
+		await fs.mkdir(serverOnlyDir, { recursive: true });
+		await fs.writeFile(
+			path.join(serverOnlyDir, "package.json"),
+			JSON.stringify({ name: "server-only", main: "index.js" }),
+		);
+		await fs.writeFile(
+			path.join(serverOnlyDir, "index.js"),
+			`throw new Error("This module cannot be imported from a Client Component module. It should only be used from a Server Component.");`,
+		);
+		// A workspace package built to CommonJS, as auth.ts might import
+		const sharedDir = path.join(tmpDir, "node_modules", "shared-auth");
+		await fs.mkdir(sharedDir, { recursive: true });
+		await fs.writeFile(
+			path.join(sharedDir, "package.json"),
+			JSON.stringify({ name: "shared-auth", main: "index.cjs" }),
+		);
+		await fs.writeFile(
+			path.join(sharedDir, "index.cjs"),
+			`require("server-only");
+			 module.exports = { emailAndPassword: { enabled: true } };`,
+		);
+
+		await fs.writeFile(
+			path.join(tmpDir, "auth.ts"),
+			`import { betterAuth } from "better-auth";
+			 import shared from "shared-auth";
+
+			 export const auth = betterAuth({
+					emailAndPassword: shared.emailAndPassword,
+			 });`,
+		);
+
+		const config = await getConfig({
+			cwd: tmpDir,
+			configPath: "auth.ts",
+			shouldThrowOnError: true,
 		});
 
 		expect(config).not.toBe(null);

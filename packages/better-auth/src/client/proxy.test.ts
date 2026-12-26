@@ -139,6 +139,66 @@ describe("createDynamicPathProxy", () => {
 	});
 
 	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13167
+	 */
+	it("keeps processing later listeners when a signal is not registered", async () => {
+		const client = vi.fn(async (path, options) => {
+			if (options?.onSuccess) {
+				await options.onSuccess({} as any);
+			}
+			return {
+				data: {},
+				error: null,
+			};
+		});
+
+		const signalSet = vi.fn();
+		const signalCallback = vi.fn();
+		const atoms = {
+			$registeredSignal: {
+				get: () => false,
+				set: signalSet,
+				subscribe: () => () => {},
+				listen: () => () => {},
+				off: () => {},
+				value: false,
+			} as any,
+		};
+		const atomListeners = [
+			{
+				matcher: (path: string) => path === "/test",
+				signal: "$missingSignal",
+			},
+			{
+				matcher: (path: string) => path === "/test",
+				signal: "$registeredSignal",
+				callback: signalCallback,
+			},
+		];
+
+		const proxy = createDynamicPathProxy(
+			{
+				test: {},
+			},
+			client as any,
+			{ "/test": "POST" },
+			atoms,
+			atomListeners,
+		);
+
+		vi.useFakeTimers();
+
+		await (proxy.test as any)();
+
+		vi.runAllTimers();
+
+		expect(signalSet).toHaveBeenCalledTimes(1);
+		expect(signalCallback).toHaveBeenCalledWith("/test");
+
+		vi.useRealTimers();
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/9710
 	 */
 	it("refreshes the organization signal once for auth and organization paths", async () => {
@@ -176,5 +236,40 @@ describe("createDynamicPathProxy", () => {
 
 		await proxy.organization.setActive();
 		await vi.waitFor(() => expect(updates).toHaveBeenCalledTimes(3));
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11727
+	 */
+	it("sends the method passed in second-argument fetch options", async () => {
+		const { $fetch, pluginPathMethods, pluginsAtoms, atomListeners } =
+			getClientConfig({
+				baseURL: "http://localhost:3000",
+				fetchOptions: {
+					customFetchImpl: async (input, init) =>
+						Response.json({ method: new Request(input, init).method }),
+				},
+			});
+		const proxy = createDynamicPathProxy(
+			{} as {
+				probe: (
+					body: { value?: string },
+					options: { method: string },
+				) => Promise<{ data: unknown }>;
+			},
+			$fetch,
+			pluginPathMethods,
+			pluginsAtoms,
+			atomListeners,
+		);
+
+		const post = await proxy.probe({}, { method: "POST" });
+		const get = await proxy.probe({ value: "example" }, { method: "GET" });
+
+		expect(post.data).toEqual({ method: "POST" });
+		expect(get.data).toEqual({ method: "GET" });
+		await expect(proxy.probe({}, { method: "get" })).resolves.toMatchObject({
+			data: { method: "GET" },
+		});
 	});
 });

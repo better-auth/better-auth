@@ -1,5 +1,59 @@
 # @better-auth/memory-adapter
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13117](https://github.com/better-auth/better-auth/pull/13117) [`9b9c91f`](https://github.com/better-auth/better-auth/commit/9b9c91f7ffdba57e695eae05e663ef4231b5e120) Thanks [@shaurya703](https://github.com/shaurya703)! - Memory adapter `findMany` with a join no longer merges rows into one when `id` is not in `select`.
+
+- [#13117](https://github.com/better-auth/better-auth/pull/13117) [`9b9c91f`](https://github.com/better-auth/better-auth/commit/9b9c91f7ffdba57e695eae05e663ef4231b5e120) Thanks [@shaurya703](https://github.com/shaurya703)! - Memory adapter `findMany` now sorts by `sortBy` even when the sorted field is not in `select`.
+
+## 1.7.31
+
+### Patch Changes
+
+- [#13485](https://github.com/better-auth/better-auth/pull/13485) [`5ba8bb2`](https://github.com/better-auth/better-auth/commit/5ba8bb2c3c7aa3797bc0f443ba81eb6b538ee65c) Thanks [@jonathansamines](https://github.com/jonathansamines)! - The memory adapter no longer returns extra rows for mixed `AND`/`OR` `where` lists. Every `AND` clause must match, and if any clause uses `OR`, at least one of those must match as well.
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+## 1.7.23
+
+### Patch Changes
+
+- [#12544](https://github.com/better-auth/better-auth/pull/12544) [`41a2526`](https://github.com/better-auth/better-auth/commit/41a25269dbd0d2942ba95b7c362cb266f977bccb) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - With `generateId: "serial"`, the memory adapter no longer gives a new row the id of a row that is still stored. It used the row count as the next id, which collides after a delete, and two overlapping transactions could pick the same id so that one row overwrote the other.
+
+## 1.7.22
+
+## 1.7.21
+
+## 1.7.20
+
+### Patch Changes
+
+- [#11806](https://github.com/better-auth/better-auth/pull/11806) [`e9b43d7`](https://github.com/better-auth/better-auth/commit/e9b43d7149cec0b52e8194b1341e582d0ea19bba) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `ne null` where clauses no longer match records where the field was never set, matching how `eq null` already treats those records and how the other adapters behave.
+
+## 1.7.19
+
+## 1.7.18
+
+## 1.7.17
+
+## 1.7.16
+
+## 1.7.15
+
 ## 1.7.14
 
 ## 1.7.13

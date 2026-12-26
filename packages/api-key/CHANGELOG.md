@@ -1,5 +1,67 @@
 # @better-auth/api-key
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13593](https://github.com/better-auth/better-auth/pull/13593) [`8a1386d`](https://github.com/better-auth/better-auth/commit/8a1386d9873760078549910703a9f191b0466aeb) Thanks [@bytaesu](https://github.com/bytaesu)! - API key verifications rejected by the rate limit no longer use up the key's `remaining` quota, so retries after a `RATE_LIMITED` error can no longer exhaust or delete the key.
+
+- [#13502](https://github.com/better-auth/better-auth/pull/13502) [`7243d4f`](https://github.com/better-auth/better-auth/commit/7243d4fe2e1c6ab035609db7dbc86d1907601edb) Thanks [@asaf5767](https://github.com/asaf5767)! - API-key sessions for keys without an expiry now last for `session.expiresIn` seconds. Previously the mocked session treated that value as milliseconds, so a one-hour session expired after about four seconds.
+
+## 1.7.31
+
+## 1.7.30
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12969](https://github.com/better-auth/better-auth/pull/12969) [`a55ade9`](https://github.com/better-auth/better-auth/commit/a55ade9c4f3737a367f7cbff2dbb5f8b1e7494d1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - When the API key plugin's `customStorage` fails, the error is logged and rethrown without the keys and values it was called with, so API keys stored without hashing no longer reach application logs.
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12909](https://github.com/better-auth/better-auth/pull/12909) [`6aebc1d`](https://github.com/better-auth/better-auth/commit/6aebc1d672ab1b3599c61126debf3a97753b2271) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - On Cloudflare Workers, a write to an API key reference list in secondary storage no longer hangs when an earlier request for the same reference ID ended without releasing its lock. A writer now stops waiting five seconds after it reaches the front of the queue and proceeds. If the earlier writer was only slow, the two writes can overlap and one update to the list can be lost.
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Official packages now accept any `better-call` 1.4 patch release from 1.4.5 as a peer.
+
+## 1.7.23
+
+## 1.7.22
+
+## 1.7.21
+
+### Patch Changes
+
+- [#12404](https://github.com/better-auth/better-auth/pull/12404) [`9b40ac6`](https://github.com/better-auth/better-auth/commit/9b40ac62af33d16952778bc3acfc0dc86d25a84a) Thanks [@bytaesu](https://github.com/bytaesu)! - Plugin packages no longer import from the `better-auth` root, so bundlers that split code stop emitting unused Kysely chunks when used with `better-auth/minimal`.
+
+## 1.7.20
+
+## 1.7.19
+
+## 1.7.18
+
+## 1.7.17
+
+## 1.7.16
+
+## 1.7.15
+
+### Patch Changes
+
+- [#12107](https://github.com/better-auth/better-auth/pull/12107) [`9ce8b2c`](https://github.com/better-auth/better-auth/commit/9ce8b2c725ef7e088e83a675fe427d92b0c1010d) Thanks [@bytaesu](https://github.com/bytaesu)! - API keys stored in secondary storage now verify, load, and list correctly when the storage client returns already-parsed JSON objects, such as `@upstash/redis`.
+
 ## 1.7.14
 
 ## 1.7.13

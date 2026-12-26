@@ -6,12 +6,18 @@ primary source for both.
 For the `title`:
 
 - Remove conventional commit prefixes (`fix(scope):`, `feat:`, and similar)
-- Start with a past-tense verb such as "Fixed", "Added", or "Improved"
-- Keep it to one sentence and one line
+- Start with a past-tense verb that fits what changed, such as "Fixed" or "Added"
+- Keep it to one sentence and one line, aiming for about 150 characters and
+  never more than 300
 - Describe the user-visible impact, not the internal implementation
-- Keep API names, compatibility conditions, security guarantees, the affected
-  case, and the restored version when the description states them, because
-  most users read only the title
+- Lead with the headline: the affected API or feature and what changed for
+  users. When only some users are affected, name that condition briefly so the
+  title does not imply everyone is. Likewise keep a stated limit when leaving
+  it out would overstate the change
+- Leave secondary details, exceptions, and version ranges to the changelog. A
+  title that omits them is complete
+- When one changeset describes several changes, headline the most significant
+  one and leave the rest to the changelog
 - Wrap code identifiers in backticks, but not general concepts
 - Do not include links, HTML, images, bold or italic emphasis, `@mentions`, PR
   numbers, or author attribution

@@ -12,6 +12,7 @@ import * as z from "zod";
 import {
 	APIError,
 	addOAuthServerContext,
+	formCsrfMiddleware,
 	getOAuthState,
 	getSessionFromCtx,
 	sensitiveSessionMiddleware,
@@ -122,6 +123,7 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 				"/sign-in/anonymous",
 				{
 					method: "POST",
+					use: [formCsrfMiddleware],
 					metadata: {
 						openapi: {
 							description: "Sign in anonymously",
@@ -236,8 +238,8 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 														type: "string",
 													},
 												},
+												required: ["message"],
 											},
-											required: ["message"],
 										},
 									},
 								},
@@ -343,6 +345,7 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 							ctx.path?.startsWith("/one-tap/callback") ||
 							ctx.path?.startsWith("/passkey/verify-authentication") ||
 							ctx.path?.startsWith("/phone-number/verify") ||
+							ctx.path?.startsWith("/siwe/verify") ||
 							ctx.path?.startsWith("/verify-email") ||
 							false
 						);
@@ -383,6 +386,13 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 						}
 						const newSession = ctx.context.newSession;
 						if (!newSession) {
+							return;
+						}
+						if (
+							await ctx.context
+								.getPlugin("two-factor")
+								?.shouldRequireTwoFactor(ctx)
+						) {
 							return;
 						}
 

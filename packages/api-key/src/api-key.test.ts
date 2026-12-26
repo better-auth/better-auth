@@ -1,7 +1,16 @@
+import { inspect } from "node:util";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import type { APIError } from "@better-auth/core/error";
 import { getTestInstance } from "better-auth/test";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import { apiKey, API_KEY_ERROR_CODES as ERROR_CODES } from ".";
 import { apiKeyClient } from "./client";
 import type { ApiKey } from "./types";
@@ -5033,6 +5042,209 @@ describe("verify should not write back stale state", async () => {
 			});
 			expect(stored.enabled).toBe(false);
 		});
+
+		async function createKeyWithOneRequestUsed(userId: string) {
+			const created = await auth.api.createApiKey({
+				body: {
+					remaining: 5,
+					rateLimitEnabled: true,
+					rateLimitMax: 10,
+					rateLimitTimeWindow: 60_000,
+					userId,
+				},
+			});
+			const first = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(first.valid).toBe(true);
+			const lowerLimit = () =>
+				auth.api.updateApiKey({
+					body: { keyId: created.id, userId, rateLimitMax: 1 },
+				});
+			return { created, lowerLimit };
+		}
+
+		it("should apply a rate limit lowered while the validator runs", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const { created, lowerLimit } = await createKeyWithOneRequestUsed(
+				user.id,
+			);
+			onValidate = async () => {
+				await lowerLimit();
+			};
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(result.error?.code).toBe("RATE_LIMITED");
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({
+				rateLimitMax: 1,
+				requestCount: 1,
+				remaining: 4,
+			});
+		});
+
+		it("should apply a rate limit lowered while a slot is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const { created, lowerLimit } = await createKeyWithOneRequestUsed(
+				user.id,
+			);
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, "incrementOne")
+				.mockImplementationOnce(async (data) => {
+					await lowerLimit();
+					return incrementOne(data);
+				});
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(spy).toHaveBeenCalled();
+			spy.mockRestore();
+			expect(result.error?.code).toBe("RATE_LIMITED");
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({
+				rateLimitMax: 1,
+				requestCount: 1,
+				remaining: 4,
+			});
+		});
+
+		it("should not count a request when rate limiting is disabled while a slot is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const { created } = await createKeyWithOneRequestUsed(user.id);
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, "incrementOne")
+				.mockImplementationOnce(async (data) => {
+					await auth.api.updateApiKey({
+						body: {
+							keyId: created.id,
+							userId: user.id,
+							rateLimitEnabled: false,
+						},
+					});
+					return incrementOne(data);
+				});
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(spy).toHaveBeenCalled();
+			spy.mockRestore();
+			expect(result.valid).toBe(true);
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({
+				rateLimitEnabled: false,
+				requestCount: 1,
+				remaining: 3,
+			});
+		});
+
+		it("should apply limits enabled while an unlimited request is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const created = await auth.api.createApiKey({
+				body: { rateLimitEnabled: false, userId: user.id },
+			});
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const enableOnClaim = (limits: {
+				rateLimitEnabled?: boolean;
+				remaining?: number;
+			}) =>
+				vi
+					.spyOn(adapter, "incrementOne")
+					.mockImplementationOnce(async (data) => {
+						await auth.api.updateApiKey({
+							body: { keyId: created.id, userId: user.id, ...limits },
+						});
+						return incrementOne(data);
+					});
+			const verifyAndRead = async () => {
+				const result = await auth.api.verifyApiKey({
+					body: { key: created.key },
+				});
+				expect(result.valid).toBe(true);
+				return auth.api.getApiKey({ query: { id: created.id }, headers });
+			};
+
+			enableOnClaim({ rateLimitEnabled: true });
+			expect(await verifyAndRead()).toMatchObject({
+				requestCount: 1,
+				remaining: null,
+			});
+
+			enableOnClaim({ remaining: 5 });
+			expect(await verifyAndRead()).toMatchObject({
+				requestCount: 2,
+				remaining: 4,
+			});
+		});
+
+		it("should apply refill settings changed while a refill is being claimed", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const refillInterval = 60_000;
+			const created = await auth.api.createApiKey({
+				body: {
+					remaining: 5,
+					refillAmount: 5,
+					refillInterval,
+					userId: user.id,
+				},
+			});
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, "incrementOne")
+				.mockImplementationOnce(async (data) => {
+					await auth.api.updateApiKey({
+						body: {
+							keyId: created.id,
+							userId: user.id,
+							remaining: 100,
+							refillAmount: 100,
+							refillInterval,
+						},
+					});
+					return incrementOne(data);
+				});
+			vi.useFakeTimers({
+				toFake: ["Date"],
+				now: Date.now() + refillInterval + 1000,
+			});
+			onTestFinished(() => {
+				vi.useRealTimers();
+			});
+
+			const result = await auth.api.verifyApiKey({
+				body: { key: created.key },
+			});
+			expect(spy).toHaveBeenCalledTimes(2);
+			spy.mockRestore();
+			expect(result.valid).toBe(true);
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored).toMatchObject({ refillAmount: 100, remaining: 99 });
+		});
 	});
 
 	describe("secondary storage", async () => {
@@ -5119,6 +5331,139 @@ describe("verify should not write back stale state", async () => {
 			);
 			expect(apiKeyEntries).toEqual([]);
 		});
+	});
+});
+
+describe("rate-limited verification", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		plugins: [apiKey()],
+	});
+
+	it("does not consume remaining when the request is rate limited", async () => {
+		const { headers, user } = await signInWithTestUser();
+		const created = await auth.api.createApiKey({
+			body: {
+				remaining: 5,
+				rateLimitEnabled: true,
+				rateLimitMax: 1,
+				rateLimitTimeWindow: 60_000,
+				userId: user.id,
+			},
+		});
+
+		const first = await auth.api.verifyApiKey({ body: { key: created.key } });
+		expect(first.valid).toBe(true);
+
+		const second = await auth.api.verifyApiKey({ body: { key: created.key } });
+		expect(second.valid).toBe(false);
+		expect(second.error?.code).toBe("RATE_LIMITED");
+
+		const stored = await auth.api.getApiKey({
+			query: { id: created.id },
+			headers,
+		});
+		expect(stored.remaining).toBe(4);
+	});
+
+	it("does not consume a rate limit slot when remaining is exhausted", async () => {
+		const { headers, user } = await signInWithTestUser();
+		const refillInterval = 60 * 60 * 1000;
+		const created = await auth.api.createApiKey({
+			body: {
+				remaining: 1,
+				refillAmount: 1,
+				refillInterval,
+				rateLimitEnabled: true,
+				rateLimitMax: 2,
+				rateLimitTimeWindow: 24 * refillInterval,
+				userId: user.id,
+			},
+		});
+		const verify = () => auth.api.verifyApiKey({ body: { key: created.key } });
+
+		expect((await verify()).valid).toBe(true);
+		for (let i = 0; i < 3; i++) {
+			expect((await verify()).error?.code).toBe("USAGE_EXCEEDED");
+		}
+
+		const exhausted = await auth.api.getApiKey({
+			query: { id: created.id },
+			headers,
+		});
+		expect(exhausted).toMatchObject({ remaining: 0, requestCount: 1 });
+
+		vi.useFakeTimers({ toFake: ["Date"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		vi.setSystemTime(Date.now() + refillInterval + 1000);
+
+		const refilled = await verify();
+		expect(refilled.valid).toBe(true);
+		expect(refilled.key).toMatchObject({ remaining: 0, requestCount: 2 });
+	});
+
+	it("restarts the request count once the window has elapsed", async () => {
+		const { user } = await signInWithTestUser();
+		const rateLimitTimeWindow = 60_000;
+		const created = await auth.api.createApiKey({
+			body: {
+				rateLimitEnabled: true,
+				rateLimitMax: 2,
+				rateLimitTimeWindow,
+				userId: user.id,
+			},
+		});
+		const verify = () => auth.api.verifyApiKey({ body: { key: created.key } });
+
+		await verify();
+		expect((await verify()).key?.requestCount).toBe(2);
+		expect((await verify()).error?.code).toBe("RATE_LIMITED");
+
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: Date.now() + rateLimitTimeWindow + 1000,
+		});
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+
+		const result = await verify();
+		expect(result.valid).toBe(true);
+		expect(result.key?.requestCount).toBe(1);
+	});
+
+	it("claims a slot in one write when exactly one window has elapsed", async () => {
+		const { user } = await signInWithTestUser();
+		const rateLimitTimeWindow = 60_000;
+		const created = await auth.api.createApiKey({
+			body: {
+				rateLimitEnabled: true,
+				rateLimitMax: 5,
+				rateLimitTimeWindow,
+				userId: user.id,
+			},
+		});
+		const { adapter } = await auth.$context;
+
+		const now = Date.now();
+		vi.useFakeTimers({ toFake: ["Date"], now });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		await auth.api.verifyApiKey({ body: { key: created.key } });
+
+		vi.setSystemTime(now + rateLimitTimeWindow);
+		const incrementOne = adapter.incrementOne.bind(adapter);
+		const claim = vi
+			.spyOn(adapter, "incrementOne")
+			.mockImplementationOnce(incrementOne)
+			.mockRejectedValue(new Error("claim retried"));
+		const result = await auth.api.verifyApiKey({ body: { key: created.key } });
+
+		expect(result.valid).toBe(true);
+		expect(result.key?.requestCount).toBe(2);
+		expect(claim).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -5227,6 +5572,40 @@ describe("concurrent verification enforces atomic counters", async () => {
 				headers,
 			});
 			expect(stored.requestCount).toBe(2);
+		});
+
+		it("does not let a rate-limited burst consume remaining or delete the key", async () => {
+			const { headers, user } = await signInWithTestUser();
+			const created = await auth.api.createApiKey({
+				body: {
+					remaining: 2,
+					rateLimitEnabled: true,
+					rateLimitMax: 1,
+					rateLimitTimeWindow: 60_000,
+					userId: user.id,
+				},
+			});
+
+			// Use the only slot in the window, leaving remaining at 1.
+			await auth.api.verifyApiKey({ body: { key: created.key } });
+
+			gate = createArrivalGate(concurrency);
+			const results = await Promise.all(
+				Array.from({ length: concurrency }, () =>
+					auth.api.verifyApiKey({ body: { key: created.key } }),
+				),
+			);
+
+			for (const r of results) {
+				expect(r.valid).toBe(false);
+				expect(r.error?.code).toBe("RATE_LIMITED");
+			}
+
+			const stored = await auth.api.getApiKey({
+				query: { id: created.id },
+				headers,
+			});
+			expect(stored.remaining).toBe(1);
 		});
 	});
 
@@ -5512,5 +5891,83 @@ describe("api key creation uses a fresh session", async () => {
 		const second = await client.apiKey.create({}, { headers });
 		expect(second.data).toBeNull();
 		expect(second.error?.status).toBe(401);
+	});
+});
+
+describe("api key custom storage errors", async () => {
+	const store = new Map<string, string>();
+	const logs: string[] = [];
+	let failReads = false;
+	const { auth, client, signInWithTestUser } = await getTestInstance(
+		{
+			logger: {
+				level: "debug",
+				log(level, message, ...args) {
+					logs.push(
+						[
+							level,
+							message,
+							...args.map((arg) => inspect(arg, { depth: 10 })),
+						].join(" "),
+					);
+				},
+			},
+			plugins: [
+				apiKey({
+					storage: "secondary-storage",
+					disableKeyHashing: true,
+					customStorage: {
+						set(key, value) {
+							store.set(key, value);
+						},
+						get(key) {
+							if (failReads) {
+								// ioredis attaches the failed command and its key to reply errors.
+								throw Object.assign(new Error("LOADING Redis is loading"), {
+									name: "ReplyError",
+									command: { name: "get", args: [key] },
+								});
+							}
+							return store.get(key) ?? null;
+						},
+						getAndDelete(key) {
+							const value = store.get(key) ?? null;
+							store.delete(key);
+							return value;
+						},
+						increment(key) {
+							const count = Number(store.get(key) ?? 0) + 1;
+							store.set(key, String(count));
+							return count;
+						},
+						delete(key) {
+							store.delete(key);
+						},
+					},
+				}),
+			],
+		},
+		{ clientOptions: { plugins: [apiKeyClient()] } },
+	);
+
+	/**
+	 * @see https://github.com/redis/ioredis/blob/v5.11.1/lib/DataHandler.ts
+	 */
+	it("keeps the API key out of the validation failure log", async () => {
+		const { headers } = await signInWithTestUser();
+		const { data: created } = await client.apiKey.create({}, { headers });
+		expect(created?.key).toBeTruthy();
+
+		failReads = true;
+		logs.length = 0;
+		const result = await auth.api.verifyApiKey({ body: { key: created!.key } });
+		failReads = false;
+
+		expect(result.valid).toBe(false);
+		const output = logs.join("\n");
+		expect(output).toContain("Failed to validate API key:");
+		expect(output).toContain("LOADING Redis is loading");
+		expect(output).toContain("name: 'get'");
+		expect(output).not.toContain(created!.key);
 	});
 });
