@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +12,7 @@ interface MCPOptions {
 	codex?: boolean;
 	claudeCode?: boolean;
 	openCode?: boolean;
+	rovo?: boolean;
 	manual?: boolean;
 }
 
@@ -25,6 +27,8 @@ async function mcpAction(options: MCPOptions) {
 		handleClaudeCodeAction();
 	} else if (options.openCode) {
 		handleOpenCodeAction();
+	} else if (options.rovo) {
+		handleRovoAction();
 	} else if (options.manual) {
 		handleManualAction();
 	} else {
@@ -199,6 +203,95 @@ function handleOpenCodeAction() {
 	);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function handleRovoAction() {
+	console.log(chalk.bold.blue("🔧 Adding Better Auth MCP to Rovo CLI..."));
+
+	const rovoConfig = {
+		mcpServers: {
+			"better-auth": {
+				url: REMOTE_MCP_URL,
+				transport: "http",
+			},
+		},
+	};
+
+	const configPath = path.join(os.homedir(), ".rovo", "mcp.json");
+
+	try {
+		let targetPath = configPath;
+		let existingMode: number | undefined;
+		let existingConfig: Record<string, unknown> = {};
+		let existingServers: Record<string, unknown> = {};
+		if (fs.existsSync(configPath)) {
+			targetPath = fs.realpathSync(configPath);
+			existingMode = fs.statSync(targetPath).mode & 0o777;
+			const existingContent = fs.readFileSync(targetPath, "utf8");
+			const parsed: unknown = JSON.parse(existingContent);
+			if (!isRecord(parsed)) {
+				throw new Error("Invalid Rovo MCP config: expected a JSON object");
+			}
+			if (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers)) {
+				throw new Error(
+					"Invalid Rovo MCP config: expected mcpServers to be a JSON object",
+				);
+			}
+			existingConfig = parsed;
+			existingServers = parsed.mcpServers ?? {};
+		}
+
+		const mergedConfig = {
+			...existingConfig,
+			mcpServers: {
+				...existingServers,
+				...rovoConfig.mcpServers,
+			},
+		};
+
+		fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+		const tempPath = `${targetPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+		try {
+			fs.writeFileSync(tempPath, JSON.stringify(mergedConfig, null, 2), {
+				mode: 0o600,
+				flag: "wx",
+			});
+			if (existingMode !== undefined) {
+				fs.chmodSync(tempPath, existingMode);
+			}
+			fs.renameSync(tempPath, targetPath);
+		} catch (error) {
+			if (fs.existsSync(tempPath)) {
+				fs.unlinkSync(tempPath);
+			}
+			throw error;
+		}
+		console.log(
+			chalk.green(`\n✓ Rovo CLI configuration written to ${configPath}`),
+		);
+		console.log(chalk.green("✓ Better Auth MCP server added successfully!"));
+	} catch {
+		process.exitCode = 1;
+		console.log(
+			chalk.yellow(
+				`\n⚠ Could not automatically write ${configPath}. Please add this configuration manually:`,
+			),
+		);
+		console.log(chalk.cyan(JSON.stringify(rovoConfig, null, 2)));
+		return;
+	}
+
+	console.log(chalk.bold.white("\n✨ Next Steps:"));
+	console.log(
+		chalk.gray("• Restart Rovo CLI and approve the server when prompted"),
+	);
+	console.log(
+		chalk.gray("• You can now use Better Auth features directly in Rovo CLI"),
+	);
+}
+
 function handleManualAction() {
 	console.log(chalk.bold.blue("📝 Better Auth MCP Configuration..."));
 
@@ -257,6 +350,7 @@ function showAllOptions() {
 		chalk.cyan("  --claude-code ") + chalk.gray("Add to Claude Code"),
 	);
 	console.log(chalk.cyan("  --open-code   ") + chalk.gray("Add to Open Code"));
+	console.log(chalk.cyan("  --rovo        ") + chalk.gray("Add to Rovo CLI"));
 	console.log(
 		chalk.cyan("  --manual      ") + chalk.gray("Manual configuration"),
 	);
@@ -277,5 +371,6 @@ export const mcp = new Command("mcp")
 	.option("--codex", "Add the MCP server to Codex")
 	.option("--claude-code", "Add the MCP server to Claude Code")
 	.option("--open-code", "Add the MCP server to opencode.json")
+	.option("--rovo", "Add the MCP server to Rovo CLI")
 	.option("--manual", "Add the MCP server to mcp.json")
 	.action(mcpAction);
