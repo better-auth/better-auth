@@ -147,4 +147,27 @@ describe("mcp: --rovo", () => {
 		expect(logged()).toContain("https://mcp.better-auth.com/mcp");
 		expect(fs.readFileSync(configPath, "utf-8")).toBe("not json");
 	});
+
+	it.each([
+		"[]",
+		"null",
+		'"string"',
+		'{"mcpServers":[]}',
+		'{"mcpServers":"invalid"}',
+		'{"mcpServers":null}',
+	])(
+		"exits 1 without overwriting when ~/.rovo/mcp.json has malformed structure (%s)",
+		async (malformed) => {
+			const configPath = path.join(dir, ".rovo", "mcp.json");
+			fs.mkdirSync(path.dirname(configPath), { recursive: true });
+			fs.writeFileSync(configPath, malformed);
+
+			await mcp.parseAsync(["node", "mcp", "--rovo"]);
+
+			expect(process.exitCode).toBe(1);
+			expect(logged()).not.toContain("Next Steps");
+			expect(logged()).toContain("https://mcp.better-auth.com/mcp");
+			expect(fs.readFileSync(configPath, "utf-8")).toBe(malformed);
+		},
+	);
 });

@@ -202,6 +202,10 @@ function handleOpenCodeAction() {
 	);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function handleRovoAction() {
 	console.log(chalk.bold.blue("🔧 Adding Better Auth MCP to Rovo CLI..."));
 
@@ -217,25 +221,42 @@ function handleRovoAction() {
 	const configPath = path.join(os.homedir(), ".rovo", "mcp.json");
 
 	try {
-		let existingConfig: {
-			mcpServers?: Record<string, unknown>;
-			[key: string]: unknown;
-		} = {};
+		let existingConfig: Record<string, unknown> = {};
+		let existingServers: Record<string, unknown> = {};
 		if (fs.existsSync(configPath)) {
 			const existingContent = fs.readFileSync(configPath, "utf8");
-			existingConfig = JSON.parse(existingContent);
+			const parsed: unknown = JSON.parse(existingContent);
+			if (!isRecord(parsed)) {
+				throw new Error("Invalid Rovo MCP config: expected a JSON object");
+			}
+			if (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers)) {
+				throw new Error(
+					"Invalid Rovo MCP config: expected mcpServers to be a JSON object",
+				);
+			}
+			existingConfig = parsed;
+			existingServers = parsed.mcpServers ?? {};
 		}
 
 		const mergedConfig = {
 			...existingConfig,
 			mcpServers: {
-				...existingConfig.mcpServers,
+				...existingServers,
 				...rovoConfig.mcpServers,
 			},
 		};
 
 		fs.mkdirSync(path.dirname(configPath), { recursive: true });
-		fs.writeFileSync(configPath, JSON.stringify(mergedConfig, null, 2));
+		const tempPath = `${configPath}.${process.pid}.tmp`;
+		try {
+			fs.writeFileSync(tempPath, JSON.stringify(mergedConfig, null, 2));
+			fs.renameSync(tempPath, configPath);
+		} catch (error) {
+			if (fs.existsSync(tempPath)) {
+				fs.unlinkSync(tempPath);
+			}
+			throw error;
+		}
 		console.log(
 			chalk.green(`\n✓ Rovo CLI configuration written to ${configPath}`),
 		);
@@ -252,7 +273,9 @@ function handleRovoAction() {
 	}
 
 	console.log(chalk.bold.white("\n✨ Next Steps:"));
-	console.log(chalk.gray("• Restart Rovo CLI and approve the server when prompted"));
+	console.log(
+		chalk.gray("• Restart Rovo CLI and approve the server when prompted"),
+	);
 	console.log(
 		chalk.gray("• You can now use Better Auth features directly in Rovo CLI"),
 	);
