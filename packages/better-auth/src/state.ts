@@ -166,6 +166,26 @@ export async function generateGenericState(
 	};
 }
 
+/**
+ * Expiry gate shared by both state strategies.
+ *
+ * `consumeVerificationValue` treats a row past its `expiresAt` as already
+ * invalid and returns `null`, so the database strategy has to check expiry
+ * before consuming: otherwise an expired state would be reported as a generic
+ * "verification not found" mismatch instead of `Invalid state: request expired`.
+ */
+function assertStateNotExpired(parsedData: StateData) {
+	if (parsedData.expiresAt < Date.now()) {
+		throw new StateError("Invalid state: request expired", {
+			code: "state_mismatch",
+			details: {
+				expiresAt: parsedData.expiresAt,
+			},
+			errorURL: parsedData.errorURL,
+		});
+	}
+}
+
 export async function parseGenericState(
 	c: GenericEndpointContext,
 	state: string | undefined,
@@ -225,6 +245,8 @@ export async function parseGenericState(
 
 		// Clear the cookie after successful parsing
 		expireCookie(c, stateCookie);
+
+		assertStateNotExpired(parsedData);
 	} else {
 		// Default: database strategy
 		const data = await c.context.internalAdapter.findVerificationValue(
@@ -287,21 +309,22 @@ export async function parseGenericState(
 
 		expireCookie(c, stateCookie);
 
-		// Delete verification value after retrieval
-		await c.context.internalAdapter.deleteVerificationByIdentifier(
+		assertStateNotExpired(parsedData);
+
+		// Consume the row atomically instead of reading it above and deleting it
+		// here: two callbacks that pass every check above would otherwise both
+		// complete the flow, because neither `findVerificationValue` nor
+		// `deleteVerificationByIdentifier` gates the other.
+		const consumed = await c.context.internalAdapter.consumeVerificationValue(
 			getAuthStateVerificationIdentifier(state),
 		);
-	}
-
-	// Check expiration
-	if (parsedData.expiresAt < Date.now()) {
-		throw new StateError("Invalid state: request expired", {
-			code: "state_mismatch",
-			details: {
-				expiresAt: parsedData.expiresAt,
-			},
-			errorURL: parsedData.errorURL,
-		});
+		if (!consumed) {
+			throw new StateError("State mismatch: verification not found", {
+				code: "state_mismatch",
+				details: { state },
+				errorURL: parsedData.errorURL,
+			});
+		}
 	}
 
 	return parsedData;
