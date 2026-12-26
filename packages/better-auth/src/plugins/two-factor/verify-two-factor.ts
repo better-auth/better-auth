@@ -7,6 +7,10 @@ import { expireCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserOutput } from "../../db/schema";
 import {
+	isChallengeTokenEnabled,
+	parseChallengeToken,
+} from "./challenge-token";
+import {
 	DEFAULT_ACCOUNT_LOCKOUT_DURATION_SECONDS,
 	DEFAULT_ACCOUNT_LOCKOUT_MAX_FAILED_ATTEMPTS,
 	TRUST_DEVICE_COOKIE_MAX_AGE,
@@ -25,75 +29,78 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 		throw APIError.from("UNAUTHORIZED", TWO_FACTOR_ERROR_CODES[errorKey]);
 	};
 
+	// An explicit token names the sign-in to complete, so it wins over a session
+	// or a two-factor cookie that the request also carries.
+	const challengeToken: string | undefined = isChallengeTokenEnabled(ctx)
+		? ctx.body?.challengeToken
+		: undefined;
+	const hasChallengeToken = challengeToken !== undefined;
+
 	// Sessions built outside the store have no row to re-read. The API key is
 	// verified on every request instead.
 	const requestSession = ctx.context.session;
-	const session =
-		requestSession &&
-		(await isSessionOutsideStore(requestSession.session.token))
+	const session = hasChallengeToken
+		? null
+		: requestSession &&
+				(await isSessionOutsideStore(requestSession.session.token))
 			? requestSession
 			: await getAuthoritativeSessionFromCtx(ctx);
 	if (!session) {
+		const invalidChallenge = hasChallengeToken
+			? TWO_FACTOR_ERROR_CODES.INVALID_CHALLENGE_TOKEN
+			: TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE;
 		const twoFactorCookie = ctx.context.createAuthCookie(
 			TWO_FACTOR_COOKIE_NAME,
 		);
-		const signedTwoFactorCookie = await ctx.getSignedCookie(
-			twoFactorCookie.name,
-			ctx.context.secret,
-		);
-		if (!signedTwoFactorCookie) {
-			throw APIError.from(
-				"UNAUTHORIZED",
-				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
-			);
+		const tokenChallenge = hasChallengeToken
+			? await parseChallengeToken(ctx.context.secret, challengeToken)
+			: null;
+		const challengeIdentifier = hasChallengeToken
+			? tokenChallenge?.identifier
+			: await ctx.getSignedCookie(twoFactorCookie.name, ctx.context.secret);
+		if (!challengeIdentifier) {
+			throw APIError.from("UNAUTHORIZED", invalidChallenge);
 		}
 		const verificationToken =
 			await ctx.context.internalAdapter.findVerificationValue(
-				signedTwoFactorCookie,
+				challengeIdentifier,
 			);
 		if (
 			!verificationToken ||
 			!(new Date(verificationToken.expiresAt).getTime() > Date.now())
 		) {
-			throw APIError.from(
-				"UNAUTHORIZED",
-				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
-			);
+			throw APIError.from("UNAUTHORIZED", invalidChallenge);
 		}
 		const user = (await ctx.context.internalAdapter.findUserById(
 			verificationToken.value,
 		)) as UserWithTwoFactor;
 		if (!user) {
-			throw APIError.from(
-				"UNAUTHORIZED",
-				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
-			);
+			throw APIError.from("UNAUTHORIZED", invalidChallenge);
 		}
-		const dontRememberMe = await ctx.getSignedCookie(
-			ctx.context.authCookies.dontRememberToken.name,
-			ctx.context.secret,
-		);
+		const dontRememberMe = tokenChallenge
+			? tokenChallenge.dontRememberMe
+			: !!(await ctx.getSignedCookie(
+					ctx.context.authCookies.dontRememberToken.name,
+					ctx.context.secret,
+				));
 		return {
 			valid: async (ctx: GenericEndpointContext) => {
 				// The 2FA challenge is single-use and time-bounded. Burn it
 				// atomically before issuing a session so a stale (expired) replay
-				// or two concurrent verifications of the same cookie cannot each
+				// or two concurrent verifications of the same challenge cannot each
 				// mint a session: the consume returns null for an expired or
 				// already-consumed row, and only the first racer wins it.
 				const consumed =
 					await ctx.context.internalAdapter.consumeVerificationValue(
-						signedTwoFactorCookie,
+						challengeIdentifier,
 					);
 				if (!consumed || consumed.value !== user.id) {
 					expireCookie(ctx, twoFactorCookie);
-					throw APIError.from(
-						"UNAUTHORIZED",
-						TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
-					);
+					throw APIError.from("UNAUTHORIZED", invalidChallenge);
 				}
 				const session = await ctx.context.internalAdapter.createSession(
 					consumed.value,
-					!!dontRememberMe,
+					dontRememberMe,
 				);
 				if (!session) {
 					throw APIError.from("INTERNAL_SERVER_ERROR", {
@@ -101,10 +108,7 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 						code: "FAILED_TO_CREATE_SESSION",
 					});
 				}
-				await setSessionCookie(ctx, {
-					session,
-					user,
-				});
+				await setSessionCookie(ctx, { session, user }, dontRememberMe);
 				// Always clear the two factor cookie after successful verification
 				expireCookie(ctx, twoFactorCookie);
 				if (ctx.body.trustDevice) {
@@ -155,19 +159,16 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 				session: null,
 				user,
 			},
-			key: signedTwoFactorCookie,
+			key: challengeIdentifier,
 			beginAttempt: async (allowedAttempts: number) => {
-				const identifier = `2fa-attempts-${signedTwoFactorCookie}`;
+				const identifier = `2fa-attempts-${challengeIdentifier}`;
 				// Consume the precreated counter as the atomic race gate; a missing
 				// row means a lost race or an expired challenge.
 				const consumed = await ctx.context.internalAdapter
 					.consumeVerificationValue(identifier)
 					.catch(() => null);
 				if (!consumed) {
-					throw APIError.from(
-						"UNAUTHORIZED",
-						TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
-					);
+					throw APIError.from("UNAUTHORIZED", invalidChallenge);
 				}
 				const parsed = Number(consumed.value);
 				// A corrupt counter fails closed (treated as spent).
@@ -178,7 +179,7 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 					// start a new sign-in, and clear the now-dead cookie.
 					try {
 						await ctx.context.internalAdapter.consumeVerificationValue(
-							signedTwoFactorCookie,
+							challengeIdentifier,
 						);
 					} catch {
 						expireCookie(ctx, twoFactorCookie);

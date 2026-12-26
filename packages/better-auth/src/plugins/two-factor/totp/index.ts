@@ -9,6 +9,7 @@ import { symmetricDecrypt } from "../../../crypto";
 import { shouldRequirePassword } from "../../../utils/password";
 import { PACKAGE_VERSION } from "../../../version";
 import type { BackupCodeOptions } from "../backup-codes";
+import { challengeTokenSchema } from "../challenge-token";
 import { DEFAULT_TWO_FACTOR_ALLOWED_ATTEMPTS } from "../constant";
 import { TWO_FACTOR_ERROR_CODES } from "../error-code";
 import { replaceSession } from "../session";
@@ -93,6 +94,7 @@ const verifyTOTPBodySchema = z.object({
 				"If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. Eg: true",
 		})
 		.optional(),
+	challengeToken: challengeTokenSchema,
 });
 
 export const totp2fa = (options?: TOTPOptions | undefined) => {

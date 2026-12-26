@@ -11,6 +11,7 @@ import {
 import { parseUserOutput } from "../../../db/schema";
 import { restoreVerification } from "../../../db/verification";
 import { PACKAGE_VERSION } from "../../../version";
+import { challengeTokenSchema } from "../challenge-token";
 import { TWO_FACTOR_ERROR_CODES } from "../error-code";
 import { replaceSession } from "../session";
 import type {
@@ -98,6 +99,7 @@ const verifyOTPBodySchema = z.object({
 		description:
 			"If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. Eg: true",
 	}),
+	challengeToken: challengeTokenSchema,
 });
 
 const send2FaOTPBodySchema = z
@@ -111,6 +113,7 @@ const send2FaOTPBodySchema = z
 			description:
 				"If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. Eg: true",
 		}),
+		challengeToken: challengeTokenSchema,
 	})
 	.optional();
 

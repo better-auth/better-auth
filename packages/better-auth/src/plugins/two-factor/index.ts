@@ -24,6 +24,7 @@ import { shouldRequirePassword, validatePassword } from "../../utils/password";
 import { PACKAGE_VERSION } from "../../version";
 import type { BackupCodeOptions } from "./backup-codes";
 import { backupCode2fa, generateBackupCodes } from "./backup-codes";
+import { createChallengeToken } from "./challenge-token";
 import {
 	TRUST_DEVICE_COOKIE_MAX_AGE,
 	TRUST_DEVICE_COOKIE_NAME,
@@ -656,6 +657,17 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						return ctx.json({
 							twoFactorRedirect: true,
 							twoFactorMethods,
+							...(options?.returnChallengeToken
+								? {
+										challengeToken: await createChallengeToken(
+											ctx.context.secret,
+											{
+												identifier,
+												dontRememberMe: ctx.body?.rememberMe === false,
+											},
+										),
+									}
+								: {}),
 						});
 					}),
 				},
