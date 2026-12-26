@@ -3,10 +3,19 @@ import { generateRandomString } from "better-auth/crypto";
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
+	deriveDpopJkt,
 } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { CompactEncrypt, compactDecrypt, errors as joseErrors } from "jose";
+import type { JWK } from "jose";
+import {
+	CompactEncrypt,
+	compactDecrypt,
+	exportJWK,
+	generateKeyPair,
+	errors as joseErrors,
+	SignJWT,
+} from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
@@ -862,5 +871,466 @@ describe("oauth revoke - config", async () => {
 				expect(revocation.error?.status).toBe(500);
 			},
 		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13624
+	 */
+	describe("DPoP proof verification on revocation", async () => {
+		const tokenEndpoint = `${authServerBaseUrl}/api/auth/oauth2/token`;
+		const revokeEndpointUrl = `${authServerBaseUrl}/api/auth/oauth2/revoke`;
+		const formHeaders = {
+			accept: "application/json",
+			"content-type": "application/x-www-form-urlencoded",
+		};
+
+		async function createDpopKey() {
+			const { privateKey, publicKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+			const jkt = await deriveDpopJkt(publicJwk);
+			return { privateKey, publicJwk, jkt };
+		}
+
+		async function createDpopProof(params: {
+			privateKey: CryptoKey;
+			publicJwk: JWK;
+			method: string;
+			url: string;
+			jti?: string;
+		}) {
+			return new SignJWT({
+				htm: params.method,
+				htu: params.url,
+				jti: params.jti ?? generateRandomString(16),
+			})
+				.setProtectedHeader({
+					typ: "dpop+jwt",
+					alg: "ES256",
+					jwk: params.publicJwk,
+				})
+				.setIssuedAt()
+				.sign(params.privateKey);
+		}
+
+		async function setupDpopRevokeHarness(
+			dpop?: OAuthOptions<Scope[]>["dpop"],
+		) {
+			const testScopes = ["openid", "offline_access"];
+			const { auth, customFetchImpl, signInWithTestUser } =
+				await getTestInstance({
+					baseURL: authServerBaseUrl,
+					plugins: [
+						jwt({ jwt: { issuer: authServerBaseUrl } }),
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+							scopes: testScopes,
+							dpop,
+						}),
+					],
+				});
+			const { headers: userHeaders } = await signInWithTestUser();
+			const authClient = createAuthClient({
+				plugins: [oauthProviderClient()],
+				baseURL: authServerBaseUrl,
+				fetchOptions: {
+					customFetchImpl,
+					headers: userHeaders,
+				},
+			});
+
+			const dpopPublicClient = await auth.api.adminCreateOAuthClient({
+				headers: userHeaders,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					token_endpoint_auth_method: "none",
+					dpop_bound_access_tokens: true,
+					skip_consent: true,
+				},
+			});
+			const otherPublicClient = await auth.api.adminCreateOAuthClient({
+				headers: userHeaders,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					token_endpoint_auth_method: "none",
+					dpop_bound_access_tokens: true,
+					skip_consent: true,
+				},
+			});
+			const bearerPublicClient = await auth.api.adminCreateOAuthClient({
+				headers: userHeaders,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					token_endpoint_auth_method: "none",
+					skip_consent: true,
+				},
+			});
+
+			async function issueGrant(params: {
+				targetClient: OAuthClient;
+				dpopKey?: Awaited<ReturnType<typeof createDpopKey>>;
+			}) {
+				const codeVerifier = generateRandomString(32);
+				const authUrl = await createAuthorizationURL({
+					id: providerId,
+					options: {
+						clientId: params.targetClient.client_id,
+						clientSecret: "",
+						redirectURI: redirectUri,
+					},
+					redirectURI: "",
+					authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+					state: generateRandomString(12),
+					scopes: testScopes,
+					codeVerifier,
+				});
+				let location = "";
+				await authClient.$fetch(authUrl.toString(), {
+					onError(context) {
+						location = context.response.headers.get("Location") || "";
+					},
+				});
+				const code = new URL(location).searchParams.get("code")!;
+				const headers: Record<string, string> = { ...formHeaders };
+				if (params.dpopKey) {
+					headers.DPoP = await createDpopProof({
+						privateKey: params.dpopKey.privateKey,
+						publicJwk: params.dpopKey.publicJwk,
+						method: "POST",
+						url: tokenEndpoint,
+					});
+				}
+				const res = await authClient.oauth2.token(
+					{
+						grant_type: "authorization_code",
+						code,
+						code_verifier: codeVerifier,
+						client_id: params.targetClient.client_id,
+						redirect_uri: redirectUri,
+					},
+					{ headers },
+				);
+				expect(res.error).toBeNull();
+				return res.data as {
+					access_token: string;
+					refresh_token: string;
+					token_type: string;
+				};
+			}
+
+			async function refreshGrant(params: {
+				targetClient: OAuthClient;
+				refreshToken: string;
+				dpopKey?: Awaited<ReturnType<typeof createDpopKey>>;
+			}) {
+				const headers: Record<string, string> = { ...formHeaders };
+				if (params.dpopKey) {
+					headers.DPoP = await createDpopProof({
+						privateKey: params.dpopKey.privateKey,
+						publicJwk: params.dpopKey.publicJwk,
+						method: "POST",
+						url: tokenEndpoint,
+					});
+				}
+				return authClient.oauth2.token(
+					{
+						grant_type: "refresh_token",
+						refresh_token: params.refreshToken,
+						client_id: params.targetClient.client_id,
+					},
+					{ headers },
+				);
+			}
+
+			async function revokeToken(params: {
+				targetClient: OAuthClient;
+				token: string;
+				tokenTypeHint?: "access_token" | "refresh_token";
+				dpopProof?: string;
+			}) {
+				const headers: Record<string, string> = { ...formHeaders };
+				if (params.dpopProof) {
+					headers.DPoP = params.dpopProof;
+				}
+				return authClient.oauth2.revoke(
+					{
+						client_id: params.targetClient.client_id,
+						token: params.token,
+						token_type_hint: params.tokenTypeHint,
+					},
+					{ headers },
+				);
+			}
+
+			return {
+				authClient,
+				dpopPublicClient,
+				otherPublicClient,
+				bearerPublicClient,
+				issueGrant,
+				refreshGrant,
+				revokeToken,
+			};
+		}
+
+		it("requires a matching DPoP proof before invalidating the family for a rotated refresh token", async () => {
+			const harness = await setupDpopRevokeHarness();
+			const keyA = await createDpopKey();
+			const keyB = await createDpopKey();
+
+			const grantA1 = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: keyA,
+			});
+			const grantB1 = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: keyB,
+			});
+
+			// Rotate A once so grantA1.refresh_token is now revoked
+			const grantA2 = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: grantA1.refresh_token,
+				dpopKey: keyA,
+			});
+			expect(grantA2.error).toBeNull();
+			const currentRefreshA = grantA2.data!.refresh_token!;
+
+			// 1. Replaying rotated token without a DPoP proof is rejected and leaves A & B alive
+			for (const hint of [undefined, "refresh_token"] as const) {
+				const noProof = await harness.revokeToken({
+					targetClient: harness.dpopPublicClient,
+					token: grantA1.refresh_token,
+					tokenTypeHint: hint,
+				});
+				expect(noProof.error?.status).toBe(400);
+				expect(noProof.error).toMatchObject({ error: "invalid_dpop_proof" });
+			}
+
+			// 2. Replaying rotated token with a proof from another key (keyB) is rejected and leaves A & B alive
+			const wrongKeyProof = await createDpopProof({
+				privateKey: keyB.privateKey,
+				publicJwk: keyB.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			const wrongKeyRes = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grantA1.refresh_token,
+				tokenTypeHint: "refresh_token",
+				dpopProof: wrongKeyProof,
+			});
+			expect(wrongKeyRes.error?.status).toBe(400);
+			expect(wrongKeyRes.error).toMatchObject({ error: "invalid_dpop_proof" });
+
+			// 3. Another client presenting A's rotated token does not leak invalid_dpop_proof
+			const crossClient = await harness.revokeToken({
+				targetClient: harness.otherPublicClient,
+				token: grantA1.refresh_token,
+				tokenTypeHint: "refresh_token",
+			});
+			expect(crossClient.error).not.toMatchObject({
+				error: "invalid_dpop_proof",
+			});
+
+			// Both A and B still refresh cleanly with their current tokens and keys
+			const grantA3 = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: currentRefreshA,
+				dpopKey: keyA,
+			});
+			expect(grantA3.error).toBeNull();
+			const grantB2 = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: grantB1.refresh_token,
+				dpopKey: keyB,
+			});
+			expect(grantB2.error).toBeNull();
+
+			// 4. Presenting A's rotated token with A's matching DPoP proof invalidates the family
+			const validKeyAProof = await createDpopProof({
+				privateKey: keyA.privateKey,
+				publicJwk: keyA.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			const validReplayRes = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grantA1.refresh_token,
+				tokenTypeHint: "refresh_token",
+				dpopProof: validKeyAProof,
+			});
+			expect(validReplayRes.error?.status).toBe(400);
+			expect(validReplayRes.error).toMatchObject({ error: "invalid_request" });
+
+			// Family invalidation revoked both A's and B's current refresh tokens
+			const afterA = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: grantA3.data!.refresh_token!,
+				dpopKey: keyA,
+			});
+			expect(afterA.error).toMatchObject({ error: "invalid_grant" });
+			const afterB = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: grantB2.data!.refresh_token!,
+				dpopKey: keyB,
+			});
+			expect(afterB.error).toMatchObject({ error: "invalid_grant" });
+		});
+
+		it("still allows revoking active DPoP-bound tokens without a proof by default", async () => {
+			const harness = await setupDpopRevokeHarness();
+			const key = await createDpopKey();
+			const grant1 = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: key,
+			});
+			const revokeAccess = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grant1.access_token,
+				tokenTypeHint: "access_token",
+			});
+			expect(revokeAccess.error).toBeNull();
+
+			const revokeRefresh = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grant1.refresh_token,
+				tokenTypeHint: "refresh_token",
+			});
+			expect(revokeRefresh.error).toBeNull();
+		});
+
+		it("requires a matching DPoP proof for active DPoP-bound tokens when requireProofForRevocation is true", async () => {
+			const harness = await setupDpopRevokeHarness({
+				requireProofForRevocation: true,
+			});
+			const keyA = await createDpopKey();
+			const keyB = await createDpopKey();
+
+			// --- Opaque access token ---
+			const grantForAccess = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: keyA,
+			});
+			for (const hint of [undefined, "access_token"] as const) {
+				const noProof = await harness.revokeToken({
+					targetClient: harness.dpopPublicClient,
+					token: grantForAccess.access_token,
+					tokenTypeHint: hint,
+				});
+				expect(noProof.error?.status).toBe(400);
+				expect(noProof.error).toMatchObject({ error: "invalid_dpop_proof" });
+			}
+			const wrongAccessProof = await createDpopProof({
+				privateKey: keyB.privateKey,
+				publicJwk: keyB.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			const wrongAccessRes = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grantForAccess.access_token,
+				tokenTypeHint: "access_token",
+				dpopProof: wrongAccessProof,
+			});
+			expect(wrongAccessRes.error?.status).toBe(400);
+			expect(wrongAccessRes.error).toMatchObject({
+				error: "invalid_dpop_proof",
+			});
+
+			// Another client attempting to revoke does not leak invalid_dpop_proof
+			const crossClientAccess = await harness.revokeToken({
+				targetClient: harness.otherPublicClient,
+				token: grantForAccess.access_token,
+				tokenTypeHint: "access_token",
+			});
+			expect(crossClientAccess.error).toBeNull();
+
+			// Valid matching DPoP proof revokes the opaque access token
+			const validAccessProof = await createDpopProof({
+				privateKey: keyA.privateKey,
+				publicJwk: keyA.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			const okAccess = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grantForAccess.access_token,
+				tokenTypeHint: "access_token",
+				dpopProof: validAccessProof,
+			});
+			expect(okAccess.error).toBeNull();
+
+			// --- Active refresh token ---
+			const grantForRefresh = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: keyA,
+			});
+			for (const hint of [undefined, "refresh_token"] as const) {
+				const noProof = await harness.revokeToken({
+					targetClient: harness.dpopPublicClient,
+					token: grantForRefresh.refresh_token,
+					tokenTypeHint: hint,
+				});
+				expect(noProof.error?.status).toBe(400);
+				expect(noProof.error).toMatchObject({ error: "invalid_dpop_proof" });
+			}
+
+			// Replaying the already-used DPoP proof jti is rejected
+			const replayedRes = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grantForRefresh.refresh_token,
+				tokenTypeHint: "refresh_token",
+				dpopProof: validAccessProof,
+			});
+			expect(replayedRes.error?.status).toBe(400);
+			expect(replayedRes.error).toMatchObject({ error: "invalid_dpop_proof" });
+
+			// Valid fresh DPoP proof revokes the active refresh token
+			const validRefreshProof = await createDpopProof({
+				privateKey: keyA.privateKey,
+				publicJwk: keyA.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			const okRefresh = await harness.revokeToken({
+				targetClient: harness.dpopPublicClient,
+				token: grantForRefresh.refresh_token,
+				tokenTypeHint: "refresh_token",
+				dpopProof: validRefreshProof,
+			});
+			expect(okRefresh.error).toBeNull();
+
+			// Revoked refresh token can no longer be used
+			const afterRevoke = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: grantForRefresh.refresh_token,
+				dpopKey: keyA,
+			});
+			expect(afterRevoke.error).toMatchObject({ error: "invalid_grant" });
+
+			// --- Non-DPoP-bound (Bearer) tokens continue working without a proof ---
+			const bearerGrant = await harness.issueGrant({
+				targetClient: harness.bearerPublicClient,
+			});
+			expect(bearerGrant.token_type).toBe("Bearer");
+			const revokeBearerAccess = await harness.revokeToken({
+				targetClient: harness.bearerPublicClient,
+				token: bearerGrant.access_token,
+				tokenTypeHint: "access_token",
+			});
+			expect(revokeBearerAccess.error).toBeNull();
+			const revokeBearerRefresh = await harness.revokeToken({
+				targetClient: harness.bearerPublicClient,
+				token: bearerGrant.refresh_token,
+				tokenTypeHint: "refresh_token",
+			});
+			expect(revokeBearerRefresh.error).toBeNull();
+		});
 	});
 });

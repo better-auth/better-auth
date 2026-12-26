@@ -1665,6 +1665,18 @@ export interface OAuthOptions<
 		 * @default ["EdDSA", "ES256", "ES512", "PS256", "RS256"]
 		 */
 		signingAlgorithms?: JWSAlgorithms[];
+		/**
+		 * Require a valid DPoP proof bound to the token's key (`cnf.jkt`) when
+		 * revoking a DPoP-bound opaque access token or active refresh token at
+		 * `/oauth2/revoke`.
+		 *
+		 * Replaying a rotated (already revoked) DPoP-bound refresh token at
+		 * `/oauth2/revoke` always requires a valid DPoP proof matching `cnf.jkt`
+		 * before invalidating the refresh-token family, regardless of this option.
+		 *
+		 * @default false
+		 */
+		requireProofForRevocation?: boolean;
 	};
 }
 
