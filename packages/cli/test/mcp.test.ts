@@ -9,6 +9,14 @@ vi.mock(import("node:child_process"), () => ({
 	execSync: vi.fn(),
 }));
 
+vi.mock(import("node:os"), async (importOriginal) => {
+	const actual = await importOriginal();
+	return {
+		...actual,
+		homedir: vi.fn(() => actual.homedir()),
+	};
+});
+
 describe("mcp: failed setup", () => {
 	let dir: string;
 
@@ -52,5 +60,91 @@ describe("mcp: failed setup", () => {
 		expect(process.exitCode).toBe(1);
 		expect(logged()).not.toContain("Next Steps");
 		expect(fs.readFileSync(path.join(dir, file), "utf-8")).toBe("not json");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13642
+ */
+describe("mcp: --rovo", () => {
+	let dir: string;
+
+	function logged() {
+		return vi.mocked(console.log).mock.calls.flat().join("\n");
+	}
+
+	beforeEach(() => {
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "ba-mcp-rovo-"));
+		vi.mocked(os.homedir).mockReturnValue(dir);
+		vi.spyOn(console, "log").mockImplementation(() => {});
+	});
+
+	afterEach(() => {
+		fs.rmSync(dir, { recursive: true, force: true });
+		process.exitCode = undefined;
+		vi.restoreAllMocks();
+	});
+
+	it("creates ~/.rovo/mcp.json when it does not exist", async () => {
+		await mcp.parseAsync(["node", "mcp", "--rovo"]);
+
+		const configPath = path.join(dir, ".rovo", "mcp.json");
+		expect(process.exitCode).toBeUndefined();
+		expect(JSON.parse(fs.readFileSync(configPath, "utf-8"))).toEqual({
+			mcpServers: {
+				"better-auth": {
+					url: "https://mcp.better-auth.com/mcp",
+					transport: "http",
+				},
+			},
+		});
+		expect(logged()).toContain("Next Steps");
+	});
+
+	it("merges into existing ~/.rovo/mcp.json without overwriting other servers", async () => {
+		const configPath = path.join(dir, ".rovo", "mcp.json");
+		fs.mkdirSync(path.dirname(configPath), { recursive: true });
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				mcpServers: {
+					other: {
+						url: "https://example.com/mcp",
+						transport: "http",
+					},
+				},
+				customKey: true,
+			}),
+		);
+
+		await mcp.parseAsync(["node", "mcp", "--rovo"]);
+
+		expect(process.exitCode).toBeUndefined();
+		expect(JSON.parse(fs.readFileSync(configPath, "utf-8"))).toEqual({
+			mcpServers: {
+				other: {
+					url: "https://example.com/mcp",
+					transport: "http",
+				},
+				"better-auth": {
+					url: "https://mcp.better-auth.com/mcp",
+					transport: "http",
+				},
+			},
+			customKey: true,
+		});
+	});
+
+	it("exits 1 and prints fallback config when ~/.rovo/mcp.json cannot be parsed", async () => {
+		const configPath = path.join(dir, ".rovo", "mcp.json");
+		fs.mkdirSync(path.dirname(configPath), { recursive: true });
+		fs.writeFileSync(configPath, "not json");
+
+		await mcp.parseAsync(["node", "mcp", "--rovo"]);
+
+		expect(process.exitCode).toBe(1);
+		expect(logged()).not.toContain("Next Steps");
+		expect(logged()).toContain("https://mcp.better-auth.com/mcp");
+		expect(fs.readFileSync(configPath, "utf-8")).toBe("not json");
 	});
 });

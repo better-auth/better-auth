@@ -4,7 +4,7 @@ title: MCP
 description: Connect Better Auth documentation to MCP-capable clients via the remote documentation MCP server.
 ---
 
-Better Auth hosts a **remote MCP server** that exposes documentation search, examples, and setup help to any MCP-capable client (Cursor, Codex, Claude Code, Open Code, and others).
+Better Auth hosts a **remote MCP server** that exposes documentation search, examples, and setup help to any MCP-capable client (Cursor, Codex, Claude Code, Open Code, Rovo CLI, and others).
 
 **Endpoint:** `https://mcp.better-auth.com/mcp`
 
@@ -20,7 +20,7 @@ npx auth@latest mcp
 
 With no flags, the command lists supported targets. You can pass a target directly:
 
-<Tabs items={["Cursor", "Codex", "Claude Code", "Open Code", "Manual"]}>
+<Tabs items={["Cursor", "Codex", "Claude Code", "Open Code", "Rovo CLI", "Manual"]}>
   <Tab value="Cursor">
     ```bash title="terminal"
     npx auth@latest mcp --cursor
@@ -57,6 +57,14 @@ With no flags, the command lists supported targets. You can pass a target direct
     ```
 
     This merges a `better-auth` entry into `opencode.json` in the current directory (remote transport, URL above).
+  </Tab>
+
+  <Tab value="Rovo CLI">
+    ```bash title="terminal"
+    npx auth@latest mcp --rovo
+    ```
+
+    This merges a `better-auth` entry into `~/.rovo/mcp.json` (HTTP transport, URL above).
   </Tab>
 
   <Tab value="Manual">
