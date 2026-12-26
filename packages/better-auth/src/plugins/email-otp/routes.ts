@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
+import type { Verification } from "@better-auth/core/db";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { deprecate } from "@better-auth/core/utils/deprecate";
 import * as z from "zod";
@@ -472,89 +473,101 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 			}
 
 			// Use atomic verification to prevent race conditions
-			await atomicVerifyOTP(
+			const identifier = toOTPIdentifier("email-verification", email);
+			const consumed = await atomicVerifyOTP(
 				ctx,
 				opts,
-				toOTPIdentifier("email-verification", email),
+				identifier,
 				ctx.body.otp,
 			);
+			let verificationCompleted = false;
+			try {
+				const user = await ctx.context.internalAdapter.findUserByEmail(email);
+				if (!user) {
+					/**
+					 * safe to leak the existence of a user, given the user has already the OTP from the
+					 * email
+					 */
+					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
+				}
+				if (user.user.emailVerified) {
+					// A leftover code must not sign in an account that is already verified.
+					verificationCompleted = true;
+					return ctx.json({
+						status: true,
+						token: null,
+						user: parseUserOutput(ctx.context.options, user.user),
+					});
+				}
+				if (ctx.context.options.emailVerification?.beforeEmailVerification) {
+					await ctx.context.options.emailVerification.beforeEmailVerification(
+						user.user,
+						ctx.request,
+					);
+				}
+				const updatedUser = await ctx.context.internalAdapter.updateUser(
+					user.user.id,
+					{
+						email,
+						emailVerified: true,
+					},
+				);
+				verificationCompleted = true;
 
-			const user = await ctx.context.internalAdapter.findUserByEmail(email);
-			if (!user) {
-				/**
-				 * safe to leak the existence of a user, given the user has already the OTP from the
-				 * email
-				 */
-				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
-			}
-			if (user.user.emailVerified) {
-				// A leftover code must not sign in an account that is already verified.
+				await ctx.context.options.emailVerification?.afterEmailVerification?.(
+					updatedUser,
+					ctx.request,
+				);
+
+				if (
+					ctx.context.options.emailVerification?.autoSignInAfterVerification
+				) {
+					const session = await ctx.context.internalAdapter.createSession(
+						updatedUser.id,
+					);
+					await setSessionCookie(ctx, {
+						session,
+						user: updatedUser,
+					});
+					return ctx.json({
+						status: true,
+						token: session.token,
+						user: parseUserOutput(ctx.context.options, updatedUser),
+					});
+				}
+				const currentSession = await getSessionFromCtx(ctx);
+				if (
+					currentSession &&
+					updatedUser.emailVerified &&
+					currentSession.user.id === updatedUser.id
+				) {
+					const dontRememberMeCookie = await ctx.getSignedCookie(
+						ctx.context.authCookies.dontRememberToken.name,
+						ctx.context.secret,
+					);
+					await setCookieCache(
+						ctx,
+						{
+							session: currentSession.session,
+							user: {
+								...currentSession.user,
+								emailVerified: true,
+							},
+						},
+						!!dontRememberMeCookie,
+					);
+				}
 				return ctx.json({
 					status: true,
 					token: null,
-					user: parseUserOutput(ctx.context.options, user.user),
-				});
-			}
-			if (ctx.context.options.emailVerification?.beforeEmailVerification) {
-				await ctx.context.options.emailVerification.beforeEmailVerification(
-					user.user,
-					ctx.request,
-				);
-			}
-			const updatedUser = await ctx.context.internalAdapter.updateUser(
-				user.user.id,
-				{
-					email,
-					emailVerified: true,
-				},
-			);
-
-			await ctx.context.options.emailVerification?.afterEmailVerification?.(
-				updatedUser,
-				ctx.request,
-			);
-
-			if (ctx.context.options.emailVerification?.autoSignInAfterVerification) {
-				const session = await ctx.context.internalAdapter.createSession(
-					updatedUser.id,
-				);
-				await setSessionCookie(ctx, {
-					session,
-					user: updatedUser,
-				});
-				return ctx.json({
-					status: true,
-					token: session.token,
 					user: parseUserOutput(ctx.context.options, updatedUser),
 				});
+			} catch (error) {
+				if (!verificationCompleted) {
+					await restoreConsumedOTP(ctx, identifier, consumed);
+				}
+				throw error;
 			}
-			const currentSession = await getSessionFromCtx(ctx);
-			if (
-				currentSession &&
-				updatedUser.emailVerified &&
-				currentSession.user.id === updatedUser.id
-			) {
-				const dontRememberMeCookie = await ctx.getSignedCookie(
-					ctx.context.authCookies.dontRememberToken.name,
-					ctx.context.secret,
-				);
-				await setCookieCache(
-					ctx,
-					{
-						session: currentSession.session,
-						user: {
-							...currentSession.user,
-							emailVerified: true,
-						},
-					},
-					!!dontRememberMeCookie,
-				);
-			}
-			return ctx.json({
-				status: true,
-				token: null,
-				user: parseUserOutput(ctx.context.options, updatedUser),
-			});
 		},
 	);
 
@@ -978,8 +991,13 @@ export const resetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) =>
 			const resetUser = await runWithTransaction(
 				ctx.context.adapter,
 				async () => {
-					await resetCredentialPassword(ctx, user.user.id, passwordHash, () =>
-						atomicVerifyOTP(ctx, opts, identifier, ctx.body.otp),
+					await resetCredentialPassword(
+						ctx,
+						user.user.id,
+						passwordHash,
+						async () => {
+							await atomicVerifyOTP(ctx, opts, identifier, ctx.body.otp);
+						},
 					);
 					if (user.user.emailVerified) {
 						return user.user;
@@ -1230,66 +1248,91 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				});
 			}
 
-			await atomicVerifyOTP(
+			const identifier = toOTPIdentifier(
+				"change-email",
+				`${session.user.id}:${newEmail}`,
+			);
+			const consumed = await atomicVerifyOTP(
 				ctx,
 				opts,
-				toOTPIdentifier("change-email", `${session.user.id}:${newEmail}`),
+				identifier,
 				ctx.body.otp,
 			);
+			let changeCompleted = false;
+			try {
+				const currentUser =
+					await ctx.context.internalAdapter.findUserByEmail(email);
+				if (!currentUser) {
+					/**
+					 * safe to leak the existence of a user as a valid OTP has been provided
+					 */
+					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
+				}
 
-			const currentUser =
-				await ctx.context.internalAdapter.findUserByEmail(email);
-			if (!currentUser) {
-				/**
-				 * safe to leak the existence of a user as a valid OTP has been provided
-				 */
-				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
-			}
+				const existingUserWithNewEmail =
+					await ctx.context.internalAdapter.findUserByEmail(newEmail);
+				if (existingUserWithNewEmail) {
+					/**
+					 * safe to leak the existence of a user as a valid OTP has been provided
+					 */
+					throw APIError.fromStatus("BAD_REQUEST", {
+						message: "Email already in use",
+					});
+				}
 
-			const existingUserWithNewEmail =
-				await ctx.context.internalAdapter.findUserByEmail(newEmail);
-			if (existingUserWithNewEmail) {
-				/**
-				 * safe to leak the existence of a user as a valid OTP has been provided
-				 */
-				throw APIError.fromStatus("BAD_REQUEST", {
-					message: "Email already in use",
+				if (ctx.context.options.emailVerification?.beforeEmailVerification) {
+					await ctx.context.options.emailVerification.beforeEmailVerification(
+						currentUser.user,
+						ctx.request,
+					);
+				}
+				const updatedUser = await ctx.context.internalAdapter.updateUser(
+					currentUser.user.id,
+					{
+						email: newEmail,
+						emailVerified: true,
+					},
+				);
+				changeCompleted = true;
+				if (ctx.context.options.emailVerification?.afterEmailVerification) {
+					await ctx.context.options.emailVerification.afterEmailVerification(
+						updatedUser,
+						ctx.request,
+					);
+				}
+				await setSessionCookie(ctx, {
+					session: session.session,
+					user: {
+						...session.user,
+						email: newEmail,
+						emailVerified: true,
+					},
 				});
-			}
 
-			if (ctx.context.options.emailVerification?.beforeEmailVerification) {
-				await ctx.context.options.emailVerification.beforeEmailVerification(
-					currentUser.user,
-					ctx.request,
-				);
+				return ctx.json({
+					success: true,
+				});
+			} catch (error) {
+				if (!changeCompleted) {
+					await restoreConsumedOTP(ctx, identifier, consumed);
+				}
+				throw error;
 			}
-			const updatedUser = await ctx.context.internalAdapter.updateUser(
-				currentUser.user.id,
-				{
-					email: newEmail,
-					emailVerified: true,
-				},
-			);
-			if (ctx.context.options.emailVerification?.afterEmailVerification) {
-				await ctx.context.options.emailVerification.afterEmailVerification(
-					updatedUser,
-					ctx.request,
-				);
-			}
-			await setSessionCookie(ctx, {
-				session: session.session,
-				user: {
-					...session.user,
-					email: newEmail,
-					emailVerified: true,
-				},
-			});
-
-			return ctx.json({
-				success: true,
-			});
 		},
 	);
+
+async function restoreConsumedOTP(
+	ctx: GenericEndpointContext,
+	identifier: string,
+	consumed: Verification,
+) {
+	await restoreVerification(ctx, {
+		value: consumed.value,
+		identifier,
+		expiresAt: consumed.expiresAt,
+		createdAt: consumed.createdAt,
+	});
+}
 
 /**
  * Verifies an OTP with race-condition protection.
@@ -1309,7 +1352,7 @@ async function atomicVerifyOTP(
 	identifier: string,
 	providedOTP: string,
 	successDisposition: "consume" | "restore" = "consume",
-): Promise<void> {
+): Promise<Verification> {
 	// Surface the OTP_EXPIRED error shape before consuming. The consume itself
 	// drops expired rows and returns null, which would otherwise be
 	// indistinguishable from a missing record; this read only reports expiry
@@ -1356,7 +1399,7 @@ async function atomicVerifyOTP(
 		throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
 	}
 
-	if (successDisposition === "consume") return;
+	if (successDisposition === "consume") return consumed;
 
 	const restored = await writeBack(consumed.value);
 	// A verification.create.before hook can veto the restore by returning false.
@@ -1368,4 +1411,5 @@ async function atomicVerifyOTP(
 	if (restored.value !== consumed.value) {
 		throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
 	}
+	return consumed;
 }
