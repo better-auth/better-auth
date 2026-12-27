@@ -673,7 +673,10 @@ export const auth = betterAuth({
 		backgroundTasks: {
 			handler: (promise) => { /* e.g. waitUntil(promise) */ }
 		},
-		skipTrailingSlashes: true
+		skipTrailingSlashes: true,
+		clock: {
+			now: () => new Date()
+		}
 	},
 })
 ```
@@ -692,6 +695,7 @@ export const auth = betterAuth({
 * `database`: Database configuration options
 * `backgroundTasks`: Configure background task handling for deferred operations
 * `skipTrailingSlashes`: Skip trailing slash validation in route matching. (default: `false`)
+* `clock`: Custom clock (`{ now: () => Date }`) used for session timestamps, expiry checks, renewal, freshness checks, and compact cookie cache timing. Useful in tests to advance time without faking global timers. (default: system time)
 * OAuth state configuration options (`storeStateStrategy`, `skipStateCookieCheck`) are now part of the `account` option
 
 <h3 id="advanced-database"><code>database</code></h3>

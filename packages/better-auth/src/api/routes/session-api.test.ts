@@ -3161,3 +3161,260 @@ describe("get-session cache headers", async () => {
 		expect(res.headers.get("cache-control")).toBeNull();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12193
+ */
+describe("advanced.clock", () => {
+	it("uses advanced.clock for session creation, renewal, and expiry without fake timers", async () => {
+		const DAY = 60 * 60 * 24;
+		const expiresIn = 90 * DAY;
+		const updateAge = 1 * DAY;
+		let currentTime = new Date("2026-01-01T00:00:00.000Z");
+
+		const { auth, client, testUser, cookieSetter } = await getTestInstance({
+			session: {
+				expiresIn,
+				updateAge,
+			},
+			advanced: {
+				clock: {
+					now: () => currentTime,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+
+		const initial = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(initial.data).not.toBeNull();
+		expect(new Date(initial.data!.session.createdAt).toISOString()).toBe(
+			"2026-01-01T00:00:00.000Z",
+		);
+		expect(new Date(initial.data!.session.expiresAt).getTime()).toBe(
+			currentTime.getTime() + expiresIn * 1000,
+		);
+
+		// Advance 60 days (past updateAge, before 90-day expiry): session should renew
+		currentTime = new Date(currentTime.getTime() + 60 * DAY * 1000);
+		const renewed = await client.getSession({
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		expect(renewed.data).not.toBeNull();
+		expect(new Date(renewed.data!.session.updatedAt).getTime()).toBe(
+			currentTime.getTime(),
+		);
+		expect(new Date(renewed.data!.session.expiresAt).getTime()).toBe(
+			currentTime.getTime() + expiresIn * 1000,
+		);
+
+		// Advance another 60 days (120 days from creation, 60 days from renewal): still valid
+		currentTime = new Date(currentTime.getTime() + 60 * DAY * 1000);
+		const stillValid = await client.getSession({
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		expect(stillValid.data).not.toBeNull();
+		expect(new Date(stillValid.data!.session.expiresAt).getTime()).toBe(
+			currentTime.getTime() + expiresIn * 1000,
+		);
+
+		// Advance 91 days without activity: session should expire and be deleted
+		const token = stillValid.data!.session.token;
+		currentTime = new Date(currentTime.getTime() + 91 * DAY * 1000);
+		const expired = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(expired.data).toBeNull();
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findSession(token)).toBeNull();
+	});
+
+	it("uses advanced.clock for freshSessionMiddleware and /list-sessions", async () => {
+		const HOUR = 60 * 60;
+		let currentTime = new Date("2026-02-01T00:00:00.000Z");
+
+		const { client, testUser, cookieSetter } = await getTestInstance({
+			session: {
+				expiresIn: 24 * HOUR,
+				updateAge: 12 * HOUR,
+				freshAge: 1 * HOUR,
+			},
+			advanced: {
+				clock: {
+					now: () => currentTime,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		const signIn = await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+		expect(signIn.error).toBeNull();
+
+		// Within freshAge: /list-sessions succeeds
+		currentTime = new Date(currentTime.getTime() + 30 * 60 * 1000);
+		const freshList = await client.listSessions({
+			fetchOptions: { headers },
+		});
+		expect(freshList.error).toBeNull();
+		expect(freshList.data!.length).toBeGreaterThanOrEqual(1);
+
+		// Past freshAge (1 hour): /list-sessions fails with SESSION_NOT_FRESH
+		currentTime = new Date(currentTime.getTime() + 31 * 60 * 1000);
+		const staleList = await client.listSessions({
+			fetchOptions: { headers },
+		});
+		expect(staleList.error?.code).toBe("SESSION_NOT_FRESH");
+	});
+
+	it("uses advanced.clock for compact cookie cache expiry and refresh", async () => {
+		let currentTime = new Date("2026-03-01T00:00:00.000Z");
+
+		const { auth, client, testUser, cookieSetter } = await getTestInstance({
+			database: undefined,
+			session: {
+				expiresIn: 60 * 60,
+				updateAge: 60 * 30,
+				cookieCache: {
+					enabled: true,
+					strategy: "compact",
+					maxAge: 300,
+					refreshCache: {
+						updateAge: 60,
+					},
+				},
+			},
+			advanced: {
+				clock: {
+					now: () => currentTime,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+
+		const initial = await client.getSession({
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		expect(initial.data).not.toBeNull();
+		const token = initial.data!.session.token;
+
+		// Delete in-memory row so only the cookie cache can serve the session
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.deleteSession(token);
+
+		// Advance 250s (within 300s maxAge, < 60s remaining): served and refreshed from cookie cache
+		currentTime = new Date(currentTime.getTime() + 250 * 1000);
+		const refreshedFromCache = await client.getSession({
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		expect(refreshedFromCache.data).not.toBeNull();
+
+		// Advance 200s more (450s total > original 300s maxAge, but within refreshed 300s maxAge)
+		currentTime = new Date(currentTime.getTime() + 200 * 1000);
+		const stillCachedAfterRefresh = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(stillCachedAfterRefresh.data).not.toBeNull();
+
+		// Advance 101s more (301s after refresh): refreshed cache expires
+		currentTime = new Date(currentTime.getTime() + 101 * 1000);
+		const expiredCache = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(expiredCache.data).toBeNull();
+	});
+
+	it("uses advanced.clock with secondaryStorage sessions", async () => {
+		let currentTime = new Date("2026-04-01T00:00:00.000Z");
+		const store = new Map<string, string>();
+
+		const { auth, client, testUser, cookieSetter } = await getTestInstance({
+			session: {
+				expiresIn: 600,
+				updateAge: 300,
+			},
+			secondaryStorage: {
+				get: async (key) => store.get(key) ?? null,
+				set: async (key, value) => {
+					store.set(key, value);
+				},
+				delete: async (key) => {
+					store.delete(key);
+				},
+				getAndDelete: async (key) => {
+					const val = store.get(key) ?? null;
+					store.delete(key);
+					return val;
+				},
+				increment: async (key) => {
+					const next = Number(store.get(key) ?? "0") + 1;
+					store.set(key, String(next));
+					return next;
+				},
+			},
+			advanced: {
+				clock: {
+					now: () => currentTime,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		const signIn = await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+		const userId = signIn.data!.user.id;
+
+		const ctx = await auth.$context;
+		const sessionsBeforeExpiry = await ctx.internalAdapter.listSessions(userId);
+		expect(sessionsBeforeExpiry.length).toBeGreaterThanOrEqual(1);
+		expect(sessionsBeforeExpiry.at(-1)!.expiresAt.getTime()).toBe(
+			currentTime.getTime() + 600 * 1000,
+		);
+
+		// Advance past expiry: listSessions filters it out and getSession returns null
+		currentTime = new Date(currentTime.getTime() + 601 * 1000);
+		const sessionsAfterExpiry = await ctx.internalAdapter.listSessions(userId);
+		expect(sessionsAfterExpiry).toHaveLength(0);
+
+		const expired = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(expired.data).toBeNull();
+	});
+});

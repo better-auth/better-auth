@@ -25,7 +25,7 @@ import {
 } from "../crypto/jwt";
 import { parseUserOutput } from "../db/schema";
 import type { Session, User } from "../types";
-import { getDate } from "../utils/date";
+import { getDate, getNow } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
 import { isDynamicBaseURLConfig } from "../utils/url";
@@ -190,10 +190,11 @@ export async function setCookieCache(
 		}
 	}
 
+	const now = getNow(ctx.context.options);
 	const sessionData = {
 		session: filteredSession,
 		user: filteredUser,
-		updatedAt: Date.now(),
+		updatedAt: now.getTime(),
 		version,
 	} satisfies CookieCachePayload;
 
@@ -204,7 +205,7 @@ export async function setCookieCache(
 			: ctx.context.authCookies.sessionData.attributes.maxAge,
 	};
 
-	const expiresAtDate = getDate(options.maxAge || 60, "sec").getTime();
+	const expiresAtDate = getDate(options.maxAge || 60, "sec", now).getTime();
 	const strategy =
 		ctx.context.options.session?.cookieCache?.strategy || "compact";
 
@@ -328,7 +329,9 @@ export async function decodeCookieCache(
 		}
 		return {
 			session: payload,
-			expiresAt: decoded?.exp ? decoded.exp * 1000 : Date.now(),
+			expiresAt: decoded?.exp
+				? decoded.exp * 1000
+				: getNow(ctx.context.options).getTime(),
 		};
 	}
 
@@ -355,7 +358,9 @@ export async function decodeCookieCache(
 		}
 		return {
 			session: payload,
-			expiresAt: decoded?.exp ? decoded.exp * 1000 : Date.now(),
+			expiresAt: decoded?.exp
+				? decoded.exp * 1000
+				: getNow(ctx.context.options).getTime(),
 		};
 	}
 

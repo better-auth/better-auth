@@ -22,7 +22,7 @@ import {
 import { getSessionQuerySchema } from "../../cookies/session-store";
 import { parseSessionOutput, parseUserOutput } from "../../db";
 import type { Prettify, Session, User } from "../../types";
-import { getDate } from "../../utils/date";
+import { getDate, getNow } from "../../utils/date";
 import { isAPIError } from "../../utils/is-api-error";
 import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
 
@@ -158,7 +158,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					}
 
 					if (!shouldExpireCookieCache) {
-						const now = Date.now();
+						const now = getNow(ctx.context.options).getTime();
 						const cachedSessionExpiresAt = new Date(
 							session.session.expiresAt as unknown as string | number | Date,
 						).getTime();
@@ -200,7 +200,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							});
 						}
 
-						const timeUntilExpiry = sessionDataPayload.expiresAt - Date.now();
+						const nowMs = getNow(ctx.context.options).getTime();
+						const timeUntilExpiry = sessionDataPayload.expiresAt - nowMs;
 						const updateAge = cookieRefreshCache.updateAge * 1000; // Convert to milliseconds
 						const shouldSkipSessionRefresh =
 							await getShouldSkipSessionRefresh();
@@ -211,7 +212,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 									...session.session,
 								},
 								user: session.user,
-								updatedAt: Date.now(),
+								updatedAt: nowMs,
 							};
 
 							// Set the refreshed cookie cache
@@ -290,7 +291,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 
 				const session =
 					await ctx.context.internalAdapter.findSession(sessionCookieToken);
-				if (!session || session.session.expiresAt < new Date()) {
+				const now = getNow(ctx.context.options);
+				if (!session || session.session.expiresAt < now) {
 					deleteSessionCookie(ctx);
 					if (session) {
 						/**
@@ -339,7 +341,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					session.session.expiresAt.valueOf() -
 					expiresIn * 1000 +
 					updateAge * 1000;
-				const shouldBeUpdated = sessionIsDueToBeUpdatedDate <= Date.now();
+				const shouldBeUpdated = sessionIsDueToBeUpdatedDate <= now.getTime();
 				const disableRefresh =
 					ctx.query?.disableRefresh ||
 					ctx.context.options.session?.disableSessionRefresh;
@@ -373,8 +375,12 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						await ctx.context.internalAdapter.updateSession(
 							session.session.token,
 							{
-								expiresAt: getDate(ctx.context.sessionConfig.expiresIn, "sec"),
-								updatedAt: new Date(),
+								expiresAt: getDate(
+									ctx.context.sessionConfig.expiresIn,
+									"sec",
+									now,
+								),
+								updatedAt: now,
 							},
 						);
 					if (!updatedSession) {
@@ -612,7 +618,7 @@ export const freshSessionMiddleware = createAuthMiddleware(async (ctx) => {
 	if (ctx.context.sessionConfig.freshAge !== 0) {
 		const createdAt = new Date(session.session.createdAt).getTime();
 		const freshAge = ctx.context.sessionConfig.freshAge * 1000;
-		if (Date.now() - createdAt >= freshAge) {
+		if (getNow(ctx.context.options).getTime() - createdAt >= freshAge) {
 			throw APIError.from("FORBIDDEN", BASE_ERROR_CODES.SESSION_NOT_FRESH);
 		}
 	}
@@ -659,8 +665,9 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 					ctx.context.session.user.id,
 					{ onlyActiveSessions: true },
 				);
+				const now = getNow(ctx.context.options);
 				const activeSessions = sessions.filter((session) => {
-					return session.expiresAt > new Date();
+					return session.expiresAt > now;
 				});
 				return ctx.json(
 					activeSessions.map((session) =>
@@ -869,8 +876,9 @@ export const revokeOtherSessions = createAuthEndpoint(
 		const sessions = await ctx.context.internalAdapter.listSessions(
 			session.user.id,
 		);
+		const now = getNow(ctx.context.options);
 		const activeSessions = sessions.filter((session) => {
-			return session.expiresAt > new Date();
+			return session.expiresAt > now;
 		});
 		const otherSessions = activeSessions.filter(
 			(session) => session.token !== ctx.context.session.session.token,
