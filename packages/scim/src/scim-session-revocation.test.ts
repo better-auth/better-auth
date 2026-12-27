@@ -109,6 +109,7 @@ function createFixture(
 		identity?: SCIMIdentity;
 		secondaryStorage?: SecondaryStorage;
 		databaseHooks?: BetterAuthOptions["databaseHooks"];
+		storeSessionInDatabase?: boolean;
 		sessions?: readonly ScopedSession[];
 		users?: readonly User[];
 	} = {},
@@ -133,7 +134,9 @@ function createFixture(
 			? { secondaryStorage: options.secondaryStorage }
 			: {}),
 		session: {
-			...(options.secondaryStorage ? { storeSessionInDatabase: true } : {}),
+			...(options.secondaryStorage
+				? { storeSessionInDatabase: options.storeSessionInDatabase ?? true }
+				: {}),
 			additionalFields: {
 				activeOrganizationId: {
 					type: "string",
@@ -1267,5 +1270,108 @@ describe("SCIM session revocation policy", () => {
 		expect(data.user[0]).toMatchObject({ name: "Before Failure" });
 		expect(data.session).toEqual([orgASession, orgBSession]);
 		expect(data.scimSubject[0]?.revision).toBe(revisionBefore);
+	});
+
+	it("falls back to context.deleteUserSessions when sessions live only in secondaryStorage", async () => {
+		const target = createBackingUser();
+		const session = createScopedSession(
+			target.id,
+			"session-cache-only",
+			"org-a",
+		);
+		const cache = new Map<string, string>();
+		cache.set(
+			`active-sessions-${target.id}`,
+			JSON.stringify([
+				{ token: session.token, expiresAt: session.expiresAt.getTime() },
+			]),
+		);
+		cache.set(session.token, JSON.stringify({ session, user: target }));
+		const { auth, data } = createFixture({
+			users: [target],
+			secondaryStorage: createStringSecondaryStorage(cache),
+			storeSessionInDatabase: false,
+			identity: {
+				...linkExistingUser(target.id),
+				sessionRevocation: {
+					mode: "custom",
+					async revokeSessions(_state, context) {
+						await context.deleteUserSessions();
+					},
+				},
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "cache-only@example.com",
+			},
+			headers: authorization("connection-a-token"),
+		});
+
+		await auth.api.patchSCIMUser({
+			params: { userId: source.id },
+			body: {
+				schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+				Operations: [{ op: "replace", path: "active", value: false }],
+			},
+			headers: authorization("connection-a-token"),
+		});
+
+		expect(data.scimUser[0]?.active).toBe(false);
+		expect(cache.get(session.token)).toBeUndefined();
+	});
+
+	it("keeps cache-only secondaryStorage sessions when revokeSessions throws after the fallback", async () => {
+		const target = createBackingUser();
+		const session = createScopedSession(
+			target.id,
+			"session-cache-only-rollback",
+			"org-a",
+		);
+		const cache = new Map<string, string>();
+		cache.set(
+			`active-sessions-${target.id}`,
+			JSON.stringify([
+				{ token: session.token, expiresAt: session.expiresAt.getTime() },
+			]),
+		);
+		cache.set(session.token, JSON.stringify({ session, user: target }));
+		const { auth, data } = createFixture({
+			users: [target],
+			secondaryStorage: createStringSecondaryStorage(cache),
+			storeSessionInDatabase: false,
+			identity: {
+				...linkExistingUser(target.id),
+				sessionRevocation: {
+					mode: "custom",
+					async revokeSessions(_state, context) {
+						await context.deleteUserSessions();
+						throw new Error("Failure after cache-only deleteUserSessions");
+					},
+				},
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "cache-only-rollback@example.com",
+			},
+			headers: authorization("connection-a-token"),
+		});
+
+		await expect(
+			auth.api.patchSCIMUser({
+				params: { userId: source.id },
+				body: {
+					schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+					Operations: [{ op: "replace", path: "active", value: false }],
+				},
+				headers: authorization("connection-a-token"),
+			}),
+		).rejects.toThrow("SCIM session revocation failed");
+
+		expect(data.scimUser[0]?.active).toBe(true);
+		expect(cache.get(session.token)).toBeDefined();
 	});
 });

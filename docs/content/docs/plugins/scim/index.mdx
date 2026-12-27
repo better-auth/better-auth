@@ -340,7 +340,7 @@ scim({
 `state.sources` lists the sources that still participate in the lifecycle. After a `DELETE` removes the last source, or after the last connection is decommissioned, that list can be empty. Use `affectedSources` to identify the organization: it contains the SCIM User created, updated, or deleted by the request, plus sources excluded because their connection was decommissioned.
 
 <Callout type="warn">
-  If `secondaryStorage` is enabled, deleting selected `session` rows through `database` leaves their cached copies usable. Clear those cached sessions after the SCIM transaction commits, or call `context.deleteUserSessions()` when selective cleanup cannot also clear the cache.
+  If `secondaryStorage` is enabled, deleting selected `session` rows through `database` leaves their cached copies usable. Clear those cached sessions after the SCIM transaction commits, or call `deleteUserSessions()` when selective cleanup cannot also clear the cache.
 </Callout>
 
 <Callout type="warn">

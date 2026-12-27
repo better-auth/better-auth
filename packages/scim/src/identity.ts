@@ -571,6 +571,14 @@ export function createSCIMIdentityCoordinator(options: SCIMOptions) {
 								})),
 								deleteUserSessions: async () => {
 									await input.auth.internalAdapter.deleteUserSessions(userId);
+									// Sessions kept only in secondary storage have no session
+									// table, and their cache cleanup runs after the commit.
+									const sessionsStoredInDatabase =
+										!input.auth.options.secondaryStorage ||
+										Boolean(input.auth.options.session?.storeSessionInDatabase);
+									if (!sessionsStoredInDatabase) {
+										return;
+									}
 									const remainingSessions = await input.database.findMany<{
 										id: string;
 									}>({

@@ -490,6 +490,8 @@ Set `mode: "custom"` with a callable `revokeSessions` handler to replace global 
 
 <Callout type="warn">
   If `secondaryStorage` is enabled, deleting selected `session` rows through `database` leaves their cached copies usable, because a cached session can be accepted without checking whether its database row still exists. Clear those cached sessions after the SCIM transaction commits, or call `context.deleteUserSessions()` when the handler cannot safely do selective cache cleanup.
+
+  Direct `database` deletes also bypass Better Auth's `session.delete.before` and `session.delete.after` hooks. Call `context.deleteUserSessions()` when those hooks must run.
 </Callout>
 
 ## Projection callbacks
