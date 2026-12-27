@@ -1,5 +1,5 @@
-import { API_KEY_ERROR_CODES as ERROR_CODES } from ".";
-import type { PredefinedApiKeyOptions } from "./routes";
+import type { PredefinedApiKeyOptions } from "./config";
+import { API_KEY_ERROR_CODES as ERROR_CODES } from "./error-codes";
 import type { ApiKey } from "./types";
 
 /**

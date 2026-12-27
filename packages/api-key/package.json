@@ -50,6 +50,11 @@
       "dev-source": "./src/types.ts",
       "types": "./dist/types.d.mts",
       "default": "./dist/types.mjs"
+    },
+    "./verify": {
+      "dev-source": "./src/verify.ts",
+      "types": "./dist/verify.d.mts",
+      "default": "./dist/verify.mjs"
     }
   },
   "typesVersions": {
@@ -62,6 +67,9 @@
       ],
       "types": [
         "./dist/types.d.mts"
+      ],
+      "verify": [
+        "./dist/verify.d.mts"
       ]
     }
   },
