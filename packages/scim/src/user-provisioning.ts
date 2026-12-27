@@ -313,7 +313,12 @@ async function replaceSCIMUserSource(
 		provisioningDomainId: connection.provisioningDomainId,
 		scimUserId: updatedSource.id,
 	});
-	await identity.reconcileUser({ database: trx, auth, subject });
+	await identity.reconcileUser({
+		database: trx,
+		auth,
+		subject,
+		changedSource: updatedSource,
+	});
 	await fenceActiveSCIMConnection(trx, connection.id);
 	return updatedSource;
 }
@@ -766,6 +771,7 @@ export function createSCIMUser(
 								database: trx,
 								auth: ctx.context,
 								subject,
+								changedSource: createdSCIMUser,
 							});
 							await fenceActiveSCIMConnection(trx, connection.id);
 							return createdSCIMUser;
@@ -1230,6 +1236,7 @@ export function patchSCIMUser(
 							database: trx,
 							auth: ctx.context,
 							subject,
+							changedSource: updatedSCIMUser,
 						});
 						await fenceActiveSCIMConnection(trx, connection.id);
 						return updatedSCIMUser;
@@ -1407,6 +1414,7 @@ export function deleteSCIMUser(
 					database: trx,
 					auth: ctx.context,
 					subject,
+					changedSource: currentSource,
 				});
 				await fenceActiveSCIMConnection(trx, ctx.context.scimConnection.id);
 			});

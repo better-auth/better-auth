@@ -312,7 +312,10 @@ scim({
     },
     sessionRevocation: {
       mode: "custom",
-      async revokeSessions(state, { database, deleteUserSessions }) {
+      async revokeSessions(
+        state,
+        { database, affectedSources, deleteUserSessions },
+      ) {
         const hasOtherOrgAccess = await hasIndependentOrganizationAccess(
           database,
           state.userId,
@@ -321,7 +324,11 @@ scim({
           await deleteUserSessions();
           return;
         }
-        await revokeDeprovisionedOrganizationSessions(database, state);
+        await revokeDeprovisionedOrganizationSessions(
+          database,
+          state,
+          affectedSources,
+        );
       },
     },
   },
@@ -329,6 +336,12 @@ scim({
 ```
 
 `revokeSessions` runs inside the same database transaction right after `identity.reconcileUser`. If it throws, the SCIM request fails and the transaction rolls back.
+
+`state.sources` lists the sources that still participate in the lifecycle. After a `DELETE` removes the last source, or after the last connection is decommissioned, that list can be empty. Use `affectedSources` to identify the organization: it contains the SCIM User created, updated, or deleted by the request, plus sources excluded because their connection was decommissioned.
+
+<Callout type="warn">
+  If `secondaryStorage` is enabled, deleting selected `session` rows through `database` leaves their cached copies usable. Clear those cached sessions after the SCIM transaction commits, or call `context.deleteUserSessions()` when selective cleanup cannot also clear the cache.
+</Callout>
 
 <Callout type="warn">
   Deleting sessions does not prevent a user from signing in again. Persist the disabled state in `identity.reconcileUser`, then enforce it in your authentication or authorization policy when deactivation must block future sign-in.

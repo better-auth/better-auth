@@ -473,6 +473,7 @@ type SCIMSessionRevocationPolicy =
         state: SCIMIdentityState,
         context: {
           database: DBTransactionAdapter;
+          affectedSources: readonly SCIMIdentitySource[];
           deleteUserSessions: () => Promise<void>;
         },
       ) => void | Promise<void>;
@@ -482,6 +483,14 @@ type SCIMSessionRevocationPolicy =
 Controls how sessions are revoked when no active SCIM source remains for the linked Better Auth User. Defaults to `{ mode: "global" }`, which deletes every session for the User.
 
 Set `mode: "custom"` with a callable `revokeSessions` handler to replace global session deletion with application-managed revocation. The handler runs inside the SCIM transaction after `identity.reconcileUser`, receives a defensive copy of the inactive `SCIMIdentityState`, and can call `context.deleteUserSessions()` when full global revocation is still desired. Throwing from `revokeSessions` rejects the SCIM request and rolls back the transaction.
+
+`context.affectedSources` identifies the scope of the change when `state.sources` no longer contains it. It includes the SCIM User created, updated, or deleted by the current request, and sources that stopped participating because their connection was decommissioned. After `DELETE` removes the last source, `state.sources` is empty and `affectedSources` still carries that source's `connectionId` and `provisioningDomainId`.
+
+`context.deleteUserSessions()` rejects if a live session remains afterwards, for example when a `session.delete.before` hook vetoes deletion. The rejection fails the SCIM request and rolls back the transaction.
+
+<Callout type="warn">
+  If `secondaryStorage` is enabled, deleting selected `session` rows through `database` leaves their cached copies usable, because a cached session can be accepted without checking whether its database row still exists. Clear those cached sessions after the SCIM transaction commits, or call `context.deleteUserSessions()` when the handler cannot safely do selective cache cleanup.
+</Callout>
 
 ## Projection callbacks
 

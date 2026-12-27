@@ -305,8 +305,22 @@ export interface SCIMSessionRevocationContext extends SCIMTransactionContext {
 	/**
 	 * Revokes every Better Auth session for the inactive user, including
 	 * secondary storage entries, using the active transaction.
+	 *
+	 * Rejects when a live session remains afterwards, for example because a
+	 * `session.delete.before` hook vetoed the deletion, so the SCIM operation
+	 * fails closed instead of committing while access stays active.
 	 */
 	deleteUserSessions(): Promise<void>;
+	/**
+	 * Sources that identify the scope of this lifecycle change, even when they
+	 * no longer appear in `state.sources`.
+	 *
+	 * Contains the SCIM User created, updated, or deleted by the current
+	 * request, plus sources that stopped participating because their connection
+	 * was decommissioned. Empty when a domain-wide projection replay has no
+	 * specific source and no decommissioned source remains stored.
+	 */
+	affectedSources: readonly SCIMIdentitySource[];
 }
 
 /** Policy that revokes every Better Auth session for an inactive user. */

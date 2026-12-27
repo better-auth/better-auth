@@ -284,10 +284,10 @@ async function clearProfileSource(
 
 /** Create the user-level identity coordinator for one plugin instance. */
 export function createSCIMIdentityCoordinator(options: SCIMOptions) {
-	const customSessionRevoker =
+	const customSessionRevocation =
 		options.identity?.sessionRevocation?.mode === "custom" &&
 		typeof options.identity.sessionRevocation.revokeSessions === "function"
-			? options.identity.sessionRevocation.revokeSessions
+			? options.identity.sessionRevocation
 			: undefined;
 
 	return {
@@ -471,6 +471,14 @@ export function createSCIMIdentityCoordinator(options: SCIMOptions) {
 			database: DBTransactionAdapter;
 			auth: AuthContext;
 			subject: SCIMSubject;
+			/**
+			 * The SCIM User this request created, updated, or deleted. A deleted
+			 * source is passed as it was stored before deletion.
+			 */
+			changedSource?: Pick<
+				SCIMUser,
+				"id" | "connectionId" | "provisioningDomainId" | "active"
+			>;
 		}): Promise<SCIMIdentityState> {
 			const scimUsers = await input.database.findMany<SCIMUser>({
 				model: "scimUser",
@@ -528,13 +536,62 @@ export function createSCIMIdentityCoordinator(options: SCIMOptions) {
 				"SCIM identity reconciliation failed",
 			);
 			if (!active) {
-				if (customSessionRevoker) {
+				if (customSessionRevocation) {
+					const affectedSources: SCIMIdentitySource[] = [];
+					if (input.changedSource) {
+						affectedSources.push({
+							id: input.changedSource.id,
+							connectionId: input.changedSource.connectionId,
+							provisioningDomainId: input.changedSource.provisioningDomainId,
+							active: input.changedSource.active,
+						});
+					}
+					const decommissionedSources = scimUsers
+						.filter((scimUser) =>
+							decommissionedConnectionIds.has(scimUser.connectionId),
+						)
+						.map((scimUser) => ({
+							id: scimUser.id,
+							connectionId: scimUser.connectionId,
+							provisioningDomainId: scimUser.provisioningDomainId,
+							active: scimUser.active,
+						}))
+						.sort((left, right) => left.id.localeCompare(right.id));
+					for (const source of decommissionedSources) {
+						if (!affectedSources.some((known) => known.id === source.id)) {
+							affectedSources.push(source);
+						}
+					}
 					await runSCIMApplicationCallback(
 						() =>
-							customSessionRevoker(createState(), {
+							customSessionRevocation.revokeSessions(createState(), {
 								database: input.database,
-								deleteUserSessions: () =>
-									input.auth.internalAdapter.deleteUserSessions(userId),
+								affectedSources: affectedSources.map((source) => ({
+									...source,
+								})),
+								deleteUserSessions: async () => {
+									await input.auth.internalAdapter.deleteUserSessions(userId);
+									const remainingSessions = await input.database.findMany<{
+										id: string;
+									}>({
+										model: "session",
+										where: [
+											{ field: "userId", value: userId },
+											{
+												field: "expiresAt",
+												value: new Date(),
+												operator: "gt",
+											},
+										],
+										limit: 1,
+									});
+									if (remainingSessions.length > 0) {
+										throw createSCIMError("INTERNAL_SERVER_ERROR", {
+											detail:
+												"SCIM session revocation did not remove every active session",
+										});
+									}
+								},
 							}),
 						"SCIM session revocation failed",
 					);

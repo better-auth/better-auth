@@ -1,4 +1,9 @@
-import type { SecondaryStorage, Session, User } from "better-auth";
+import type {
+	BetterAuthOptions,
+	SecondaryStorage,
+	Session,
+	User,
+} from "better-auth";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { describe, expect, expectTypeOf, it } from "vitest";
@@ -103,6 +108,7 @@ function createFixture(
 		connections?: readonly SCIMConnectionOptions[];
 		identity?: SCIMIdentity;
 		secondaryStorage?: SecondaryStorage;
+		databaseHooks?: BetterAuthOptions["databaseHooks"];
 		sessions?: readonly ScopedSession[];
 		users?: readonly User[];
 	} = {},
@@ -122,6 +128,7 @@ function createFixture(
 	const auth = betterAuth({
 		baseURL: BASE_URL,
 		database: memoryAdapter(data),
+		...(options.databaseHooks ? { databaseHooks: options.databaseHooks } : {}),
 		...(options.secondaryStorage
 			? { secondaryStorage: options.secondaryStorage }
 			: {}),
@@ -453,6 +460,7 @@ describe("SCIM session revocation policy", () => {
 			"org-b",
 		);
 		const observedStates: SCIMIdentityState[] = [];
+		const observedAffected: SCIMIdentityState["sources"][] = [];
 		const { auth, data } = createFixture({
 			users: [target],
 			sessions: [orgASession, orgBSession],
@@ -460,15 +468,21 @@ describe("SCIM session revocation policy", () => {
 				...linkExistingUser(target.id),
 				sessionRevocation: {
 					mode: "custom",
-					async revokeSessions(state, { database }) {
+					async revokeSessions(state, { database, affectedSources }) {
 						observedStates.push(state);
-						await database.deleteMany({
-							model: "session",
-							where: [
-								{ field: "userId", value: state.userId },
-								{ field: "activeOrganizationId", value: "org-a" },
-							],
-						});
+						observedAffected.push(affectedSources);
+						const domainIds = affectedSources.map(
+							(source) => source.provisioningDomainId,
+						);
+						for (const domainId of domainIds) {
+							await database.deleteMany({
+								model: "session",
+								where: [
+									{ field: "userId", value: state.userId },
+									{ field: "activeOrganizationId", value: domainId },
+								],
+							});
+						}
 					},
 				},
 			},
@@ -493,6 +507,16 @@ describe("SCIM session revocation policy", () => {
 				active: false,
 				sources: [],
 			},
+		]);
+		expect(observedAffected).toEqual([
+			[
+				{
+					id: source.id,
+					connectionId: CONNECTION_A.id,
+					provisioningDomainId: CONNECTION_A.provisioningDomainId,
+					active: true,
+				},
+			],
 		]);
 		expect(data.session).toEqual([orgBSession]);
 	});
@@ -960,5 +984,288 @@ describe("SCIM session revocation policy", () => {
 		expect(data.scimUser[0]?.active).toBe(true);
 		expect(data.session).toEqual([session]);
 		expect(cache.get(session.token)).toBeDefined();
+	});
+
+	it("reports the decommissioned source in affectedSources", async () => {
+		const target = createBackingUser();
+		const observedAffected: SCIMIdentityState["sources"][] = [];
+		let createdSourceId = "";
+		const { auth } = createFixture({
+			users: [target],
+			identity: {
+				...linkExistingUser(target.id),
+				sessionRevocation: {
+					mode: "custom",
+					revokeSessions(_state, { affectedSources }) {
+						observedAffected.push(affectedSources);
+					},
+				},
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "decomm-affected@example.com",
+			},
+			headers: authorization("connection-a-token"),
+		});
+		createdSourceId = source.id;
+
+		await auth.api.decommissionSCIMConnection({
+			body: { connectionId: CONNECTION_A.id },
+		});
+
+		expect(observedAffected).toEqual([
+			[
+				{
+					id: createdSourceId,
+					connectionId: CONNECTION_A.id,
+					provisioningDomainId: CONNECTION_A.provisioningDomainId,
+					active: true,
+				},
+			],
+		]);
+	});
+
+	it("invokes a method-style revokeSessions with its policy object as this", async () => {
+		const target = createBackingUser();
+		const receivers: unknown[] = [];
+		const policy = {
+			mode: "custom" as const,
+			marker: "session-revocation-policy",
+			revokeSessions() {
+				receivers.push(this);
+			},
+		};
+		const { auth } = createFixture({
+			users: [target],
+			identity: {
+				...linkExistingUser(target.id),
+				sessionRevocation: policy,
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "method-this@example.com",
+			},
+			headers: authorization("connection-a-token"),
+		});
+
+		await auth.api.patchSCIMUser({
+			params: { userId: source.id },
+			body: {
+				schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+				Operations: [{ op: "replace", path: "active", value: false }],
+			},
+			headers: authorization("connection-a-token"),
+		});
+
+		expect(receivers).toEqual([policy]);
+	});
+
+	it("fails closed when a session.delete.before hook vetoes context.deleteUserSessions", async () => {
+		const target = createBackingUser();
+		const session = createScopedSession(target.id, "session-veto", "org-a");
+		const { auth, data } = createFixture({
+			users: [target],
+			sessions: [session],
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async () => false,
+					},
+				},
+			},
+			identity: {
+				...linkExistingUser(target.id),
+				sessionRevocation: {
+					mode: "custom",
+					async revokeSessions(_state, context) {
+						await context.deleteUserSessions();
+					},
+				},
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "veto@example.com",
+			},
+			headers: authorization("connection-a-token"),
+		});
+
+		await expect(
+			auth.api.patchSCIMUser({
+				params: { userId: source.id },
+				body: {
+					schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+					Operations: [{ op: "replace", path: "active", value: false }],
+				},
+				headers: authorization("connection-a-token"),
+			}),
+		).rejects.toThrow(
+			"SCIM session revocation did not remove every active session",
+		);
+
+		expect(data.scimUser[0]?.active).toBe(true);
+		expect(data.session).toEqual([session]);
+	});
+
+	it("rolls back PUT replacement when revokeSessions throws", async () => {
+		const target = createBackingUser();
+		const orgASession = createScopedSession(
+			target.id,
+			"session-org-a",
+			"org-a",
+		);
+		const orgBSession = createScopedSession(
+			target.id,
+			"session-org-b",
+			"org-b",
+		);
+		const { auth, data } = createFixture({
+			users: [target],
+			sessions: [orgASession, orgBSession],
+			identity: {
+				resolveUser: () => ({
+					action: "link",
+					userId: target.id,
+					profile: "manage",
+				}),
+				async reconcileUser(state, { database }) {
+					if (!state.active) {
+						await database.update({
+							model: "user",
+							where: [{ field: "id", value: state.userId }],
+							update: { name: "Disabled In Transaction" },
+						});
+					}
+				},
+				sessionRevocation: {
+					mode: "custom",
+					async revokeSessions(state, { database }) {
+						await database.deleteMany({
+							model: "session",
+							where: [
+								{ field: "userId", value: state.userId },
+								{ field: "activeOrganizationId", value: "org-a" },
+							],
+						});
+						throw new Error("PUT revocation failed");
+					},
+				},
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "put-rollback@example.com",
+				displayName: "Before Failure",
+			},
+			headers: authorization("connection-a-token"),
+		});
+		const revisionBefore = data.scimSubject[0]?.revision;
+
+		await expect(
+			auth.api.replaceSCIMUser({
+				params: { userId: source.id },
+				body: {
+					schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+					userName: "put-rollback@example.com",
+					displayName: "After Failure",
+					active: false,
+				},
+				headers: authorization("connection-a-token"),
+			}),
+		).rejects.toThrow("SCIM session revocation failed");
+
+		expect(data.scimUser[0]).toMatchObject({
+			id: source.id,
+			active: true,
+			displayName: "Before Failure",
+		});
+		expect(data.user[0]).toMatchObject({ name: "Before Failure" });
+		expect(data.session).toEqual([orgASession, orgBSession]);
+		expect(data.scimSubject[0]?.revision).toBe(revisionBefore);
+	});
+
+	it("rolls back connection decommissioning when revokeSessions throws", async () => {
+		const target = createBackingUser();
+		const orgASession = createScopedSession(
+			target.id,
+			"session-org-a",
+			"org-a",
+		);
+		const orgBSession = createScopedSession(
+			target.id,
+			"session-org-b",
+			"org-b",
+		);
+		const { auth, data } = createFixture({
+			users: [target],
+			sessions: [orgASession, orgBSession],
+			identity: {
+				resolveUser: () => ({
+					action: "link",
+					userId: target.id,
+					profile: "manage",
+				}),
+				async reconcileUser(state, { database }) {
+					if (!state.active) {
+						await database.update({
+							model: "user",
+							where: [{ field: "id", value: state.userId }],
+							update: { name: "Disabled In Transaction" },
+						});
+					}
+				},
+				sessionRevocation: {
+					mode: "custom",
+					async revokeSessions(state, { database }) {
+						await database.deleteMany({
+							model: "session",
+							where: [
+								{ field: "userId", value: state.userId },
+								{ field: "activeOrganizationId", value: "org-a" },
+							],
+						});
+						throw new Error("Decommission revocation failed");
+					},
+				},
+			},
+		});
+		const source = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "decomm-rollback@example.com",
+				displayName: "Before Failure",
+			},
+			headers: authorization("connection-a-token"),
+		});
+		const revisionBefore = data.scimSubject[0]?.revision;
+
+		await expect(
+			auth.api.decommissionSCIMConnection({
+				body: { connectionId: CONNECTION_A.id },
+			}),
+		).rejects.toThrow("SCIM session revocation failed");
+
+		const binding = data.scimConnectionBinding[0];
+		expect(binding).toMatchObject({
+			connectionId: CONNECTION_A.id,
+			decommissionReconciledUserCount: 0,
+			decommissionBatchCount: 0,
+		});
+		expect(binding?.decommissionCursorUserId ?? null).toBeNull();
+		expect(binding?.decommissionStatus).not.toBe("complete");
+		expect(data.scimUser[0]).toMatchObject({
+			id: source.id,
+			active: true,
+			displayName: "Before Failure",
+		});
+		expect(data.user[0]).toMatchObject({ name: "Before Failure" });
+		expect(data.session).toEqual([orgASession, orgBSession]);
+		expect(data.scimSubject[0]?.revision).toBe(revisionBefore);
 	});
 });

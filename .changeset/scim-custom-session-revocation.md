@@ -1,5 +1,5 @@
 ---
-"@better-auth/scim": minor
+"@better-auth/scim": patch
 ---
 
-feat(scim): allow applications to customize session revocation on user deactivation via `identity.sessionRevocation`
+Allow applications to customize session revocation on user deactivation via `identity.sessionRevocation`
