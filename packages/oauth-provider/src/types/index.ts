@@ -403,6 +403,30 @@ export interface OAuthTokenIssueParams {
 }
 
 /**
+ * An RFC 9396 authorization details type clients may request on
+ * `client_credentials` token requests.
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc9396.html#section-6
+ */
+export interface OAuthAuthorizationDetailsType {
+	/**
+	 * Return `true` when the detail is valid and allowed by the client's policy.
+	 * Check every field, and reject unknown fields, invalid values, and missing
+	 * required fields (RFC 9396 §5, §6): the client receives
+	 * `invalid_authorization_details`.
+	 */
+	validate: (
+		detail: OAuthAuthorizationDetail,
+		input: {
+			client: SchemaClient<Scope[]>;
+			scopes: string[];
+			resources?: string[] | undefined;
+		},
+		ctx: GenericEndpointContext,
+	) => Awaitable<boolean>;
+}
+
+/**
  * An RFC 9396 authorization detail: a `type`, the common fields, and any
  * fields the type defines.
  *
@@ -2197,6 +2221,19 @@ export interface OAuthOptions<
 	 * ["authorization_code", "client_credentials", "refresh_token"]
 	 */
 	grantTypes?: GrantType[];
+	/**
+	 * RFC 9396 authorization details types clients may request on
+	 * `client_credentials` token requests with `authorization_details`, keyed by
+	 * `type` and advertised as `authorization_details_types_supported`.
+	 *
+	 * Without it, a `client_credentials` request carrying `authorization_details`
+	 * fails with `invalid_authorization_details`. Approved details are returned
+	 * in the token response and as the `authorization_details` claim of a JWT
+	 * access token, or at introspection of an opaque one.
+	 *
+	 * @see https://www.rfc-editor.org/rfc/rfc9396.html#section-6
+	 */
+	authorizationDetailsTypes?: Record<string, OAuthAuthorizationDetailsType>;
 	/**
 	 * The URL to the login page. This is used if the client requests the `login`
 	 * prompt.

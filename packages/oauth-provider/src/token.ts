@@ -18,6 +18,11 @@ import {
 	stripReservedIdTokenClaims,
 } from "./authentication-context";
 import {
+	getRegisteredDetailsTypes,
+	parseAuthorizationDetails,
+	validateAuthorizationDetails,
+} from "./authorization-details";
+import {
 	pickClaims,
 	resolveAccessTokenClaims,
 	toStoredAccessTokenClaims,
@@ -70,6 +75,7 @@ import type {
 	OAuthActorClaim,
 	OAuthAuthenticatedClient,
 	OAuthAuthenticationContext,
+	OAuthAuthorizationDetail,
 	OAuthBeforeTokenIssuanceInput,
 	OAuthClientAuthenticationRequest,
 	OAuthOptions,
@@ -2938,8 +2944,15 @@ async function handleClientCredentialsGrant(
 		authMethod,
 		confirmation,
 	} = destructureCredentials(credentials);
-	const { scope, resource }: { scope?: string; resource?: string | string[] } =
-		ctx.body;
+	const {
+		scope,
+		resource,
+		authorization_details,
+	}: {
+		scope?: string;
+		resource?: string | string[];
+		authorization_details?: string;
+	} = ctx.body;
 	const resources = toResourceList(resource);
 
 	if (!client_id) {
@@ -2995,6 +3008,30 @@ async function handleClientCredentialsGrant(
 		requestedScopes = [...clientCredentialsScopes];
 	}
 
+	let authorizationDetails: OAuthAuthorizationDetail[] | undefined;
+	if (authorization_details !== undefined) {
+		const parsedDetails = parseAuthorizationDetails(authorization_details);
+		// Resource `allowedScopes` can narrow the granted scopes after this
+		// grant reads the request, so validate details against the scopes the
+		// token will actually carry.
+		const policy = await resolveResourcePolicy(ctx, opts, {
+			resource: resources,
+			clientId: client.clientId,
+			requestedScopes,
+		});
+		const allowedTypes = getRegisteredDetailsTypes(
+			parseClientMetadata(client.metadata),
+		);
+		authorizationDetails = await validateAuthorizationDetails(parsedDetails, {
+			types: opts.authorizationDetailsTypes,
+			client,
+			scopes: policy.effectiveScopes,
+			resources,
+			ctx,
+			allowedTypes,
+		});
+	}
+
 	return createUserTokens(ctx, opts, {
 		client,
 		scopes: requestedScopes,
@@ -3003,6 +3040,7 @@ async function handleClientCredentialsGrant(
 		// A sender-constraint the client-authentication strategy proved, such as
 		// an mTLS certificate. Without one, a DPoP proof on the request binds it.
 		confirmation,
+		authorizationDetails,
 	});
 }
 

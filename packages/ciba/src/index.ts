@@ -66,7 +66,15 @@ export const ciba = (options: CibaOptions) => {
 	const configuredOrigins = new WeakMap<object, (url: string) => boolean>();
 	const isConfiguredOrigin: IsConfiguredOrigin = (ctx, url) =>
 		configuredOrigins.get(ctx.context.tables)?.(url) ?? false;
-	const extension: OAuthProviderExtension = {
+	// Keyed by the provider options object, not by auth instance tables. Two
+	// auth instances that share one oauthProvider() share those options, so they
+	// must reuse one CIBA extension; otherwise extendOAuthProvider rejects the
+	// duplicate CIBA grant. Distinct oauthProvider() instances keep separate
+	// extensions, which keeps each provider's authorization detail types apart.
+	const extensionsByProvider = new WeakMap<object, OAuthProviderExtension>();
+	const createExtension = (
+		providerAuthorizationDetailsTypes: Record<string, unknown> | undefined,
+	): OAuthProviderExtension => ({
 		name: "ciba",
 		grants: {
 			[CIBA_GRANT_TYPE]: createCibaGrantHandler(resolvedOptions),
@@ -93,7 +101,11 @@ export const ciba = (options: CibaOptions) => {
 				DETAILS_TYPES_FIELD,
 			],
 			validate: ({ client, metadata }) => {
-				validateRegisteredDetailsTypes(metadata, resolvedOptions);
+				validateRegisteredDetailsTypes(
+					metadata,
+					resolvedOptions,
+					Object.keys(providerAuthorizationDetailsTypes ?? {}),
+				);
 				if (client.grant_types?.includes(CIBA_GRANT_TYPE)) {
 					resolveCibaDelivery(metadata, resolvedOptions.deliveryModes);
 				}
@@ -114,7 +126,8 @@ export const ciba = (options: CibaOptions) => {
 					}
 				: {}),
 		}),
-	};
+	});
+
 	return {
 		id: "ciba",
 		version: PACKAGE_VERSION,
@@ -122,6 +135,13 @@ export const ciba = (options: CibaOptions) => {
 		schema: mergeSchema(structuredClone(schema), options.schema),
 		init(ctx) {
 			configuredOrigins.set(ctx.tables, (url) => ctx.isTrustedOrigin(url));
+			const providerOptions = ctx.getPlugin("oauth-provider")?.options;
+			const providerKey = providerOptions ?? ctx.tables;
+			let extension = extensionsByProvider.get(providerKey);
+			if (!extension) {
+				extension = createExtension(providerOptions?.authorizationDetailsTypes);
+				extensionsByProvider.set(providerKey, extension);
+			}
 			extendOAuthProvider(ctx, extension);
 		},
 		endpoints: {

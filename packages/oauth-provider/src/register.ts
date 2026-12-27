@@ -17,6 +17,10 @@ import {
 } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import { toExpJWT } from "better-auth/plugins";
+import {
+	DETAILS_TYPES_FIELD,
+	validateRegisteredDetailsTypes,
+} from "./authorization-details";
 import { assertValidClientJwks } from "./client-jwks";
 import { stripReservedOAuthClientMetadataExtensions } from "./client-metadata";
 import {
@@ -28,7 +32,10 @@ import {
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
-import { getIdTokenSigningAlgorithms } from "./metadata";
+import {
+	getIdTokenSigningAlgorithms,
+	oauthAuthorizationServerMetadata,
+} from "./metadata";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
@@ -454,11 +461,21 @@ function splitRegistrationRequest(
  * The top-level fields of a registration that extensions declare, which are
  * stored in the client's `metadata`.
  */
+function getRegisteredClientMetadataFields(
+	opts: OAuthOptions<Scope[]>,
+): Set<string> {
+	const fields = getExtensionClientMetadataFields(opts);
+	if (Object.keys(opts.authorizationDetailsTypes ?? {}).length > 0) {
+		fields.add(DETAILS_TYPES_FIELD);
+	}
+	return fields;
+}
+
 function pickExtensionClientMetadata(
 	input: object,
 	opts: OAuthOptions<Scope[]>,
 ): Record<string, unknown> | undefined {
-	const extensionFields = getExtensionClientMetadataFields(opts);
+	const extensionFields = getRegisteredClientMetadataFields(opts);
 	const metadata = Object.fromEntries(
 		Object.entries(input).filter(([field]) => extensionFields.has(field)),
 	);
@@ -1030,6 +1047,17 @@ export async function checkOAuthClient(
 		}
 	}
 
+	if (opts.authorizationDetailsTypes !== undefined) {
+		const supportedTypes = new Set(Object.keys(opts.authorizationDetailsTypes));
+		if (settings?.ctx) {
+			for (const type of oauthAuthorizationServerMetadata(settings.ctx, opts)
+				.authorization_details_types_supported ?? []) {
+				supportedTypes.add(type);
+			}
+		}
+		validateRegisteredDetailsTypes(client.metadata, supportedTypes);
+	}
+
 	if (!settings?.skipExtensionValidation) {
 		await validateExtensionClientMetadata(
 			opts,
@@ -1404,17 +1432,19 @@ async function persistOAuthClientRegistration(
 				});
 				if (currentClient?.enableEndSession) assertEndSessionOrigins();
 				let metadata: Record<string, unknown> | null | undefined;
-				if (hasExtensionClientMetadata(opts)) {
-					const extensionFields = getExtensionClientMetadataFields(opts);
+				const registeredFields = getRegisteredClientMetadataFields(opts);
+				if (hasExtensionClientMetadata(opts) || registeredFields.size > 0) {
 					const merged = stripReservedOAuthClientMetadataExtensions(
 						mergeDocumentExtensionMetadata(
-							extensionFields,
+							registeredFields,
 							currentClient?.metadata,
 							body.metadata,
 						),
 					);
 					await validateExtensionClientMetadata(opts, body, merged);
-					if (extensionFields.size > 0) {
+					// A validate-only extension has no fields to persist. Leave the
+					// stored metadata alone unless this refresh owns registered fields.
+					if (registeredFields.size > 0) {
 						metadata = merged && Object.keys(merged).length > 0 ? merged : null;
 					}
 				}

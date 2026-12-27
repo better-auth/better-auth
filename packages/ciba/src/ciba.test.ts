@@ -2763,3 +2763,192 @@ describe("ciba on scalar list columns", async () => {
 		expect(claims).not.toHaveProperty("amr");
 	});
 });
+
+describe("authorization_details_types shared with oauth-provider", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				clientPrivileges: () => true,
+				authorizationDetailsTypes: {
+					account: { validate: () => true },
+				},
+			}),
+			ciba({
+				resultPage: "/ciba",
+				sendNotification: () => {},
+				authorizationDetailsTypes: {
+					[PAYMENT]: { validate: () => true },
+				},
+			}),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+
+	it("lets a client register an oauth-provider authorization details type", async () => {
+		const client = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account"] },
+			},
+		});
+		expect(client.client_id).toBeTruthy();
+	});
+
+	it("lets a client register the CIBA-only type and a mixed type list", async () => {
+		const cibaOnly = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "CIBA Client",
+				grant_types: [CIBA_GRANT_TYPE],
+				metadata: { ...POLL, authorization_details_types: [PAYMENT] },
+			},
+		});
+		expect(cibaOnly.client_id).toBeTruthy();
+
+		const mixed = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "Mixed Client",
+				grant_types: ["client_credentials", CIBA_GRANT_TYPE],
+				metadata: {
+					...POLL,
+					authorization_details_types: ["account", PAYMENT],
+				},
+			},
+		});
+		expect(mixed.client_id).toBeTruthy();
+	});
+
+	it("still rejects a type neither plugin supports", async () => {
+		await expect(
+			auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					client_name: "Machine Client",
+					grant_types: ["client_credentials"],
+					metadata: { authorization_details_types: ["unknown_type"] },
+				},
+			}),
+		).rejects.toMatchObject({ body: { error: "invalid_client_metadata" } });
+	});
+});
+
+describe("shared ciba plugin across auth instances", async () => {
+	const sharedCiba = ciba({
+		resultPage: "/ciba",
+		sendNotification: () => {},
+		authorizationDetailsTypes: {
+			[PAYMENT]: { validate: () => true },
+		},
+	});
+
+	const first = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				clientPrivileges: () => true,
+				authorizationDetailsTypes: {
+					account: { validate: () => true },
+				},
+			}),
+			sharedCiba,
+		],
+	});
+	const second = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				clientPrivileges: () => true,
+			}),
+			sharedCiba,
+		],
+	});
+
+	it("keeps each instance's provider authorization detail types", async () => {
+		const { headers } = await first.signInWithTestUser();
+		const client = await first.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account"] },
+			},
+		});
+		expect(client.client_id).toBeTruthy();
+
+		const { headers: secondHeaders } = await second.signInWithTestUser();
+		await expect(
+			second.auth.api.adminCreateOAuthClient({
+				headers: secondHeaders,
+				body: {
+					client_name: "Machine Client",
+					grant_types: ["client_credentials"],
+					metadata: { authorization_details_types: ["account"] },
+				},
+			}),
+		).rejects.toMatchObject({ body: { error: "invalid_client_metadata" } });
+	});
+});
+
+describe("shared oauthProvider and ciba plugins across auth instances", async () => {
+	const sharedProvider = oauthProvider({
+		loginPage: "/login",
+		consentPage: "/consent",
+		clientPrivileges: () => true,
+		authorizationDetailsTypes: {
+			account: { validate: () => true },
+		},
+	});
+	const sharedCiba = ciba({
+		resultPage: "/ciba",
+		sendNotification: () => {},
+		authorizationDetailsTypes: {
+			[PAYMENT]: { validate: () => true },
+		},
+	});
+
+	const first = await getTestInstance({
+		baseURL,
+		plugins: [jwt({ jwt: { issuer: baseURL } }), sharedProvider, sharedCiba],
+	});
+	const second = await getTestInstance({
+		baseURL,
+		plugins: [jwt({ jwt: { issuer: baseURL } }), sharedProvider, sharedCiba],
+	});
+
+	it("starts both instances and keeps the shared provider detail types", async () => {
+		const { headers } = await first.signInWithTestUser();
+		const client = await first.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account", PAYMENT] },
+			},
+		});
+		expect(client.client_id).toBeTruthy();
+
+		const { headers: secondHeaders } = await second.signInWithTestUser();
+		const secondClient = await second.auth.api.adminCreateOAuthClient({
+			headers: secondHeaders,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account", PAYMENT] },
+			},
+		});
+		expect(secondClient.client_id).toBeTruthy();
+	});
+});
