@@ -5,7 +5,7 @@ import { wildcardMatch } from "../../utils/wildcard";
 import { PACKAGE_VERSION } from "../../version";
 import { defaultEndpoints, Providers, siteVerifyMap } from "./constants";
 import { EXTERNAL_ERROR_CODES, INTERNAL_ERROR_CODES } from "./error-codes";
-import type { CaptchaOptions } from "./types";
+import type { CaptchaOptions, GoogleRecaptchaEndpoint } from "./types";
 
 declare module "@better-auth/core" {
 	interface BetterAuthPluginRegistry<AuthOptions, Options> {
@@ -40,7 +40,8 @@ export const captcha = (options: CaptchaOptions) =>
 		$ERROR_CODES: EXTERNAL_ERROR_CODES,
 		onRequest: async (request, ctx) => {
 			try {
-				const endpoints = options.endpoints?.length
+				const endpoints: readonly GoogleRecaptchaEndpoint[] = options.endpoints
+					?.length
 					? options.endpoints
 					: defaultEndpoints;
 
@@ -48,15 +49,19 @@ export const captcha = (options: CaptchaOptions) =>
 				const basePath = ctx.options.basePath ?? "/api/auth";
 				const pathname = normalizeEndpointPath(url.pathname, basePath);
 
-				const match = endpoints.some((endpoint) =>
-					endpoint.includes("*")
-						? wildcardMatch(endpoint)(pathname)
-						: endpoint === pathname,
-				);
+				const matchedEndpoint = endpoints.find((endpoint) => {
+					const path = typeof endpoint === "string" ? endpoint : endpoint.path;
+					return path.includes("*")
+						? wildcardMatch(path)(pathname)
+						: path === pathname;
+				});
 
-				if (!match) {
+				if (!matchedEndpoint) {
 					return undefined;
 				}
+
+				const endpointOverrides =
+					typeof matchedEndpoint === "string" ? undefined : matchedEndpoint;
 
 				if (options.provider === Providers.VERCEL_BOTID) {
 					return await verifyHandlers.vercelBotId({
@@ -95,7 +100,8 @@ export const captcha = (options: CaptchaOptions) =>
 					return await verifyHandlers.cloudflareTurnstile({
 						...handlerParams,
 						logger: ctx.logger,
-						expectedAction: options.expectedAction,
+						expectedAction:
+							endpointOverrides?.expectedAction ?? options.expectedAction,
 						allowedHostnames: options.allowedHostnames,
 					});
 				}
@@ -103,8 +109,9 @@ export const captcha = (options: CaptchaOptions) =>
 				if (options.provider === Providers.GOOGLE_RECAPTCHA) {
 					return await verifyHandlers.googleRecaptcha({
 						...handlerParams,
-						minScore: options.minScore,
-						expectedAction: options.expectedAction,
+						minScore: endpointOverrides?.minScore ?? options.minScore,
+						expectedAction:
+							endpointOverrides?.expectedAction ?? options.expectedAction,
 						allowedHostnames: options.allowedHostnames,
 					});
 				}

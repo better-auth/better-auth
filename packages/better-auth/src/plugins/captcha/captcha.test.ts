@@ -1205,4 +1205,245 @@ describe("captcha", async () => {
 			expect(res.error?.status).not.toBe(403);
 		});
 	});
+
+	describe("per-endpoint overrides", () => {
+		it("enforces distinct expectedAction per endpoint for google-recaptcha", async () => {
+			const { client, testUser } = await getTestInstance({
+				plugins: [
+					captcha({
+						provider: "google-recaptcha",
+						secretKey: "xx-secret-key",
+						endpoints: [
+							{ path: "/sign-in/email", expectedAction: "login" },
+							{ path: "/sign-up/email", expectedAction: "register" },
+						],
+					}),
+				],
+			});
+
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.9,
+					action: "login",
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+
+			const signInRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(signInRes.error).toBeNull();
+
+			// Replaying a "login" token on /sign-up/email must be rejected
+			const replayRes = await client.signUp.email({
+				name: "New User",
+				email: "new@test.com",
+				password: "password123456",
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(replayRes.error?.status).toBe(403);
+
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.9,
+					action: "register",
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+
+			const signUpRes = await client.signUp.email({
+				name: "New User",
+				email: "new@test.com",
+				password: "password123456",
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(signUpRes.error).toBeNull();
+		});
+
+		it("overrides minScore per endpoint for google-recaptcha including 0", async () => {
+			const { client, testUser } = await getTestInstance({
+				plugins: [
+					captcha({
+						provider: "google-recaptcha",
+						secretKey: "xx-secret-key",
+						minScore: 0.5,
+						endpoints: [
+							"/sign-in/email",
+							{ path: "/sign-up/email", minScore: 0.7 },
+							{ path: "/request-password-reset", minScore: 0 },
+						],
+					}),
+				],
+			});
+
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.6,
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+
+			// /sign-in/email inherits top-level minScore: 0.5 -> 0.6 passes
+			const signInRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(signInRes.error).toBeNull();
+
+			// /sign-up/email requires minScore: 0.7 -> 0.6 is rejected
+			const signUpRes = await client.signUp.email({
+				name: "New User",
+				email: "score-test@test.com",
+				password: "password123456",
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(signUpRes.error?.status).toBe(403);
+
+			// /request-password-reset overrides minScore to 0 -> 0.1 passes (does not fall back to 0.5)
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.1,
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+			const resetRes = await client.requestPasswordReset({
+				email: testUser.email,
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(resetRes.error?.status).not.toBe(403);
+		});
+
+		it("enforces distinct expectedAction per endpoint for cloudflare-turnstile", async () => {
+			const log = vi.fn();
+			const { client, testUser } = await getTestInstance({
+				logger: { log },
+				plugins: [
+					captcha({
+						provider: "cloudflare-turnstile",
+						secretKey: "xx-secret-key",
+						expectedAction: "default",
+						endpoints: [
+							{ path: "/sign-in/email", expectedAction: "login" },
+							"/sign-up/email",
+						],
+					}),
+				],
+			});
+
+			mockBetterFetch.mockResolvedValue({
+				data: { success: true, action: "default", hostname: "myapp.com" },
+			});
+
+			// /sign-in/email overrides expectedAction to "login", so "default" is rejected
+			const wrongActionRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(wrongActionRes.error?.status).toBe(403);
+			expect(log).toHaveBeenCalledWith(
+				"warn",
+				"Cloudflare Turnstile verification failed",
+				expect.objectContaining({
+					reason: "action_mismatch",
+					expectedAction: "login",
+					actualAction: "default",
+				}),
+			);
+
+			// Plain string entry inherits top-level expectedAction: "default"
+			const inheritedRes = await client.signUp.email({
+				name: "New User",
+				email: "turnstile@test.com",
+				password: "password123456",
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(inheritedRes.error).toBeNull();
+		});
+
+		it("supports wildcard endpoint objects and respects first-match precedence", async () => {
+			const { auth, client, testUser } = await getTestInstance({
+				plugins: [
+					captcha({
+						provider: "google-recaptcha",
+						secretKey: "xx-secret-key",
+						endpoints: [
+							{ path: "/sign-in/email", expectedAction: "email-login" },
+							{ path: "/sign-in/*", expectedAction: "generic-login" },
+						],
+					}),
+				],
+			});
+
+			// Specific entry precedes wildcard, so "generic-login" must be rejected on /sign-in/email
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.9,
+					action: "generic-login",
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+			const rejected = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(rejected.error?.status).toBe(403);
+
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.9,
+					action: "email-login",
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+			const accepted = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				fetchOptions: { headers: { "x-captcha-response": "token" } },
+			});
+			expect(accepted.error).toBeNull();
+
+			// Wildcard object entry enforces its expectedAction on matching sibling routes
+			const wildcardRejected = await auth.handler(
+				new Request("http://localhost:3000/api/auth/sign-in/other", {
+					method: "POST",
+					headers: { "x-captcha-response": "token" },
+				}),
+			);
+			expect(wildcardRejected.status).toBe(403);
+
+			mockBetterFetch.mockResolvedValue({
+				data: {
+					success: true,
+					score: 0.9,
+					action: "generic-login",
+					hostname: "myapp.com",
+					challenge_ts: "2022-02-28T15:14:30.096Z",
+				},
+			});
+			const wildcardAccepted = await auth.handler(
+				new Request("http://localhost:3000/api/auth/sign-in/other", {
+					method: "POST",
+					headers: { "x-captcha-response": "token" },
+				}),
+			);
+			expect(wildcardAccepted.status).not.toBe(403);
+		});
+	});
 });
