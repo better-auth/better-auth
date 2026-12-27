@@ -1187,9 +1187,11 @@ export const banUser = (opts: AdminOptions) =>
 					// null (not undefined) so a permanent ban clears any expiration
 					// left over from a previous temporary ban.
 					banExpires:
-						typeof ctx.body.banExpiresIn === "number"
+						typeof ctx.body.banExpiresIn === "number" &&
+						Number.isFinite(ctx.body.banExpiresIn)
 							? getDate(ctx.body.banExpiresIn, "sec")
-							: typeof opts?.defaultBanExpiresIn === "number"
+							: typeof opts?.defaultBanExpiresIn === "number" &&
+									Number.isFinite(opts.defaultBanExpiresIn)
 								? getDate(opts.defaultBanExpiresIn, "sec")
 								: null,
 					updatedAt: new Date(),
