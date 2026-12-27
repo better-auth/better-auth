@@ -2,7 +2,6 @@ import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import type { Where } from "@better-auth/core/db/adapter";
 import { APIError } from "@better-auth/core/error";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { role } from "better-auth/plugins/access";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
@@ -13,10 +12,11 @@ import {
 	migrateDoubleStringifiedMetadata,
 	setApiKey,
 } from "../adapter";
+import { checkOwnerApiKeyPermissions } from "../owner-authorization";
 import { evaluateRateLimit } from "../rate-limit";
 import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
-import { isAPIError } from "../utils";
+import { isAPIError, parseApiKeyPermissions } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, resolveConfiguration } from ".";
 
@@ -115,19 +115,40 @@ export async function validateApiKey({
 	}
 
 	if (permissions) {
-		const apiKeyPermissions = apiKey.permissions
-			? safeJSONParse<{
-					[key: string]: string[];
-				}>(apiKey.permissions)
-			: null;
+		const apiKeyPermissions = parseApiKeyPermissions(apiKey.permissions);
 
 		if (!apiKeyPermissions) {
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
 		}
-		const r = role(apiKeyPermissions as any);
-		const result = r.authorize(permissions);
-		if (!result.success) {
-			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
+
+		if (apiKeyPermissions === "owner") {
+			if ((opts.references ?? "user") !== "user") {
+				throw APIError.from(
+					"UNAUTHORIZED",
+					ERROR_CODES.OWNER_PERMISSIONS_USER_ONLY,
+				);
+			}
+			const allowed = await checkOwnerApiKeyPermissions(
+				ctx,
+				apiKey.referenceId,
+				permissions,
+				opts,
+			);
+			if (!allowed) {
+				throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
+			}
+		} else {
+			if (
+				typeof apiKeyPermissions !== "object" ||
+				Array.isArray(apiKeyPermissions)
+			) {
+				throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
+			}
+			const r = role(apiKeyPermissions as any);
+			const result = r.authorize(permissions);
+			if (!result.success) {
+				throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
+			}
 		}
 	}
 
@@ -551,11 +572,9 @@ export function verifyApiKey({
 				);
 			}
 
-			returningApiKey.permissions = returningApiKey.permissions
-				? safeJSONParse<{
-						[key: string]: string[];
-					}>(returningApiKey.permissions)
-				: null;
+			returningApiKey.permissions = parseApiKeyPermissions(
+				returningApiKey.permissions,
+			);
 
 			return ctx.json({
 				valid: true,

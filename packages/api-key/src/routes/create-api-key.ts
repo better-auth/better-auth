@@ -2,16 +2,16 @@ import type { AuthContext, Awaitable } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { getSessionFromCtx } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import { defaultKeyHasher } from "../";
 import { setApiKey } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
+import { assertOwnerPermissionsSupported } from "../owner-authorization";
 import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
-import { getDate } from "../utils";
+import { getDate, parseApiKeyPermissions } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
 import { resolveConfiguration } from ".";
 
@@ -88,9 +88,10 @@ const createApiKeyBodySchema = z.object({
 		})
 		.optional(),
 	permissions: z
-		.record(z.string(), z.array(z.string()))
+		.union([z.literal("owner"), z.record(z.string(), z.array(z.string()))])
 		.meta({
-			description: "Permissions of the Api Key.",
+			description:
+				'Permissions of the Api Key, or "owner" to follow the owning user\'s current permissions. server-only.',
 		})
 		.optional(),
 	userId: z.coerce
@@ -445,16 +446,22 @@ export function createApiKey({
 				);
 			}
 
-			const defaultPermissions = opts.permissions?.defaultPermissions
-				? typeof opts.permissions.defaultPermissions === "function"
-					? await opts.permissions.defaultPermissions(referenceId, ctx)
-					: opts.permissions.defaultPermissions
-				: undefined;
-			const permissionsToApply = permissions
-				? JSON.stringify(permissions)
-				: defaultPermissions
-					? JSON.stringify(defaultPermissions)
+			if (permissions === "owner") {
+				assertOwnerPermissionsSupported(ctx, opts);
+			}
+
+			const defaultPermissions =
+				permissions === undefined && opts.permissions?.defaultPermissions
+					? typeof opts.permissions.defaultPermissions === "function"
+						? await opts.permissions.defaultPermissions(referenceId, ctx)
+						: opts.permissions.defaultPermissions
 					: undefined;
+			const permissionsToApply =
+				permissions !== undefined
+					? JSON.stringify(permissions)
+					: defaultPermissions
+						? JSON.stringify(defaultPermissions)
+						: undefined;
 
 			const resolvedConfigId = opts.configId ?? "default";
 
@@ -526,9 +533,7 @@ export function createApiKey({
 				...(apiKey as ApiKey),
 				key: key,
 				metadata: metadata ?? null,
-				permissions: apiKey.permissions
-					? safeJSONParse(apiKey.permissions)
-					: null,
+				permissions: parseApiKeyPermissions(apiKey.permissions),
 			});
 		},
 	);

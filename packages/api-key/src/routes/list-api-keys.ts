@@ -1,6 +1,5 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import {
@@ -11,6 +10,7 @@ import {
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
+import { parseApiKeyPermissions } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, isDefaultConfigId, resolveConfiguration } from ".";
 
@@ -373,11 +373,7 @@ export function listApiKeys({
 				return {
 					...rest,
 					metadata: parseDoubleStringifiedMetadata(apiKey.metadata),
-					permissions: rest.permissions
-						? safeJSONParse<{
-								[key: string]: string[];
-							}>(rest.permissions)
-						: null,
+					permissions: parseApiKeyPermissions(rest.permissions),
 				};
 			});
 

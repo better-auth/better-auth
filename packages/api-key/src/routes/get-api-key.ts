@@ -1,7 +1,6 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_ERROR_CODES as ERROR_CODES } from "..";
@@ -9,6 +8,7 @@ import { getApiKeyById, migrateDoubleStringifiedMetadata } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
+import { parseApiKeyPermissions } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, resolveConfiguration } from ".";
 
@@ -239,11 +239,7 @@ export function getApiKey({
 			return ctx.json({
 				...returningApiKey,
 				metadata,
-				permissions: returningApiKey.permissions
-					? safeJSONParse<{
-							[key: string]: string[];
-						}>(returningApiKey.permissions)
-					: null,
+				permissions: parseApiKeyPermissions(returningApiKey.permissions),
 			});
 		},
 	);

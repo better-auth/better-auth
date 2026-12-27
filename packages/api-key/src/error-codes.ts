@@ -44,4 +44,8 @@ export const API_KEY_ERROR_CODES = defineErrorCodes({
 		"No default api-key configuration found.",
 	ORGANIZATION_PLUGIN_REQUIRED:
 		"Organization plugin is required for organization-owned API keys. Please install and configure the organization plugin.",
+	OWNER_PERMISSIONS_USER_ONLY:
+		"Owner permissions are only supported for user-owned API keys.",
+	OWNER_PERMISSIONS_NOT_CONFIGURED:
+		"Owner permissions require the admin plugin or a custom resolveOwnerPermissions handler.",
 });

@@ -215,6 +215,23 @@ export interface ApiKeyConfigurationOptions {
 							referenceId: string,
 							ctx: GenericEndpointContext,
 					  ) => Awaitable<Statements>);
+				/**
+				 * Resolve or authorize the current permissions for the owner of a
+				 * user-owned API key created with `permissions: "owner"`.
+				 *
+				 * Return a boolean to allow/deny directly, or a `Statements` record
+				 * to evaluate against the requested permissions.
+				 *
+				 * When omitted, the `admin` plugin's access control configuration is
+				 * used automatically if installed.
+				 */
+				resolveOwnerPermissions?:
+					| ((options: {
+							userId: string;
+							permissions: Record<string, string[]>;
+							ctx: GenericEndpointContext;
+					  }) => Awaitable<boolean | Statements | null | undefined>)
+					| undefined;
 		  }
 		| undefined;
 	/**
@@ -265,6 +282,12 @@ export interface ApiKeyConfigurationOptions {
 	 */
 	references?: "user" | "organization" | undefined;
 }
+
+export type ApiKeyPermissions =
+	| {
+			[key: string]: string[];
+	  }
+	| "owner";
 
 export type ApiKey = {
 	/**
@@ -358,11 +381,7 @@ export type ApiKey = {
 	 */
 	metadata: Record<string, any> | null;
 	/**
-	 * Permissions for the API key
+	 * Permissions for the API key, or `"owner"` when the key follows its owner's current permissions
 	 */
-	permissions?:
-		| ({
-				[key: string]: string[];
-		  } | null)
-		| undefined;
+	permissions?: (ApiKeyPermissions | null) | undefined;
 };
