@@ -671,4 +671,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/Benoitded.png",
 		},
 	},
+	{
+		name: "@studid/better-auth-studid",
+		url: "https://github.com/andrwagn/better-auth-studid",
+		description:
+			"Sign in with your university. Users log in with their own university account (SAML, eduGAIN, thousands of institutions); the user record gets the institution, the roles (student, staff, faculty) and a stable anonymous ID.",
+		author: {
+			name: "Studid",
+			github: "andrwagn",
+			avatar: "https://github.com/andrwagn.png",
+		},
+	},
 ];

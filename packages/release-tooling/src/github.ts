@@ -149,10 +149,7 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 				oid: sha,
 			});
 			const nodes = response.repository.object?.authors.nodes ?? [];
-			// Bot accounts are not contributors.
-			return nodes.flatMap(({ user }) =>
-				user && !user.login.endsWith("[bot]") ? [user.login] : [],
-			);
+			return nodes.flatMap(({ user }) => (user ? [user.login] : []));
 		},
 
 		async getReleaseBody(tag) {

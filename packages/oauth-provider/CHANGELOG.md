@@ -1,5 +1,11 @@
 # @better-auth/oauth-provider
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13509](https://github.com/better-auth/better-auth/pull/13509) [`8500328`](https://github.com/better-auth/better-auth/commit/8500328138e805c6b02d3468984cb5aa30fd02eb) Thanks [@mydd7](https://github.com/mydd7)! - Add `signedQueryExpiresIn` to give users more time to finish login and consent without extending the authorization code lifetime. It defaults to `codeExpiresIn`.
+
 ## 1.7.31
 
 ### Patch Changes

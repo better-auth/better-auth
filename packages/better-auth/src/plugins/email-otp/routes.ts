@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { runWithTransaction } from "@better-auth/core/context";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { deprecate } from "@better-auth/core/utils/deprecate";
 import * as z from "zod";
@@ -448,7 +449,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 												type: "string",
 												nullable: true,
 												description:
-													"Session token if autoSignInAfterVerification is enabled, otherwise null",
+													"Session token if autoSignInAfterVerification is enabled and the email was not already verified, otherwise null",
 											},
 											user: {
 												$ref: "#/components/schemas/User",
@@ -485,6 +486,14 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				 * email
 				 */
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
+			}
+			if (user.user.emailVerified) {
+				// A leftover code must not sign in an account that is already verified.
+				return ctx.json({
+					status: true,
+					token: null,
+					user: parseUserOutput(ctx.context.options, user.user),
+				});
 			}
 			if (ctx.context.options.emailVerification?.beforeEmailVerification) {
 				await ctx.context.options.emailVerification.beforeEmailVerification(
@@ -966,23 +975,32 @@ export const resetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 			const passwordHash = await ctx.context.password.hash(ctx.body.password);
-			await resetCredentialPassword(ctx, user.user.id, passwordHash, () =>
-				atomicVerifyOTP(ctx, opts, identifier, ctx.body.otp),
+			const resetUser = await runWithTransaction(
+				ctx.context.adapter,
+				async () => {
+					await resetCredentialPassword(ctx, user.user.id, passwordHash, () =>
+						atomicVerifyOTP(ctx, opts, identifier, ctx.body.otp),
+					);
+					if (user.user.emailVerified) {
+						return user.user;
+					}
+					const updatedUser = await ctx.context.internalAdapter.updateUser(
+						user.user.id,
+						{
+							emailVerified: true,
+						},
+					);
+					return updatedUser ?? user.user;
+				},
 			);
 
 			if (ctx.context.options.emailAndPassword?.onPasswordReset) {
 				await ctx.context.options.emailAndPassword.onPasswordReset(
 					{
-						user: user.user,
+						user: resetUser,
 					},
 					ctx.request,
 				);
-			}
-
-			if (!user.user.emailVerified) {
-				await ctx.context.internalAdapter.updateUser(user.user.id, {
-					emailVerified: true,
-				});
 			}
 
 			return ctx.json({
