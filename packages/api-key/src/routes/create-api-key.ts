@@ -244,13 +244,22 @@ export function createApiKey({
 												description: "Current request count in window",
 											},
 											permissions: {
-												type: "object",
 												nullable: true,
-												additionalProperties: {
-													type: "array",
-													items: { type: "string" },
-												},
-												description: "Permissions associated with the key",
+												oneOf: [
+													{
+														type: "object",
+														additionalProperties: {
+															type: "array",
+															items: { type: "string" },
+														},
+													},
+													{
+														type: "string",
+														enum: ["owner"],
+													},
+												],
+												description:
+													'Permissions associated with the key, or "owner" when the key follows its owner\'s current permissions',
 											},
 										},
 										required: [

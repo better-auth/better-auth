@@ -66,12 +66,14 @@ export function assertOwnerPermissionsSupported(
  *
  * Rejects keys whose owner no longer exists or is currently banned.
  */
-export async function checkOwnerApiKeyPermissions(
+/**
+ * Rejects a `permissions: "owner"` key whose owner no longer exists or is
+ * currently banned. Runs even when verification does not request permissions.
+ */
+export async function assertOwnerApiKeyActive(
 	ctx: GenericEndpointContext,
 	userId: string,
-	requestedPermissions: Record<string, string[]>,
-	opts: PredefinedApiKeyOptions,
-): Promise<boolean> {
+): Promise<OwnerUserRecord> {
 	const user = (await ctx.context.internalAdapter.findUserById(
 		userId,
 	)) as OwnerUserRecord | null;
@@ -86,6 +88,23 @@ export async function checkOwnerApiKeyPermissions(
 	if (isUserBanned(user)) {
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.USER_BANNED);
 	}
+
+	return user;
+}
+
+/**
+ * Checks whether a user-owned API key's owner currently holds the requested
+ * application permissions, without requiring a user session.
+ *
+ * Rejects keys whose owner no longer exists or is currently banned.
+ */
+export async function checkOwnerApiKeyPermissions(
+	ctx: GenericEndpointContext,
+	userId: string,
+	requestedPermissions: Record<string, string[]>,
+	opts: PredefinedApiKeyOptions,
+): Promise<boolean> {
+	const user = await assertOwnerApiKeyActive(ctx, userId);
 
 	if (opts.permissions?.resolveOwnerPermissions) {
 		const resolved = await opts.permissions.resolveOwnerPermissions({

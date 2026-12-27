@@ -12,7 +12,10 @@ import {
 	migrateDoubleStringifiedMetadata,
 	setApiKey,
 } from "../adapter";
-import { checkOwnerApiKeyPermissions } from "../owner-authorization";
+import {
+	assertOwnerApiKeyActive,
+	checkOwnerApiKeyPermissions,
+} from "../owner-authorization";
 import { evaluateRateLimit } from "../rate-limit";
 import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
@@ -114,20 +117,27 @@ export async function validateApiKey({
 		}
 	}
 
-	if (permissions) {
-		const apiKeyPermissions = parseApiKeyPermissions(apiKey.permissions);
+	const apiKeyPermissions = parseApiKeyPermissions(apiKey.permissions);
 
+	// Owner-following keys must reject a missing or banned owner even when the
+	// caller omits `permissions`. The session hook validates keys this way
+	// before mocking a session, and a rejected check must not spend quota.
+	if (apiKeyPermissions === "owner") {
+		if ((opts.references ?? "user") !== "user") {
+			throw APIError.from(
+				"UNAUTHORIZED",
+				ERROR_CODES.OWNER_PERMISSIONS_USER_ONLY,
+			);
+		}
+		await assertOwnerApiKeyActive(ctx, apiKey.referenceId);
+	}
+
+	if (permissions) {
 		if (!apiKeyPermissions) {
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
 		}
 
 		if (apiKeyPermissions === "owner") {
-			if ((opts.references ?? "user") !== "user") {
-				throw APIError.from(
-					"UNAUTHORIZED",
-					ERROR_CODES.OWNER_PERMISSIONS_USER_ONLY,
-				);
-			}
 			const allowed = await checkOwnerApiKeyPermissions(
 				ctx,
 				apiKey.referenceId,

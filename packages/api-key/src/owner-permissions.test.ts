@@ -851,4 +851,145 @@ describe("API key owner permissions", () => {
 			).valid,
 		).toBe(true);
 	});
+
+	it("should reject a banned or deleted owner when verifyApiKey omits permissions, without spending quota", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				admin({
+					ac,
+					roles: {
+						viewer: viewerRole,
+						publisher: publisherRole,
+					},
+					defaultRole: "publisher",
+				}),
+				apiKey({
+					rateLimit: { enabled: false },
+				}),
+			],
+		});
+
+		const { user } = await signInWithTestUser();
+		const created = await auth.api.createApiKey({
+			body: {
+				userId: user.id,
+				permissions: "owner",
+				remaining: 2,
+			},
+		});
+
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateUser(user.id, {
+			banned: true,
+			banExpires: null,
+		});
+
+		const banned = await auth.api.verifyApiKey({
+			body: { key: created.key },
+		});
+		expect(banned.valid).toBe(false);
+		expect(banned.error?.code).toBe("USER_BANNED");
+
+		await ctx.internalAdapter.updateUser(user.id, {
+			banned: false,
+			banExpires: null,
+		});
+
+		const restored = await auth.api.verifyApiKey({
+			body: { key: created.key },
+		});
+		expect(restored.valid).toBe(true);
+		expect(restored.key?.remaining).toBe(1);
+
+		await ctx.internalAdapter.deleteUser(user.id);
+		const deleted = await auth.api.verifyApiKey({
+			body: { key: created.key },
+		});
+		expect(deleted.valid).toBe(false);
+		expect(deleted.error?.code).toBe("INVALID_USER_ID_FROM_API_KEY");
+	});
+
+	it("should not mock a session for an owner-permission key whose owner is banned or deleted", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				admin({
+					ac,
+					roles: {
+						viewer: viewerRole,
+						publisher: publisherRole,
+					},
+					defaultRole: "publisher",
+				}),
+				apiKey({
+					enableSessionForAPIKeys: true,
+					rateLimit: { enabled: false },
+				}),
+			],
+		});
+
+		const { user } = await signInWithTestUser();
+		const created = await auth.api.createApiKey({
+			body: {
+				userId: user.id,
+				permissions: "owner",
+			},
+		});
+		const keyHeaders = new Headers({ "x-api-key": created.key });
+
+		const active = await auth.api.getSession({ headers: keyHeaders });
+		expect(active?.user.id).toBe(user.id);
+
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateUser(user.id, {
+			banned: true,
+			banExpires: null,
+		});
+
+		await expect(auth.api.getSession({ headers: keyHeaders })).rejects.toThrow(
+			"User is banned",
+		);
+
+		await ctx.internalAdapter.updateUser(user.id, {
+			banned: false,
+			banExpires: null,
+		});
+		await ctx.internalAdapter.deleteUser(user.id);
+
+		await expect(
+			auth.api.getSession({ headers: keyHeaders }),
+		).rejects.toThrow();
+	});
+
+	it("should clear stored permissions when updateApiKey receives permissions: null", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				admin({
+					ac,
+					roles: { viewer: viewerRole },
+					defaultRole: "viewer",
+				}),
+				apiKey({
+					rateLimit: { enabled: false },
+				}),
+			],
+		});
+
+		const { user } = await signInWithTestUser();
+		const created = await auth.api.createApiKey({
+			body: {
+				userId: user.id,
+				permissions: "owner",
+			},
+		});
+		expect(created.permissions).toBe("owner");
+
+		const cleared = await auth.api.updateApiKey({
+			body: {
+				keyId: created.id,
+				userId: user.id,
+				permissions: null,
+			},
+		});
+		expect(cleared.permissions).toBeNull();
+	});
 });

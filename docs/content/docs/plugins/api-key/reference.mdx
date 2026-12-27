@@ -245,7 +245,7 @@ export const auth = betterAuth({
 });
 ```
 
-`permissions` <span className="opacity-70">`{ defaultPermissions?: Statements | ((referenceId: string, ctx: GenericEndpointContext) => Statements | Promise<Statements>) }`</span>
+`permissions` <span className="opacity-70">`{ defaultPermissions?: Statements | ((referenceId: string, ctx: GenericEndpointContext) => Statements | Promise<Statements>); resolveOwnerPermissions?: (options: { userId: string; permissions: Record<string, string[]>; ctx: GenericEndpointContext }) => boolean | Statements | null | undefined | Promise<boolean | Statements | null | undefined> }`</span>
 
 Permissions for the API key.
 
