@@ -1187,20 +1187,20 @@ describe("Email Verification with cookie cache", () => {
 				},
 			},
 		});
-		const first = new Headers();
-		const second = new Headers();
-		for (const headers of [first, second]) {
+		const firstBrowserHeaders = new Headers();
+		const secondBrowserHeaders = new Headers();
+		for (const headers of [firstBrowserHeaders, secondBrowserHeaders]) {
 			await client.signIn.email(
 				{ email: testUser.email, password: testUser.password },
 				{ onSuccess: cookieSetter(headers) },
 			);
 		}
 		const before = await client.getSession({
-			fetchOptions: { headers: second },
+			fetchOptions: { headers: secondBrowserHeaders },
 		});
 
 		await auth.api.sendVerificationEmail({ body: { email: testUser.email } });
-		for (const headers of [first, second]) {
+		for (const headers of [firstBrowserHeaders, secondBrowserHeaders]) {
 			const verified = await client.verifyEmail({
 				query: { token },
 				fetchOptions: { headers, onSuccess: cookieSetter(headers) },
@@ -1209,7 +1209,7 @@ describe("Email Verification with cookie cache", () => {
 		}
 
 		const after = await client.getSession({
-			fetchOptions: { headers: second },
+			fetchOptions: { headers: secondBrowserHeaders },
 		});
 		expect(after.data?.session.token).toBe(before.data?.session.token);
 		expect(after.data?.user.emailVerified).toBe(true);
