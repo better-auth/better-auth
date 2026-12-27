@@ -49,5 +49,11 @@ describe("getOAuth2Tokens", () => {
 			Date.now(),
 		);
 		expect(tokens.refreshTokenExpiresAt).toBeInstanceOf(Date);
+		expect(tokens.refreshTokenExpiresAt!.getTime()).toBeGreaterThanOrEqual(
+			before,
+		);
+		expect(tokens.refreshTokenExpiresAt!.getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
 	});
 });

@@ -60,6 +60,7 @@ describe("refreshAccessToken", () => {
 			error: null,
 		});
 
+		const before = Date.now();
 		const tokens = await refreshAccessToken({
 			refreshToken: "old-refresh-token",
 			options: { clientId: "test-client", clientSecret: "test-secret" },
@@ -68,6 +69,18 @@ describe("refreshAccessToken", () => {
 
 		expect(tokens.accessTokenExpiresAt).toBeInstanceOf(Date);
 		expect(tokens.refreshTokenExpiresAt).toBeInstanceOf(Date);
+		expect(tokens.accessTokenExpiresAt!.getTime()).toBeGreaterThanOrEqual(
+			before,
+		);
+		expect(tokens.accessTokenExpiresAt!.getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
+		expect(tokens.refreshTokenExpiresAt!.getTime()).toBeGreaterThanOrEqual(
+			before,
+		);
+		expect(tokens.refreshTokenExpiresAt!.getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
 	});
 
 	/**

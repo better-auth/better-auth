@@ -54,8 +54,15 @@ describe("clientCredentialsToken", () => {
 			error: null,
 		});
 
+		const before = Date.now();
 		const tokens = await clientCredentialsToken(request);
 
 		expect(tokens.accessTokenExpiresAt).toBeInstanceOf(Date);
+		expect(tokens.accessTokenExpiresAt!.getTime()).toBeGreaterThanOrEqual(
+			before,
+		);
+		expect(tokens.accessTokenExpiresAt!.getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
 	});
 });
