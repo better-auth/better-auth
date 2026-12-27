@@ -1206,6 +1206,9 @@ describe("captcha", async () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12960
+	 */
 	describe("per-endpoint overrides", () => {
 		it("enforces distinct expectedAction per endpoint for google-recaptcha", async () => {
 			const { client, testUser } = await getTestInstance({
