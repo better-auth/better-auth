@@ -16,6 +16,7 @@ import {
 	createChangesetFallback,
 	rewriteChangesetDescription,
 } from "./rewrite.ts";
+import { isChangesetFile } from "./verify.ts";
 
 const CUBIC_OPEN = "<!-- This is an auto-generated description by cubic. -->";
 const CUBIC_CLOSE = "<!-- End of auto-generated description by cubic. -->";
@@ -74,12 +75,7 @@ export async function recommendChangeset(
 	// Auto-generated changesets (pr-{N}.md) can be safely regenerated.
 	// Only manually-created changesets (different filename) block re-generation.
 	const autoChangesetPath = `.changeset/pr-${prNumber}.md`;
-	const changesetFiles = pr.changedFiles.filter(
-		(f) =>
-			f.startsWith(".changeset/") &&
-			f.endsWith(".md") &&
-			!f.endsWith("README.md"),
-	);
+	const changesetFiles = pr.addedFiles.filter(isChangesetFile);
 	const hasAutoChangeset = changesetFiles.includes(autoChangesetPath);
 	const hasManualChangeset = changesetFiles.some(
 		(f) => f !== autoChangesetPath,

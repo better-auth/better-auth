@@ -496,11 +496,7 @@ describe("SCIM connection provisioning", () => {
 			headers: authorization,
 		});
 		const expectedSecondPageId = [...data.scimUser].sort((left, right) =>
-			left.orderKey < right.orderKey
-				? -1
-				: left.orderKey > right.orderKey
-					? 1
-					: 0,
+			left.orderKey.localeCompare(right.orderKey),
 		)[1]?.id;
 
 		expect(existingMatch).toMatchObject({

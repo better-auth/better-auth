@@ -2,8 +2,6 @@ import type { CookieCachePayload } from "@better-auth/core";
 import { sessionSchema, userSchema } from "@better-auth/core/db";
 import { logger } from "@better-auth/core/env";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import { base64Url } from "@better-auth/utils/base64";
-import { binary } from "@better-auth/utils/binary";
 import * as z from "zod";
 
 const cookieCachePayloadSchema: z.ZodType<CookieCachePayload> = z.looseObject({
@@ -16,8 +14,7 @@ const cookieCachePayloadSchema: z.ZodType<CookieCachePayload> = z.looseObject({
 const compactCookieCacheSchema = z.object({
 	session: z.record(z.string(), z.unknown()),
 	expiresAt: z.number(),
-	// Always written as base64url without padding; some other characters make the HMAC check throw.
-	signature: z.string().regex(/^[A-Za-z0-9_-]+$/),
+	signature: z.string(),
 });
 
 export function parseCookieCachePayload(
@@ -41,29 +38,7 @@ export function parseCookieCachePayload(
 	return null;
 }
 
-/**
- * Decode a compact cookie cache value (base64url-encoded JSON). A value that
- * does not decode, or whose payload is not the compact shape, returns `null`,
- * so a mangled cookie is treated like any other invalid cache value.
- */
-export function decodeCompactCookieCache(value: string) {
-	let text: string;
-	try {
-		text = binary.decode(base64Url.decode(value));
-	} catch {
-		return null;
-	}
-	const result = compactCookieCacheSchema.safeParse(safeJSONParse(text));
-	if (!result.success) {
-		return null;
-	}
-	const parsed = result.data;
-	// The signature covers the payload as serialized after parsing, so only
-	// text that serializes back unchanged carries the values that were signed.
-	const serialized = JSON.stringify({
-		session: parsed.session,
-		expiresAt: parsed.expiresAt,
-		signature: parsed.signature,
-	});
-	return serialized === text ? parsed : null;
+export function parseCompactCookieCache(value: unknown) {
+	const result = compactCookieCacheSchema.safeParse(value);
+	return result.success ? result.data : null;
 }

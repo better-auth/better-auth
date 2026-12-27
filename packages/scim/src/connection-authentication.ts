@@ -21,8 +21,8 @@ import type { SCIMConnectionBinding } from "./persistence";
 import { createSCIMError } from "./scim-error";
 
 export type SCIMConnectionMiddleware = ReturnType<
-	typeof createSCIMConnectionAuthenticator
->["middleware"];
+	typeof createSCIMConnectionMiddleware
+>;
 
 const SCIM_SCOPES = [
 	"scim.users.read",
@@ -170,27 +170,8 @@ async function bindSCIMConnection(
 	);
 }
 
-export interface SCIMAuthenticatedConnection {
-	scimConnection: SCIMConnection;
-	scimPrincipal: SCIMPrincipal;
-}
-
-export interface SCIMAuthenticationRequestContext {
-	path: string;
-	method: string;
-	headers?: Headers | undefined;
-	setHeader?: (key: string, value: string) => void;
-	context: {
-		adapter: DBAdapter;
-	};
-}
-
-/**
- * Resolves one immutable SCIM connection from a bearer credential and caches
- * the verified result per request context so `hooks.before` authentication is
- * reused by endpoint middleware without re-running token verification.
- */
-export function createSCIMConnectionAuthenticator(options: SCIMOptions) {
+/** Resolves one immutable SCIM connection from a bearer credential. */
+export function createSCIMConnectionMiddleware(options: SCIMOptions) {
 	const configuredConnections = new Map(
 		options.connections.map((connection) => [
 			connection.id,
@@ -203,22 +184,12 @@ export function createSCIMConnectionAuthenticator(options: SCIMOptions) {
 	const managedConnectionOptions = options.managedConnections
 		? resolveManagedConnectionOptions(options.managedConnections)
 		: undefined;
-	const verifiedByContext = new WeakMap<object, SCIMAuthenticatedConnection>();
-
-	async function authenticate(
-		ctx: SCIMAuthenticationRequestContext,
-	): Promise<SCIMAuthenticatedConnection> {
-		const cached = verifiedByContext.get(ctx.context);
-		if (cached) return cached;
-
+	return createAuthMiddleware(async (ctx) => {
 		const authorization = ctx.headers?.get("authorization");
 		const bearerToken = authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
 		const rejectAuthentication = (detail: string): never => {
-			ctx.setHeader?.("www-authenticate", 'Bearer realm="SCIM"');
-			throw createSCIMError("UNAUTHORIZED", {
-				detail,
-				headers: { "www-authenticate": 'Bearer realm="SCIM"' },
-			});
+			ctx.setHeader("www-authenticate", 'Bearer realm="SCIM"');
+			throw createSCIMError("UNAUTHORIZED", { detail });
 		};
 
 		if (!bearerToken) {
@@ -295,14 +266,6 @@ export function createSCIMConnectionAuthenticator(options: SCIMOptions) {
 			return rejectAuthentication("SCIM connection is decommissioned");
 		}
 
-		const authenticated: SCIMAuthenticatedConnection = {
-			scimConnection: connection,
-			scimPrincipal: principal,
-		};
-		verifiedByContext.set(ctx.context, authenticated);
-		return authenticated;
-	}
-
-	const middleware = createAuthMiddleware(async (ctx) => authenticate(ctx));
-	return { authenticate, middleware };
+		return { scimConnection: connection, scimPrincipal: principal };
+	});
 }

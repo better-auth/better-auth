@@ -15,6 +15,7 @@ concurrency:
       github.event.issue.number || github.run_id
     }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   acknowledge:
@@ -33,6 +34,11 @@ jobs:
       reaction_id: ${{ steps.reaction.outputs.reaction_id }}
       token_source: ${{ steps.reaction.outputs.token_source }}
     steps:
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          users: ${{ github.event.comment.user.login }}
+
       - name: Generate scoped App token
         id: app-token
         continue-on-error: true
@@ -90,27 +96,22 @@ jobs:
       pr_number: ${{ steps.command.outputs.pr_number }}
       version: ${{ steps.candidate.outputs.version }}
     steps:
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          users: ${{ github.event.comment.user.login }}
+
       - name: Authorize command and resolve PR
         id: command
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMENT_BODY: ${{ github.event.comment.body }}
-          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
           if ! printf '%s' "$COMMENT_BODY" | grep -qE '^/release-notes[[:space:]]*$'; then
             echo "::error::The supported command is /release-notes"
             exit 1
           fi
-
-          PERMISSION=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENT_AUTHOR}/permission" --jq '.permission')
-          case "$PERMISSION" in
-            admin|maintain|write) ;;
-            *)
-              echo "::error::${COMMENT_AUTHOR} does not have permission to generate release notes"
-              exit 1
-              ;;
-          esac
 
           PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
           HEAD_REPO=$(echo "$PR" | jq -r '.head.repo.full_name')
@@ -165,7 +166,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
           cache: pnpm
@@ -334,6 +335,11 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          users: ${{ github.event.comment.user.login }}
+
       - name: Generate scoped App token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -488,6 +494,11 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          users: ${{ github.event.comment.user.login }}
+
       - name: Generate scoped App token
         id: app-token
         continue-on-error: true

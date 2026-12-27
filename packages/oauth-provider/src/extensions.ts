@@ -259,10 +259,12 @@ export function getClientDiscoveries(
  *
  * @example
  * ```ts
+ * const extension = {
+ *   grants: { "urn:example:grant": async ({ provider }) => provider.issueTokens(...) },
+ * } satisfies OAuthProviderExtension;
+ *
  * init(ctx) {
- *   extendOAuthProvider(ctx, {
- *     grants: { "urn:example:grant": async ({ provider }) => provider.issueTokens(...) },
- *   });
+ *   extendOAuthProvider(ctx, extension);
  * }
  * ```
  */

@@ -14,9 +14,7 @@ import {
 	parseUserOutput,
 	revokeUnprovenAccountAccess,
 } from "../../db";
-import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { isAPIError } from "../../utils/is-api-error";
-import { trimTrailingSlashes } from "../../utils/url";
 import { PACKAGE_VERSION } from "../../version";
 import { defaultKeyHasher } from "./utils";
 
@@ -259,7 +257,6 @@ export const magicLink = (options: MagicLinkOptions) => {
 					},
 				},
 				async (ctx) => {
-					assertCredentialLinkAuthority(ctx.context);
 					const { email, metadata } = ctx.body;
 
 					const verificationToken = opts?.generateToken
@@ -285,10 +282,9 @@ export const magicLink = (options: MagicLinkOptions) => {
 						);
 					}
 					const realBaseURL = new URL(ctx.context.baseURL);
-					const pathname = trimTrailingSlashes(realBaseURL.pathname);
-					const basePath = pathname
-						? ""
-						: trimTrailingSlashes(ctx.context.options.basePath || "");
+					const pathname =
+						realBaseURL.pathname === "/" ? "" : realBaseURL.pathname;
+					const basePath = pathname ? "" : ctx.context.options.basePath || "";
 					const url = new URL(
 						`${pathname}${basePath}/magic-link/verify`,
 						realBaseURL.origin,

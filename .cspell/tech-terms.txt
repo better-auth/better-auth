@@ -86,4 +86,4 @@ vbscript
 unvalidated
 describedby
 trixie
-FIPS
+ltrimstr

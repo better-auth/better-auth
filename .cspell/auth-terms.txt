@@ -1,5 +1,4 @@
 totp
-hotp
 otps
 pkce
 unban
@@ -43,5 +42,3 @@ jkt
 reissuance
 TOCTOU
 SSOOIDC
-cnsa
-eddsa

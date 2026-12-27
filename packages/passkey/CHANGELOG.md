@@ -1,5 +1,9 @@
 # @better-auth/passkey
 
+## 1.7.32
+
+## 1.7.31
+
 ## 1.7.30
 
 ### Patch Changes

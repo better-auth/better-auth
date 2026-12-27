@@ -3,19 +3,17 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api";
+import { isSessionOutsideStore } from "../../api/state/session-source";
 import { setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserInput } from "../../db";
 import { parseUserOutput } from "../../db/schema";
-import { createOrFindVerification } from "../../db/verification";
+import {
+	createOrFindVerification,
+	restoreVerification,
+} from "../../db/verification";
 import { HIDE_METADATA } from "../../utils";
 import { getDate } from "../../utils/date";
-import {
-	encodeOTP,
-	matchesStoredOTP,
-	revealStoredOTP,
-	splitAtLastColon,
-} from "../../utils/otp-storage";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -560,9 +558,12 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 				// in the store must not pass on its cookie cache alone. A session
 				// built from an API key has no store row; the key is verified on
 				// every request instead.
-				const session = await getAuthoritativeSessionFromCtx(ctx, {
-					allowOutsideStore: true,
-				});
+				const requestSession = ctx.context.session;
+				const session =
+					requestSession &&
+					(await isSessionOutsideStore(requestSession.session.token))
+						? requestSession
+						: await getAuthoritativeSessionFromCtx(ctx);
 				if (!session) {
 					throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.USER_NOT_FOUND);
 				}
@@ -924,15 +925,15 @@ export const resetPasswordPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 	);
 
 /**
- * Verifies a phone-number OTP, counting the attempt before the code is
- * compared.
+ * Atomically verifies a phone-number OTP against a stored verification value.
  *
- * A matching code is consumed, so the same code can never satisfy two
- * simultaneous verifications. A wrong code leaves it stored with the attempt
- * counted. Once every attempt is used, every later attempt is refused until
- * a new code is sent. With
- * `"restore"`, a matching code stays stored with its attempt returned, so a
- * follow-up call can spend it.
+ * Consuming the row is the race gate: the first concurrent caller wins the
+ * row, every racer behind it gets `null` and is rejected, so the same code can
+ * never satisfy two simultaneous verifications. On a wrong code that is still
+ * within the attempt budget, the row is recreated with the same value, expiry
+ * and creation time and an incremented attempt counter. Once the budget is
+ * exhausted the row is not recreated. With `"restore"`, a correct code is
+ * written back unchanged so a follow-up call can spend it.
  */
 async function verifyPhoneNumberOTP(
 	ctx: GenericEndpointContext,
@@ -941,36 +942,55 @@ async function verifyPhoneNumberOTP(
 	providedCode: string,
 	successDisposition: "consume" | "restore" = "consume",
 ): Promise<void> {
-	const result = await ctx.context.internalAdapter.verifyVerificationValue(
-		identifier,
-		{
-			allowedAttempts: opts?.allowedAttempts ?? 3,
-			matches: (storedCode) =>
-				matchesStoredOTP(ctx, opts.storeOTP, storedCode, providedCode),
-			keep: successDisposition === "restore",
-		},
-	);
-	switch (result.status) {
-		case "verified":
-			return;
-		case "missing":
-			throw APIError.from(
-				"BAD_REQUEST",
-				PHONE_NUMBER_ERROR_CODES.OTP_NOT_FOUND,
-			);
-		case "expired":
-			throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_EXPIRED);
-		case "exhausted":
-			throw APIError.from(
-				"FORBIDDEN",
-				PHONE_NUMBER_ERROR_CODES.TOO_MANY_ATTEMPTS,
-			);
-		case "vetoed":
-			throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
-				message: "Unable to complete OTP verification",
-			});
-		default:
-			throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
+	const existing =
+		await ctx.context.internalAdapter.findVerificationValue(identifier);
+	if (!existing) {
+		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_NOT_FOUND);
+	}
+	// Do not delete here: a code issued after this read would go with it.
+	if (existing.expiresAt < new Date()) {
+		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_EXPIRED);
+	}
+
+	const allowedAttempts = opts?.allowedAttempts ?? 3;
+	const consumed =
+		await ctx.context.internalAdapter.consumeVerificationValue(identifier);
+	if (!consumed) {
+		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
+	}
+
+	const [otpValue, rawAttempts] = consumed.value.split(":");
+	const attempts = parseVerificationAttempts(rawAttempts);
+	if (attempts >= allowedAttempts) {
+		throw APIError.from(
+			"FORBIDDEN",
+			PHONE_NUMBER_ERROR_CODES.TOO_MANY_ATTEMPTS,
+		);
+	}
+	// A code issued while this one was being checked replaces it, so the
+	// write-back yields to it instead of reviving the old code.
+	const writeBack = (value: string) =>
+		restoreVerification(ctx, {
+			value,
+			identifier,
+			expiresAt: consumed.expiresAt,
+			createdAt: consumed.createdAt,
+		});
+	if (otpValue !== providedCode) {
+		await writeBack(`${otpValue}:${attempts + 1}`);
+		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
+	}
+	if (successDisposition === "consume") return;
+
+	const restored = await writeBack(consumed.value);
+	// A verification.create.before hook can veto the restore by returning false.
+	if (!restored) {
+		throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+			message: "Unable to complete OTP verification",
+		});
+	}
+	if (restored.value !== consumed.value) {
+		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
 }
 
@@ -981,7 +1001,7 @@ async function issuePhoneNumberOTP(
 ) {
 	const code = generateOTP(opts.otpLength);
 	const verification = {
-		value: `${await encodeOTP(ctx, opts.storeOTP, code)}:0`,
+		value: `${code}:0`,
 		identifier,
 		expiresAt: getDate(opts.expiresIn, "sec"),
 	};
@@ -991,17 +1011,11 @@ async function issuePhoneNumberOTP(
 	if (!stored) return null;
 	if (stored.value === verification.value) return code;
 
-	// A concurrent send stored its code first. Send that code again when it can
-	// be recovered; a hashed code cannot, so this send replaces it.
-	const [storedCode, attempts] = splitAtLastColon(stored.value);
+	const [storedCode, attempts] = stored.value.split(":");
 	const reusable =
 		stored.expiresAt >= new Date() &&
 		parseVerificationAttempts(attempts) < (opts.allowedAttempts ?? 3);
-	const reusedCode =
-		reusable && storedCode
-			? await revealStoredOTP(ctx, opts.storeOTP, storedCode)
-			: null;
-	if (reusedCode) return reusedCode;
+	if (reusable && storedCode) return storedCode;
 	const replaced =
 		await ctx.context.internalAdapter.updateVerificationByIdentifier(
 			identifier,

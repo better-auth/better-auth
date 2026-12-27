@@ -180,38 +180,23 @@ describe("cloudflare.getUserInfo", () => {
 		).toBe("cloudflare-user-1");
 	});
 
-	it.each([
-		{ label: "omits both names", first_name: undefined, last_name: undefined },
-		{ label: "returns null names", first_name: null, last_name: null },
-		{
-			label: "returns whitespace-only names",
-			first_name: "  ",
-			last_name: "\t",
-		},
-	])(
-		"leaves name empty when Cloudflare $label",
-		async ({ first_name, last_name }) => {
-			mockedBetterFetch.mockResolvedValueOnce(
-				userResponse({
-					id: "cloudflare-user-2",
-					email: "nameless@example.com",
-					first_name,
-					last_name,
-				}),
-			);
+	it("uses the email as the display name when Cloudflare omits both names", async () => {
+		mockedBetterFetch.mockResolvedValueOnce(
+			userResponse({
+				id: "cloudflare-user-2",
+				email: "nameless@example.com",
+			}),
+		);
 
-			const provider = cloudflare({
-				clientId: "cloudflare-client",
-				clientSecret: "cloudflare-secret",
-			});
+		const provider = cloudflare({
+			clientId: "cloudflare-client",
+			clientSecret: "cloudflare-secret",
+		});
 
-			const result = await provider.getUserInfo({
-				accessToken: "access-token",
-			});
+		const result = await provider.getUserInfo({ accessToken: "access-token" });
 
-			expect(result?.user.name).toBe("");
-		},
-	);
+		expect(result?.user.name).toBe("nameless@example.com");
+	});
 
 	it.each([
 		{

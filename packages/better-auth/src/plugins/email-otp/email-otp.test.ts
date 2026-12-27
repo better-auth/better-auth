@@ -14,6 +14,7 @@ import { splitAtLastColon } from "./utils";
 describe("email-otp", async () => {
 	const otpFn = vi.fn();
 	const generateOTPFn = vi.fn(() => "123456");
+	const afterEmailVerification = vi.fn();
 	let otp = "";
 	const { client, testUser, auth } = await getTestInstance(
 		{
@@ -30,6 +31,7 @@ describe("email-otp", async () => {
 			],
 			emailVerification: {
 				autoSignInAfterVerification: true,
+				afterEmailVerification,
 			},
 		},
 		{
@@ -408,6 +410,77 @@ describe("email-otp", async () => {
 	});
 
 	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11974
+	 */
+	describe("when a step after the password write fails", () => {
+		async function setup(onPasswordReset?: () => Promise<void>) {
+			const instance = await getTestInstance(
+				{
+					plugins: [
+						emailOTP({
+							async sendVerificationOTP({ otp: _otp }) {
+								otp = _otp;
+							},
+						}),
+					],
+					emailAndPassword: { enabled: true, onPasswordReset },
+				},
+				{ clientOptions: { plugins: [emailOTPClient()] } },
+			);
+			const ctx = await instance.auth.$context;
+			const findUser = () =>
+				ctx.internalAdapter.findUserByEmail(instance.testUser.email);
+			expect((await findUser())?.user.emailVerified).toBe(false);
+			await instance.client.emailOtp.sendVerificationOtp({
+				email: instance.testUser.email,
+				type: "forget-password",
+			});
+			const resetWith = (password: string) =>
+				instance.client.emailOtp.resetPassword({
+					email: instance.testUser.email,
+					otp,
+					password,
+				});
+			const signInWith = (password: string) =>
+				instance.client.signIn.email({
+					email: instance.testUser.email,
+					password,
+				});
+			const oldPassword = instance.testUser.password;
+			return { ctx, findUser, resetWith, signInWith, oldPassword };
+		}
+
+		it("still marks the email verified when onPasswordReset throws", async () => {
+			const onPasswordReset = vi.fn(async () => {
+				throw new Error("hook failed");
+			});
+			const { findUser, resetWith, signInWith } = await setup(onPasswordReset);
+
+			expect((await resetWith("new-password")).error?.status).toBe(500);
+			expect(onPasswordReset).toHaveBeenCalledWith(
+				{ user: expect.objectContaining({ emailVerified: true }) },
+				expect.anything(),
+			);
+			expect((await findUser())?.user.emailVerified).toBe(true);
+			expect((await signInWith("new-password")).data).not.toBeNull();
+		});
+
+		it("keeps the old password and the OTP when marking the email verified fails", async () => {
+			const { ctx, findUser, resetWith, signInWith, oldPassword } =
+				await setup();
+			vi.spyOn(ctx.internalAdapter, "updateUser").mockRejectedValueOnce(
+				new Error("database unavailable"),
+			);
+
+			expect((await resetWith("new-password")).error?.status).toBe(500);
+			expect((await signInWith("new-password")).error?.status).toBe(401);
+			expect((await signInWith(oldPassword)).data).not.toBeNull();
+			expect((await resetWith("new-password")).data?.success).toBe(true);
+			expect((await findUser())?.user.emailVerified).toBe(true);
+		});
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10632
 	 */
 	it("leaves the OTP usable when the new password is rejected", async () => {
@@ -564,14 +637,18 @@ describe("email-otp", async () => {
 	});
 
 	it("should not fail on time elapsed", async () => {
+		const email = "elapsed-otp@test.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "elapsed-otp" },
+		});
 		await client.emailOtp.sendVerificationOtp({
-			email: testUser.email,
+			email,
 			type: "email-verification",
 		});
 		vi.useFakeTimers();
 		await vi.advanceTimersByTimeAsync(1000 * 60 * 4);
 		const res = await client.emailOtp.verifyEmail({
-			email: testUser.email,
+			email,
 			otp,
 		});
 		const session = await client.getSession({
@@ -583,6 +660,38 @@ describe("email-otp", async () => {
 		});
 		expect(res.data?.status).toBe(true);
 		expect(session.data?.user.emailVerified).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11398
+	 */
+	it("should not sign in a verified account with a leftover verification code", async () => {
+		const email = "leftover-otp@test.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "leftover-otp" },
+		});
+		await client.emailOtp.sendVerificationOtp({
+			email,
+			type: "email-verification",
+		});
+		const leftoverOtp = otp;
+
+		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+		const signedIn = await client.signIn.emailOtp({ email, otp });
+		expect(signedIn.data?.user.emailVerified).toBe(true);
+
+		const { internalAdapter } = await auth.$context;
+		const userId = signedIn.data!.user.id;
+		const sessions = await internalAdapter.listSessions(userId);
+		afterEmailVerification.mockClear();
+
+		const res = await client.emailOtp.verifyEmail({ email, otp: leftoverOtp });
+
+		expect(res.data).toMatchObject({ status: true, token: null });
+		expect(await internalAdapter.listSessions(userId)).toHaveLength(
+			sessions.length,
+		);
+		expect(afterEmailVerification).not.toHaveBeenCalled();
 	});
 
 	it("should create verification otp on server", async () => {
@@ -2050,26 +2159,6 @@ describe("custom storeOTP", async () => {
 			expect(res.data?.user.email).toBe(userEmail1);
 			expect(res.data?.token).toBeDefined();
 		});
-
-		it("rejects a code stored before switching to encrypted storage as invalid", async () => {
-			const { get } = getTheSentOTP();
-			const email = `${crypto.randomUUID()}@email.com`;
-			const identifier = `sign-in-otp-${email}`;
-			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-			const otp = await get();
-			// A code written while `storeOTP` was still "plain".
-			await authCtx.internalAdapter.updateVerificationByIdentifier(identifier, {
-				value: `${otp}:0`,
-			});
-
-			const res = await client.signIn.emailOtp({ email, otp });
-
-			expect(res.error?.status).toBe(400);
-			expect(res.error?.code).toBe("INVALID_OTP");
-			const row =
-				await authCtx.internalAdapter.findVerificationValue(identifier);
-			expect(row?.value).toBe(`${otp}:1`);
-		});
 	});
 
 	describe("custom encryptor", async () => {
@@ -2568,8 +2657,9 @@ describe("race condition protection", async () => {
 
 	it("should delete OTP after successful email verification", async () => {
 		const email = "race-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-verify" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
@@ -2642,8 +2732,9 @@ describe("race condition protection", async () => {
 
 	it("should allow exactly one success when the same email-verification OTP is verified concurrently", async () => {
 		const email = "race-concurrent-verify@domain.com";
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		await client.signIn.emailOtp({ email, otp });
+		await auth.api.signUpEmail({
+			body: { email, password: "password", name: "race-concurrent" },
+		});
 
 		await client.emailOtp.sendVerificationOtp({
 			email,
@@ -2687,7 +2778,7 @@ describe("race condition protection", async () => {
 		expect(replay.error?.code).toBe("INVALID_OTP");
 	});
 
-	it("should keep the OTP locked out after the attempt budget is exhausted", async () => {
+	it("should lock out after the attempt budget is exhausted and not recreate the OTP", async () => {
 		const email = "race-lockout@domain.com";
 		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
 		const validOtp = otp;
@@ -2704,13 +2795,13 @@ describe("race condition protection", async () => {
 			await authCtx.internalAdapter.findVerificationValue(
 				`sign-in-otp-${email}`,
 			);
-		expect(verificationValue?.value).toBe(`${validOtp}:3`);
+		expect(verificationValue).toBeNull();
 
 		const afterLockout = await client.signIn.emailOtp({
 			email,
 			otp: validOtp,
 		});
-		expect(afterLockout.error?.code).toBe("TOO_MANY_ATTEMPTS");
+		expect(afterLockout.error?.code).toBe("INVALID_OTP");
 	});
 });
 
@@ -3311,24 +3402,24 @@ describe("email-otp verification rows", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10437
 	 */
-	it("accepts the newest code sent while a check returns its attempt", async () => {
+	it("accepts the newest code sent while a checked code is written back", async () => {
 		const codes = ["111111", "222222"];
-		let sendDuringReturn = false;
+		let sendDuringRestore = false;
 		const body = { email: "", type: "sign-in" as const };
 		const { auth, client, testUser } = await getTestInstance(
 			{
 				databaseHooks: {
 					verification: {
-						update: {
-							// Runs after the check matched, before its attempt is returned.
+						create: {
+							// Runs after the check found no replacement.
 							async before(verification) {
 								if (
-									!sendDuringReturn ||
+									!sendDuringRestore ||
 									verification.value !== "stored-111111:0"
 								) {
 									return;
 								}
-								sendDuringReturn = false;
+								sendDuringRestore = false;
 								vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
 								await auth.api.sendVerificationOTP({ body });
 							},
@@ -3354,7 +3445,7 @@ describe("email-otp verification rows", () => {
 		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 		await auth.api.sendVerificationOTP({ body });
 
-		sendDuringReturn = true;
+		sendDuringRestore = true;
 		vi.setSystemTime(new Date("2026-01-01T00:00:01.000Z"));
 		const check = await client.emailOtp.checkVerificationOtp({
 			...body,
@@ -3384,6 +3475,18 @@ describe("email-otp verification rows", () => {
 		const body = { email: "", type: "sign-in" as const };
 		const { auth, client, testUser } = await getTestInstance(
 			{
+				databaseHooks: {
+					verification: {
+						delete: {
+							// Runs when the check's lookup drops the expired code.
+							async after() {
+								if (!sendDuringCheck) return;
+								sendDuringCheck = false;
+								await auth.api.sendVerificationOTP({ body });
+							},
+						},
+					},
+				},
 				plugins: [
 					emailOTP({
 						generateOTP: () => codes.shift(),
@@ -3394,17 +3497,6 @@ describe("email-otp verification rows", () => {
 			{ clientOptions: { plugins: [emailOTPClient()] } },
 		);
 		body.email = testUser.email;
-		const { adapter } = await auth.$context;
-		const findMany = adapter.findMany;
-		// Sends once the check has read the expired code.
-		vi.spyOn(adapter, "findMany").mockImplementation(async (query) => {
-			const rows = await findMany(query);
-			if (sendDuringCheck && query.model === "verification") {
-				sendDuringCheck = false;
-				await auth.api.sendVerificationOTP({ body });
-			}
-			return rows;
-		});
 		vi.useFakeTimers({ toFake: ["Date"] });
 		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 		await auth.api.sendVerificationOTP({ body });
@@ -3417,7 +3509,7 @@ describe("email-otp verification rows", () => {
 		});
 
 		expect(codes).toHaveLength(0);
-		expect(stale.error?.code).toBe("INVALID_OTP");
+		expect(stale.error?.code).toBe("OTP_EXPIRED");
 		const latest = await client.signIn.emailOtp({
 			email: body.email,
 			otp: "222222",
@@ -3644,7 +3736,6 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		const delivered: string[] = [];
 		const codes = ["111111", "222222"];
 		let sendDuringCreate: (() => Promise<unknown>) | undefined;
-		let vetoUpdates = true;
 		const { auth, testUser } = await getTestInstance({
 			databaseHooks: {
 				verification: {
@@ -3658,7 +3749,7 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 					},
 					update: {
 						async before() {
-							return vetoUpdates ? false : undefined;
+							return false;
 						},
 					},
 				},
@@ -3681,7 +3772,6 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		expect(res.status).toBe(500);
 		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
 		expect(delivered).toEqual(["222222"]);
-		vetoUpdates = false;
 		const stored = await auth.api.checkVerificationOTP({
 			body: { ...body, otp: "222222" },
 			asResponse: true,
@@ -3784,272 +3874,5 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		expect(taken.status).toBe(200);
 		expect(await free.json()).toEqual(await taken.json());
 		expect(sendVerificationOTP).not.toHaveBeenCalled();
-	});
-
-	it("returns identical pre-proof error-code sequences for existing and missing emails", async () => {
-		const sendVerificationOTP = vi.fn(async () => {});
-		const {
-			client: scopedClient,
-			auth,
-			testUser: existingUser,
-		} = await getTestInstance(
-			{
-				plugins: [
-					emailOTP({
-						sendVerificationOTP,
-						disableSignUp: true,
-						allowedAttempts: 2,
-					}),
-				],
-			},
-			{
-				clientOptions: {
-					plugins: [emailOTPClient()],
-				},
-			},
-		);
-
-		const missingEmail = "missing-attempts@example.com";
-		await scopedClient.emailOtp.sendVerificationOtp({
-			email: existingUser.email,
-			type: "sign-in",
-		});
-		await scopedClient.emailOtp.sendVerificationOtp({
-			email: missingEmail,
-			type: "sign-in",
-		});
-
-		// Server-only lookup must never expose a dummy code for a missing user.
-		const dummyLookup = await auth.api.getVerificationOTP({
-			query: { email: missingEmail, type: "sign-in" },
-		});
-		expect(dummyLookup.otp).toBeNull();
-
-		const collectCodes = async (email: string) => {
-			const codes: Array<{ status?: number; code?: string }> = [];
-			for (let i = 0; i < 3; i++) {
-				const res = await scopedClient.emailOtp.checkVerificationOtp({
-					email,
-					type: "sign-in",
-					otp: `00000${i}`,
-				});
-				codes.push({ status: res.error?.status, code: res.error?.code });
-			}
-			return codes;
-		};
-
-		const existingSeq = await collectCodes(existingUser.email);
-		const missingSeq = await collectCodes(missingEmail);
-
-		expect(existingSeq).toEqual([
-			{ status: 400, code: "INVALID_OTP" },
-			{ status: 400, code: "INVALID_OTP" },
-			{ status: 403, code: "TOO_MANY_ATTEMPTS" },
-		]);
-		expect(missingSeq).toEqual(existingSeq);
-	});
-
-	it("returns INVALID_OTP for a wrong guess on an expired OTP and OTP_EXPIRED for the matching OTP", async () => {
-		let issuedOtp = "";
-		const { client: scopedClient, testUser: existingUser } =
-			await getTestInstance(
-				{
-					plugins: [
-						emailOTP({
-							async sendVerificationOTP({ otp }) {
-								issuedOtp = otp;
-							},
-							expiresIn: 5,
-							allowedAttempts: 3,
-						}),
-					],
-				},
-				{
-					clientOptions: {
-						plugins: [emailOTPClient()],
-					},
-				},
-			);
-
-		vi.useFakeTimers();
-		try {
-			await scopedClient.emailOtp.sendVerificationOtp({
-				email: existingUser.email,
-				type: "sign-in",
-			});
-			await vi.advanceTimersByTimeAsync(10_000);
-
-			const wrongRes = await scopedClient.emailOtp.checkVerificationOtp({
-				email: existingUser.email,
-				type: "sign-in",
-				otp: issuedOtp === "000000" ? "111111" : "000000",
-			});
-			expect(wrongRes.error?.code).toBe("INVALID_OTP");
-
-			const matchingRes = await scopedClient.emailOtp.checkVerificationOtp({
-				email: existingUser.email,
-				type: "sign-in",
-				otp: issuedOtp,
-			});
-			expect(matchingRes.error?.code).toBe("OTP_EXPIRED");
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("does not send a sign-up verification OTP on duplicate generic sign-up", async () => {
-		const sendVerificationOTP = vi.fn(async () => {});
-		const { auth } = await getTestInstance(
-			{
-				emailAndPassword: {
-					enabled: true,
-					requireEmailVerification: true,
-				},
-				plugins: [
-					emailOTP({
-						sendVerificationOTP,
-						sendVerificationOnSignUp: true,
-					}),
-				],
-			},
-			{ disableTestUser: true },
-		);
-
-		const email = "dup-otp-signup@example.com";
-		await auth.api.signUpEmail({
-			body: { email, password: "password123", name: "First" },
-		});
-		expect(sendVerificationOTP).toHaveBeenCalledTimes(1);
-
-		await auth.api.signUpEmail({
-			body: { email, password: "password123", name: "Duplicate" },
-		});
-		expect(sendVerificationOTP).toHaveBeenCalledTimes(1);
-	});
-
-	it("resets attempts identically on resend when resendStrategy is reuse and storeOTP is hashed", async () => {
-		const sendVerificationOTP = vi.fn(async () => {});
-		const { client: scopedClient, testUser: existingUser } =
-			await getTestInstance(
-				{
-					plugins: [
-						emailOTP({
-							sendVerificationOTP,
-							disableSignUp: true,
-							resendStrategy: "reuse",
-							storeOTP: "hashed",
-							allowedAttempts: 3,
-						}),
-					],
-				},
-				{
-					clientOptions: {
-						plugins: [emailOTPClient()],
-					},
-				},
-			);
-
-		const missingEmail = "hashed-reuse-missing@example.com";
-		const runSequence = async (email: string) => {
-			await scopedClient.emailOtp.sendVerificationOtp({
-				email,
-				type: "sign-in",
-			});
-			const first = await scopedClient.emailOtp.checkVerificationOtp({
-				email,
-				type: "sign-in",
-				otp: "000001",
-			});
-			const second = await scopedClient.emailOtp.checkVerificationOtp({
-				email,
-				type: "sign-in",
-				otp: "000002",
-			});
-			await scopedClient.emailOtp.sendVerificationOtp({
-				email,
-				type: "sign-in",
-			});
-			const third = await scopedClient.emailOtp.checkVerificationOtp({
-				email,
-				type: "sign-in",
-				otp: "000003",
-			});
-			const fourth = await scopedClient.emailOtp.checkVerificationOtp({
-				email,
-				type: "sign-in",
-				otp: "000004",
-			});
-			return [
-				first.error?.code,
-				second.error?.code,
-				third.error?.code,
-				fourth.error?.code,
-			];
-		};
-
-		const existingCodes = await runSequence(existingUser.email);
-		const missingCodes = await runSequence(missingEmail);
-
-		expect(existingCodes).toEqual([
-			"INVALID_OTP",
-			"INVALID_OTP",
-			"INVALID_OTP",
-			"INVALID_OTP",
-		]);
-		expect(missingCodes).toEqual(existingCodes);
-	});
-
-	it("preserves built-in encrypted OTP storage format with versioned secrets", async () => {
-		let deliveredOtp = "";
-		const {
-			auth,
-			client: scopedClient,
-			testUser: existingUser,
-		} = await getTestInstance(
-			{
-				secrets: [
-					{
-						version: 1,
-						value: "old-secret-value-at-least-32-chars-long-1111",
-					},
-					{
-						version: 2,
-						value: "new-secret-value-at-least-32-chars-long-2222",
-					},
-				],
-				plugins: [
-					emailOTP({
-						storeOTP: "encrypted",
-						async sendVerificationOTP({ otp }) {
-							deliveredOtp = otp;
-						},
-					}),
-				],
-			},
-			{
-				clientOptions: {
-					plugins: [emailOTPClient()],
-				},
-			},
-		);
-
-		await scopedClient.emailOtp.sendVerificationOtp({
-			email: existingUser.email,
-			type: "sign-in",
-		});
-
-		const authCtx = await auth.$context;
-		const stored = await authCtx.internalAdapter.findVerificationValue(
-			`sign-in-otp-${existingUser.email}`,
-		);
-		expect(stored?.value.startsWith("$ba$")).toBe(true);
-		expect(stored?.value.startsWith("$real$:")).toBe(false);
-
-		const signInRes = await scopedClient.signIn.emailOtp({
-			email: existingUser.email,
-			otp: deliveredOtp,
-		});
-		expect(signInRes.error).toBeNull();
-		expect(signInRes.data?.token).toBeDefined();
 	});
 });

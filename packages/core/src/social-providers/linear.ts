@@ -35,7 +35,6 @@ export const linear = (options: LinearOptions) => {
 		createAuthorizationURL({
 			state,
 			scopes,
-			codeVerifier,
 			loginHint,
 			redirectURI,
 			additionalParams,
@@ -50,15 +49,13 @@ export const linear = (options: LinearOptions) => {
 				scopes: _scopes,
 				state,
 				redirectURI,
-				codeVerifier,
 				loginHint,
 				additionalParams,
 			});
 		},
-		validateAuthorizationCode: async ({ code, codeVerifier, redirectURI }) => {
+		validateAuthorizationCode: async ({ code, redirectURI }) => {
 			return validateAuthorizationCode({
 				code,
-				codeVerifier,
 				redirectURI,
 				options,
 				tokenEndpoint,

@@ -7,7 +7,7 @@
   "1.6": {
     "contentDirectory": "_generated/docs/v1-6",
     "editBranch": "v1.6.x",
-    "commitSha": "37b418344ed88efa0e0034d62b6692b1ef11ae81"
+    "commitSha": "fe5a1432561d7fc9188451b4f9c3e895505dc6d6"
   },
   "beta": {
     "contentDirectory": "_generated/docs/beta",

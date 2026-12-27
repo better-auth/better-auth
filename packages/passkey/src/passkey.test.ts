@@ -377,27 +377,6 @@ describe("passkey", async () => {
 		});
 	});
 
-	it("should use the resolved user name as the WebAuthn user name when query.name is omitted", async () => {
-		const { headers, user } = await signInWithTestUser();
-		const options = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-		});
-
-		expect(options.user.name).toBe(user.email);
-	});
-
-	it("should still honor an explicit query.name as the WebAuthn user name", async () => {
-		const { headers } = await signInWithTestUser();
-		const options = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-			query: {
-				name: "Work laptop",
-			},
-		});
-
-		expect(options.user.name).toBe("Work laptop");
-	});
-
 	it("should generate register options without session when resolveUser is provided", async () => {
 		const { auth: preAuth } = await getTestInstance({
 			plugins: [
@@ -1083,7 +1062,7 @@ describe("passkey", async () => {
 				name: "mockName",
 				counter: 0,
 				deviceType: "singleDevice",
-				credentialID: "mockCredentialID-verify-auth",
+				credentialID: "mockCredentialID",
 				createdAt: new Date(),
 				backedUp: false,
 				transports: "mockTransports",
@@ -1128,7 +1107,7 @@ describe("passkey", async () => {
 			headers,
 			body: {
 				response: {
-					id: "mockCredentialID-verify-auth",
+					id: "mockCredentialID",
 					rawId: "mockRawId",
 					response: {
 						clientDataJSON: "mockClientDataJSON",
@@ -1193,7 +1172,7 @@ describe("passkey", async () => {
 				name: "mockName",
 				counter: 0,
 				deviceType: "singleDevice",
-				credentialID: "mockCredentialID-verify-auth-fail",
+				credentialID: "mockCredentialID",
 				createdAt: new Date(),
 				backedUp: false,
 				transports: "mockTransports",
@@ -1231,7 +1210,7 @@ describe("passkey", async () => {
 				headers,
 				body: {
 					response: {
-						id: "mockCredentialID-verify-auth-fail",
+						id: "mockCredentialID",
 						rawId: "mockRawId",
 						response: {
 							clientDataJSON: "mockClientDataJSON",
@@ -1964,242 +1943,6 @@ describe("passkey user verification policy at registration", () => {
 			expect.objectContaining({
 				requireUserVerification: false,
 			}),
-		);
-	});
-});
-
-/**
- * @see https://github.com/better-auth/better-auth/issues/11555
- */
-describe("passkey user handle", async () => {
-	const decodeUserHandle = (userID: string) =>
-		Buffer.from(userID, "base64url").toString("utf8");
-
-	it("generates a different random handle for every registration by default", async () => {
-		const { auth, signInWithTestUser } = await getTestInstance({
-			plugins: [passkey()],
-		});
-		const { headers, user } = await signInWithTestUser();
-
-		const first = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-		});
-		const second = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-		});
-
-		expect(first.user.id).not.toBe(second.user.id);
-		expect(decodeUserHandle(first.user.id)).not.toBe(user.id);
-	});
-
-	it("passes the user from resolveUser to getUserHandle in passkey-first registration", async () => {
-		const getUserHandle = vi.fn(
-			({ user }: { user: { id: string } }) => `handle-${user.id}`,
-		);
-		const { auth } = await getTestInstance({
-			plugins: [
-				passkey({
-					registration: {
-						requireSession: false,
-						resolveUser: async () => ({
-							id: "pre-auth-user",
-							name: "pre-auth@example.com",
-						}),
-						getUserHandle,
-					},
-				}),
-			],
-		});
-
-		const options = await auth.api.generatePasskeyRegistrationOptions({
-			query: { context: "signed-registration-token" },
-		});
-
-		expect(decodeUserHandle(options.user.id)).toBe("handle-pre-auth-user");
-		expect(getUserHandle).toHaveBeenCalledWith(
-			expect.objectContaining({
-				user: expect.objectContaining({ id: "pre-auth-user" }),
-			}),
-		);
-	});
-
-	it("uses the handle returned by getUserHandle for every registration", async () => {
-		const getUserHandle = vi.fn(
-			({ user }: { user: { id: string } }) => user.id,
-		);
-		const { auth, signInWithTestUser } = await getTestInstance({
-			plugins: [passkey({ registration: { getUserHandle } })],
-		});
-		const { headers, user } = await signInWithTestUser();
-
-		const first = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-		});
-		const second = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-		});
-
-		expect(decodeUserHandle(first.user.id)).toBe(user.id);
-		expect(second.user.id).toBe(first.user.id);
-		expect(getUserHandle).toHaveBeenCalledWith(
-			expect.objectContaining({
-				user: expect.objectContaining({ id: user.id }),
-			}),
-		);
-	});
-
-	it.each([
-		["an empty handle", ""],
-		// 33 two-byte characters are 66 bytes, so the limit counts bytes, not characters.
-		["a handle over 64 bytes", "é".repeat(33)],
-		// Callers without type checking can return a non-string value.
-		["a non-string handle", null as unknown as string],
-	])("rejects and logs %s as a server error", async (_, handle) => {
-		const log = vi.fn();
-		const { auth, signInWithTestUser } = await getTestInstance({
-			logger: { log },
-			plugins: [passkey({ registration: { getUserHandle: () => handle } })],
-		});
-		const { headers } = await signInWithTestUser();
-
-		await expect(
-			auth.api.generatePasskeyRegistrationOptions({ headers }),
-		).rejects.toMatchObject({
-			statusCode: 500,
-			body: {
-				code: "INVALID_USER_HANDLE",
-				message: "Passkey user handle must be a string of 1 to 64 bytes",
-			},
-		});
-		expect(log).toHaveBeenCalledWith(
-			"error",
-			"Passkey user handle must be a string of 1 to 64 bytes",
-		);
-	});
-
-	it("accepts a handle of exactly 64 bytes", async () => {
-		const handle = "a".repeat(64);
-		const { auth, signInWithTestUser } = await getTestInstance({
-			plugins: [passkey({ registration: { getUserHandle: () => handle } })],
-		});
-		const { headers } = await signInWithTestUser();
-
-		const options = await auth.api.generatePasskeyRegistrationOptions({
-			headers,
-		});
-
-		expect(decodeUserHandle(options.user.id)).toBe(handle);
-	});
-});
-
-describe("complete passkey reads", () => {
-	async function setupPasskeys(count = 3) {
-		const instance = await getTestInstance({
-			advanced: { database: { defaultFindManyLimit: 2 } },
-			plugins: [
-				passkey({
-					stepUp: {
-						enabled: true,
-						authorizeFirstPasskey: async () => true,
-					},
-				}),
-			],
-		});
-		const { auth, client, signInWithTestUser } = instance;
-		const { headers, user } = await signInWithTestUser();
-		const otherSignUp = await client.signUp.email({
-			email: "other-passkey-user@test.com",
-			password: "password123456",
-			name: "Other User",
-		});
-		const otherUserId = otherSignUp.data!.user.id;
-		const context = await auth.$context;
-
-		const seedPasskey = (userId: string, credentialID: string, name: string) =>
-			context.adapter.create<Omit<Passkey, "id">, Passkey>({
-				model: "passkey",
-				data: {
-					userId,
-					publicKey: "mockPublicKey",
-					name,
-					counter: 0,
-					deviceType: "singleDevice",
-					credentialID,
-					createdAt: new Date(),
-					backedUp: false,
-					transports: "internal",
-					aaguid: "mockAAGUID",
-				} satisfies Omit<Passkey, "id">,
-			});
-
-		const userCredentialIDs = Array.from(
-			{ length: count },
-			(_, i) => `user-cred-${i + 1}`,
-		);
-		for (const [i, credentialID] of userCredentialIDs.entries()) {
-			await seedPasskey(user.id, credentialID, `Passkey ${i + 1}`);
-		}
-		await seedPasskey(otherUserId, "other-user-cred-1", "Other Passkey");
-
-		return { ...instance, headers, user, userCredentialIDs };
-	}
-
-	it("lists every passkey of the user beyond defaultFindManyLimit", async () => {
-		const { auth, headers, userCredentialIDs } = await setupPasskeys();
-
-		const passkeys = await auth.api.listPasskeys({ headers });
-
-		expect(passkeys.map((p) => p.credentialID).sort()).toEqual(
-			userCredentialIDs,
-		);
-	});
-
-	it("includes every user passkey in signed-in authentication allowCredentials", async () => {
-		const { auth, headers, userCredentialIDs } = await setupPasskeys();
-
-		const options = await auth.api.generatePasskeyAuthenticationOptions({
-			headers,
-		});
-
-		expect(options.allowCredentials?.map((c) => c.id).sort()).toEqual(
-			userCredentialIDs,
-		);
-	});
-
-	it("includes every user passkey in registration excludeCredentials and stepUp allowCredentials", async () => {
-		const { client, headers, userCredentialIDs } = await setupPasskeys();
-
-		const result = await client.$fetch<{
-			excludeCredentials?: { id: string }[];
-			stepUp?: { allowCredentials?: { id: string }[] };
-		}>("/passkey/generate-register-options", {
-			method: "GET",
-			headers,
-		});
-
-		expect(result.error).toBeNull();
-		expect(result.data?.excludeCredentials?.map((c) => c.id).sort()).toEqual(
-			userCredentialIDs,
-		);
-		expect(
-			result.data?.stepUp?.allowCredentials?.map((c) => c.id).sort(),
-		).toEqual(userCredentialIDs);
-	});
-
-	it("includes every user passkey in standalone step-up allowCredentials", async () => {
-		const { client, headers, userCredentialIDs } = await setupPasskeys();
-
-		const result = await client.$fetch<{
-			allowCredentials?: { id: string }[];
-		}>("/passkey/generate-step-up-options", {
-			method: "POST",
-			headers,
-			body: {},
-		});
-
-		expect(result.error).toBeNull();
-		expect(result.data?.allowCredentials?.map((c) => c.id).sort()).toEqual(
-			userCredentialIDs,
 		);
 	});
 });

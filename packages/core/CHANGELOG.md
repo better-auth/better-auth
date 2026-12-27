@@ -1,5 +1,19 @@
 # @better-auth/core
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13564](https://github.com/better-auth/better-auth/pull/13564) [`96a11e7`](https://github.com/better-auth/better-auth/commit/96a11e7e5713c242fc4e9b9c32c3925e656480a7) Thanks [@PedroHenrique0713](https://github.com/PedroHenrique0713)! - `clientCredentialsToken` now handles token responses with a `scope` array or extra whitespace in a `scope` string.
+
+- [#13497](https://github.com/better-auth/better-auth/pull/13497) [`52fab01`](https://github.com/better-auth/better-auth/commit/52fab016a7663af0c6f312fa9ecabcb91f57e316) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Calling `adapter.delete` with an empty `where` now leaves every row unchanged. Use `deleteMany` when you intend to delete all matching rows.
+
+## 1.7.31
+
+### Patch Changes
+
+- [#13301](https://github.com/better-auth/better-auth/pull/13301) [`75bfb5e`](https://github.com/better-auth/better-auth/commit/75bfb5e4397c20bb3a0da46f3e24cc4a8b31c1be) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `adapter.findMany` with `select` now omits unselected fields from returned rows and skips running field and adapter output transforms on them, matching `findOne`. Adapters that remap output keys (such as `_id` to `id`) keep selected fields matched by their output name.
+
 ## 1.7.30
 
 ### Patch Changes

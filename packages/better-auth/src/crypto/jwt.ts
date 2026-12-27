@@ -9,7 +9,6 @@ import {
 	jwtVerify,
 	SignJWT,
 } from "jose";
-import { getHmacKey } from "./hmac-key";
 import type { SecretConfig } from "./index";
 
 export async function signJWT(
@@ -21,7 +20,7 @@ export async function signJWT(
 		.setProtectedHeader({ alg: "HS256" })
 		.setIssuedAt()
 		.setExpirationTime(Math.floor(Date.now() / 1000) + expiresIn)
-		.sign(await getHmacKey(secret));
+		.sign(new TextEncoder().encode(secret));
 
 	return jwt;
 }
@@ -31,11 +30,7 @@ export async function verifyJWT<T = any>(
 	secret: string,
 ): Promise<T | null> {
 	try {
-		const verified = await jwtVerify(token, async (header) =>
-			header.alg === "HS256"
-				? await getHmacKey(secret)
-				: new TextEncoder().encode(secret),
-		);
+		const verified = await jwtVerify(token, new TextEncoder().encode(secret));
 		return verified.payload as T;
 	} catch {
 		return null;

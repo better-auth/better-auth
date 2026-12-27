@@ -1,6 +1,6 @@
 {
   "name": "auth",
-  "version": "1.7.30",
+  "version": "1.7.32",
   "description": "The CLI for Better Auth",
   "type": "module",
   "license": "MIT",
@@ -74,7 +74,7 @@
     "open": "^11.0.0",
     "prettier": "^3.8.1",
     "prompts": "^2.4.2",
-    "semver": "^7.8.4",
+    "semver": "^7.8.6",
     "yocto-spinner": "^1.2.0",
     "zod": "catalog:"
   },

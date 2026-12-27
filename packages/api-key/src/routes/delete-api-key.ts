@@ -1,7 +1,7 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { sensitiveSessionMiddleware } from "better-auth/api";
+import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import {
@@ -44,9 +44,7 @@ export function deleteApiKey({
 		{
 			method: "POST",
 			body: deleteApiKeyBodySchema,
-			// Deleting a key requires a session read from the store, and not one
-			// built from an API key.
-			use: [sensitiveSessionMiddleware],
+			use: [sessionMiddleware],
 			metadata: {
 				openapi: {
 					description: "Delete an existing API key",
@@ -160,12 +158,10 @@ export function deleteApiKey({
 				} else {
 					await deleteApiKeyFromStorage(ctx, apiKey, opts);
 				}
-			} catch (error) {
-				ctx.context.logger.error("Failed to delete API key:", error);
-				throw APIError.from(
-					"INTERNAL_SERVER_ERROR",
-					ERROR_CODES.FAILED_TO_DELETE_API_KEY,
-				);
+			} catch (error: any) {
+				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+					message: error?.message,
+				});
 			}
 			deleteAllExpiredApiKeys(ctx.context);
 			return ctx.json({

@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { runWithTransaction } from "@better-auth/core/context";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { deprecate } from "@better-auth/core/utils/deprecate";
 import * as z from "zod";
@@ -9,30 +10,18 @@ import {
 	getSessionFromCtx,
 	sensitiveSessionMiddleware,
 } from "../../api";
-import {
-	getSignedCookie,
-	setCookieCache,
-	setSessionCookie,
-} from "../../cookies";
+import { setCookieCache, setSessionCookie } from "../../cookies";
 import { symmetricDecrypt } from "../../crypto";
 import { revokeUnprovenAccountAccess } from "../../db/revoke-unproven-account-access";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
-import { countVerificationAttempts } from "../../db/verification-attempt";
-import { applyGenericResponseFloor } from "../../utils/generic-response";
+import { restoreVerification } from "../../db/verification";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 	resetCredentialPassword,
 } from "../../utils/password";
 import { EMAIL_OTP_ERROR_CODES as ERROR_CODES } from "./error-codes";
-import {
-	isDummyStoredOTP,
-	issueDummyOTP,
-	issueOTP,
-	tryReuseOTP,
-	unwrapRealStoredOTP,
-	verifyStoredOTP,
-} from "./otp-token";
+import { issueOTP, tryReuseOTP, verifyStoredOTP } from "./otp-token";
 import type { RequiredEmailOTPOptions } from "./types";
 import { splitAtLastColon, toOTPIdentifier } from "./utils";
 
@@ -66,42 +55,6 @@ async function resolveOTP(
 		email,
 		type,
 	});
-}
-
-/**
- * Issues and delivers an email-verification OTP for an already-confirmed user
- * without applying the unauthenticated endpoint timing floor.
- *
- * @internal
- */
-export async function sendEmailVerificationOTPForUser(
-	ctx: GenericEndpointContext,
-	opts: RequiredEmailOTPOptions,
-	email: string,
-): Promise<void> {
-	const normalizedEmail = email.toLowerCase();
-	const otp = await resolveOTP(
-		ctx,
-		opts,
-		normalizedEmail,
-		"email-verification",
-	);
-	if (!otp) {
-		ctx.context.logger.error(
-			"Email OTP: a verification hook vetoed the email verification code",
-		);
-		return;
-	}
-	await ctx.context.runInBackgroundOrAwait(
-		opts.sendVerificationOTP(
-			{
-				email,
-				otp,
-				type: "email-verification",
-			},
-			ctx,
-		),
-	);
 }
 
 const sendVerificationOTPBodySchema = z.object({
@@ -182,38 +135,38 @@ export const sendVerificationOTP = (opts: RequiredEmailOTPOptions) =>
 				});
 			}
 			const identifier = toOTPIdentifier(ctx.body.type, email);
-			const shouldSendOTP = ctx.body.type === "sign-in" && !opts.disableSignUp;
-			const execute = async () => {
-				const user = await ctx.context.internalAdapter.findUserByEmail(email);
-				if (!user && !shouldSendOTP) {
-					await issueDummyOTP(ctx, opts, identifier);
-					return ctx.json({ success: true });
-				}
-				const otp = await resolveOTP(ctx, opts, email, ctx.body.type);
-				// A vetoed code is not sent. Where the reply hides whether the account
-				// exists, it stays the same.
-				if (!otp) {
-					if (!shouldSendOTP) return ctx.json({ success: true });
-					throw APIError.from(
-						"INTERNAL_SERVER_ERROR",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
-					);
-				}
+			const otp = await resolveOTP(ctx, opts, email, ctx.body.type);
 
-				await ctx.context.runInBackgroundOrAwait(
-					opts.sendVerificationOTP(
-						{
-							// Deliver to the address on the account, not the request string.
-							email: user?.user.email ?? email,
-							otp,
-							type: ctx.body.type,
-						},
-						ctx,
-					),
+			const shouldSendOTP = ctx.body.type === "sign-in" && !opts.disableSignUp;
+			const user = await ctx.context.internalAdapter.findUserByEmail(email);
+			if (!user && !shouldSendOTP) {
+				await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+					identifier,
 				);
 				return ctx.json({ success: true });
-			};
-			return shouldSendOTP ? execute() : applyGenericResponseFloor(execute);
+			}
+			// A vetoed code is not sent. Where the reply hides whether the account
+			// exists, it stays the same.
+			if (!otp) {
+				if (!shouldSendOTP) return ctx.json({ success: true });
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+				);
+			}
+
+			await ctx.context.runInBackgroundOrAwait(
+				opts.sendVerificationOTP(
+					{
+						// Deliver to the address on the account, not the request string.
+						email: user?.user.email ?? email,
+						otp,
+						type: ctx.body.type,
+					},
+					ctx,
+				),
+			);
+			return ctx.json({ success: true });
 		},
 	);
 
@@ -333,12 +286,7 @@ export const getVerificationOTP = (opts: RequiredEmailOTPOptions) =>
 				await ctx.context.internalAdapter.findVerificationValue(
 					toOTPIdentifier(ctx.query.type, email),
 				);
-			if (
-				!verificationValue ||
-				verificationValue.expiresAt < new Date() ||
-				(await countVerificationAttempts(ctx, verificationValue)) >=
-					(opts.allowedAttempts || 3)
-			) {
+			if (!verificationValue || verificationValue.expiresAt < new Date()) {
 				return ctx.json({
 					otp: null,
 				});
@@ -353,22 +301,16 @@ export const getVerificationOTP = (opts: RequiredEmailOTPOptions) =>
 			}
 
 			const [storedOtp, _attempts] = splitAtLastColon(verificationValue.value);
-			if (isDummyStoredOTP(storedOtp)) {
-				return ctx.json({
-					otp: null,
-				});
-			}
-			const realStoredOtp = unwrapRealStoredOTP(storedOtp);
-			let otp = realStoredOtp;
+			let otp = storedOtp;
 			if (opts.storeOTP === "encrypted") {
 				otp = await symmetricDecrypt({
 					key: ctx.context.secretConfig,
-					data: realStoredOtp,
+					data: storedOtp,
 				});
 			}
 
 			if (typeof opts.storeOTP === "object" && "decrypt" in opts.storeOTP) {
-				otp = await opts.storeOTP.decrypt(realStoredOtp);
+				otp = await opts.storeOTP.decrypt(storedOtp);
 			}
 
 			return ctx.json({
@@ -507,7 +449,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 												type: "string",
 												nullable: true,
 												description:
-													"Session token if autoSignInAfterVerification is enabled, otherwise null",
+													"Session token if autoSignInAfterVerification is enabled and the email was not already verified, otherwise null",
 											},
 											user: {
 												$ref: "#/components/schemas/User",
@@ -544,6 +486,14 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				 * email
 				 */
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
+			}
+			if (user.user.emailVerified) {
+				// A leftover code must not sign in an account that is already verified.
+				return ctx.json({
+					status: true,
+					token: null,
+					user: parseUserOutput(ctx.context.options, user.user),
+				});
 			}
 			if (ctx.context.options.emailVerification?.beforeEmailVerification) {
 				await ctx.context.options.emailVerification.beforeEmailVerification(
@@ -584,9 +534,9 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				updatedUser.emailVerified &&
 				currentSession.user.id === updatedUser.id
 			) {
-				const dontRememberMeCookie = await getSignedCookie(
-					ctx,
+				const dontRememberMeCookie = await ctx.getSignedCookie(
 					ctx.context.authCookies.dontRememberToken.name,
+					ctx.context.secret,
 				);
 				await setCookieCache(
 					ctx,
@@ -811,35 +761,35 @@ export const requestPasswordResetEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 			}
 			const identifier = toOTPIdentifier("forget-password", email);
-			return applyGenericResponseFloor(async () => {
-				const user = await ctx.context.internalAdapter.findUserByEmail(email);
-				if (!user) {
-					await issueDummyOTP(ctx, opts, identifier);
-					return ctx.json({
-						success: true,
-					});
-				}
-				const otp = await resolveOTP(ctx, opts, email, "forget-password");
-				// A vetoed code is not sent, and the reply does not reveal the account.
-				if (!otp) {
-					return ctx.json({
-						success: true,
-					});
-				}
-				await ctx.context.runInBackgroundOrAwait(
-					opts.sendVerificationOTP(
-						{
-							// Deliver to the address on the account, not the request string.
-							email: user.user.email,
-							otp,
-							type: "forget-password",
-						},
-						ctx,
-					),
+			const otp = await resolveOTP(ctx, opts, email, "forget-password");
+			const user = await ctx.context.internalAdapter.findUserByEmail(email);
+			if (!user) {
+				await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+					identifier,
 				);
 				return ctx.json({
 					success: true,
 				});
+			}
+			// A vetoed code is not sent, and the reply does not reveal the account.
+			if (!otp) {
+				return ctx.json({
+					success: true,
+				});
+			}
+			await ctx.context.runInBackgroundOrAwait(
+				opts.sendVerificationOTP(
+					{
+						// Deliver to the address on the account, not the request string.
+						email: user.user.email,
+						otp,
+						type: "forget-password",
+					},
+					ctx,
+				),
+			);
+			return ctx.json({
+				success: true,
 			});
 		},
 	);
@@ -914,35 +864,35 @@ export const forgetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) => {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 			}
 			const identifier = toOTPIdentifier("forget-password", email);
-			return applyGenericResponseFloor(async () => {
-				const user = await ctx.context.internalAdapter.findUserByEmail(email);
-				if (!user) {
-					await issueDummyOTP(ctx, opts, identifier);
-					return ctx.json({
-						success: true,
-					});
-				}
-				const otp = await resolveOTP(ctx, opts, email, "forget-password");
-				// A vetoed code is not sent, and the reply does not reveal the account.
-				if (!otp) {
-					return ctx.json({
-						success: true,
-					});
-				}
-				await ctx.context.runInBackgroundOrAwait(
-					opts.sendVerificationOTP(
-						{
-							// Deliver to the address on the account, not the request string.
-							email: user.user.email,
-							otp,
-							type: "forget-password",
-						},
-						ctx,
-					),
+			const otp = await resolveOTP(ctx, opts, email, "forget-password");
+			const user = await ctx.context.internalAdapter.findUserByEmail(email);
+			if (!user) {
+				await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+					identifier,
 				);
 				return ctx.json({
 					success: true,
 				});
+			}
+			// A vetoed code is not sent, and the reply does not reveal the account.
+			if (!otp) {
+				return ctx.json({
+					success: true,
+				});
+			}
+			await ctx.context.runInBackgroundOrAwait(
+				opts.sendVerificationOTP(
+					{
+						// Deliver to the address on the account, not the request string.
+						email: user.user.email,
+						otp,
+						type: "forget-password",
+					},
+					ctx,
+				),
+			);
+			return ctx.json({
+				success: true,
 			});
 		},
 	);
@@ -1025,23 +975,32 @@ export const resetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 			const passwordHash = await ctx.context.password.hash(ctx.body.password);
-			await resetCredentialPassword(ctx, user.user.id, passwordHash, () =>
-				atomicVerifyOTP(ctx, opts, identifier, ctx.body.otp),
+			const resetUser = await runWithTransaction(
+				ctx.context.adapter,
+				async () => {
+					await resetCredentialPassword(ctx, user.user.id, passwordHash, () =>
+						atomicVerifyOTP(ctx, opts, identifier, ctx.body.otp),
+					);
+					if (user.user.emailVerified) {
+						return user.user;
+					}
+					const updatedUser = await ctx.context.internalAdapter.updateUser(
+						user.user.id,
+						{
+							emailVerified: true,
+						},
+					);
+					return updatedUser ?? user.user;
+				},
 			);
 
 			if (ctx.context.options.emailAndPassword?.onPasswordReset) {
 				await ctx.context.options.emailAndPassword.onPasswordReset(
 					{
-						user: user.user,
+						user: resetUser,
 					},
 					ctx.request,
 				);
-			}
-
-			if (!user.user.emailVerified) {
-				await ctx.context.internalAdapter.updateUser(user.user.id, {
-					emailVerified: true,
-				});
 			}
 
 			return ctx.json({
@@ -1155,39 +1114,39 @@ export const requestEmailChangeEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				"change-email",
 				`${ctx.context.session.user.id}:${newEmail}`,
 			);
-			return applyGenericResponseFloor(async () => {
-				const user =
-					await ctx.context.internalAdapter.findUserByEmail(newEmail);
-				if (user) {
-					await issueDummyOTP(ctx, opts, identifier);
-					return ctx.json({
-						success: true,
-					});
-				}
-				const otp = await issueOTP(ctx, opts, identifier, {
-					email: newEmail,
-					type: "change-email",
-				});
-				// A vetoed code is not sent, and the reply does not reveal the account.
-				if (!otp) {
-					return ctx.json({
-						success: true,
-					});
-				}
+			const otp = await issueOTP(ctx, opts, identifier, {
+				email: newEmail,
+				type: "change-email",
+			});
 
-				await ctx.context.runInBackgroundOrAwait(
-					opts.sendVerificationOTP(
-						{
-							email: newEmail,
-							otp,
-							type: "change-email",
-						},
-						ctx,
-					),
+			const user = await ctx.context.internalAdapter.findUserByEmail(newEmail);
+			if (user) {
+				await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+					identifier,
 				);
 				return ctx.json({
 					success: true,
 				});
+			}
+			// A vetoed code is not sent, and the reply does not reveal the account.
+			if (!otp) {
+				return ctx.json({
+					success: true,
+				});
+			}
+
+			await ctx.context.runInBackgroundOrAwait(
+				opts.sendVerificationOTP(
+					{
+						email: newEmail,
+						otp,
+						type: "change-email",
+					},
+					ctx,
+				),
+			);
+			return ctx.json({
+				success: true,
 			});
 		},
 	);
@@ -1333,13 +1292,16 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 	);
 
 /**
- * Verifies an OTP, counting the attempt before the guess is compared.
+ * Verifies an OTP with race-condition protection.
  *
- * Credential routes consume a matching OTP, so only one concurrent caller
- * succeeds. The optional preflight leaves it stored with its attempt returned,
- * so the documented follow-up call can use it. A wrong guess leaves the OTP
- * stored with the attempt counted. Once every attempt is used, every later
- * attempt is refused until a new OTP is sent.
+ * The atomic consume is the single gate: only the first concurrent caller
+ * receives the record, every later racer receives `null` and is rejected, so
+ * only one caller at a time can compare a guess. Credential routes leave a
+ * successful OTP consumed. The optional preflight restores it unchanged so
+ * the documented follow-up call can use it. A wrong guess restores it with
+ * one additional attempt. Both restores keep the original expiry and creation
+ * time, so a code issued meanwhile stays the latest. An exhausted record stays
+ * consumed, locking the identifier out.
  */
 async function atomicVerifyOTP(
 	ctx: GenericEndpointContext,
@@ -1348,27 +1310,62 @@ async function atomicVerifyOTP(
 	providedOTP: string,
 	successDisposition: "consume" | "restore" = "consume",
 ): Promise<void> {
-	const result = await ctx.context.internalAdapter.verifyVerificationValue(
-		identifier,
-		{
-			allowedAttempts: opts?.allowedAttempts || 3,
-			matches: (storedOTP) =>
-				verifyStoredOTP(ctx, opts, storedOTP, providedOTP),
-			keep: successDisposition === "restore",
-		},
-	);
-	switch (result.status) {
-		case "verified":
-			return;
-		case "expired":
-			throw APIError.from("BAD_REQUEST", ERROR_CODES.OTP_EXPIRED);
-		case "exhausted":
-			throw APIError.from("FORBIDDEN", ERROR_CODES.TOO_MANY_ATTEMPTS);
-		case "vetoed":
-			throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
-				message: "Unable to complete OTP verification",
-			});
-		default:
-			throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
+	// Surface the OTP_EXPIRED error shape before consuming. The consume itself
+	// drops expired rows and returns null, which would otherwise be
+	// indistinguishable from a missing record; this read only reports expiry
+	// and never decides the success path, so it does not weaken the race gate.
+	// It must not delete either: a code issued after this read would go with it.
+	const existing =
+		await ctx.context.internalAdapter.findVerificationValue(identifier);
+	if (existing && existing.expiresAt < new Date()) {
+		throw APIError.from("BAD_REQUEST", ERROR_CODES.OTP_EXPIRED);
+	}
+
+	const consumed =
+		await ctx.context.internalAdapter.consumeVerificationValue(identifier);
+
+	// A null result means the record was missing, already consumed by a racing
+	// request, or expired: there is nothing valid left to verify against.
+	if (!consumed) {
+		throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
+	}
+
+	const [otpValue, attempts] = splitAtLastColon(consumed.value);
+	const allowedAttempts = opts?.allowedAttempts || 3;
+	const usedAttempts = parseInt(attempts || "0");
+
+	// Budget exhausted: the record stays consumed, so no further attempt can
+	// replay it.
+	if (usedAttempts >= allowedAttempts) {
+		throw APIError.from("FORBIDDEN", ERROR_CODES.TOO_MANY_ATTEMPTS);
+	}
+
+	const verified = await verifyStoredOTP(ctx, opts, otpValue, providedOTP);
+	// A code issued while this one was being checked replaces it, so the
+	// write-back yields to it instead of reviving the old code.
+	const writeBack = (value: string) =>
+		restoreVerification(ctx, {
+			value,
+			identifier,
+			expiresAt: consumed.expiresAt,
+			createdAt: consumed.createdAt,
+		});
+
+	if (!verified) {
+		await writeBack(`${otpValue}:${usedAttempts + 1}`);
+		throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
+	}
+
+	if (successDisposition === "consume") return;
+
+	const restored = await writeBack(consumed.value);
+	// A verification.create.before hook can veto the restore by returning false.
+	if (!restored) {
+		throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+			message: "Unable to complete OTP verification",
+		});
+	}
+	if (restored.value !== consumed.value) {
+		throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
 	}
 }

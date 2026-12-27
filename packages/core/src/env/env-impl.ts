@@ -2,43 +2,24 @@
 /// <reference types="bun" />
 //https://github.com/unjs/std-env/blob/main/src/env.ts
 
-import { isBun, isDeno, isWorkerd } from "./runtime";
+import { isBun, isDeno } from "./runtime";
+
+const _envShim = Object.create(null);
 
 export type EnvObject = Record<string, string | undefined>;
 
-const _envShim: EnvObject = Object.create(null);
-const runtime = globalThis as typeof globalThis & {
-	Deno?: {
-		env: { toObject(): EnvObject; get(key: string): string | undefined };
-	};
-	__env__?: EnvObject;
-	NODE_ENV?: unknown;
-};
-
-function getDenoEnv() {
-	try {
-		return runtime.Deno?.env.toObject();
-	} catch {
-		// Deno can deny environment access.
-		return undefined;
-	}
-}
-
-function _getEnv(useShim?: boolean): EnvObject {
-	return (
-		runtime.process?.env ??
-		getDenoEnv() ??
-		runtime.Bun?.env ??
-		runtime.__env__ ??
-		(!useShim && isWorkerd() ? (runtime as unknown as EnvObject) : _envShim)
-	);
-}
+const _getEnv = (useShim?: boolean) =>
+	globalThis.process?.env ||
+	//@ts-expect-error
+	globalThis.Deno?.env.toObject() ||
+	//@ts-expect-error
+	globalThis.__env__ ||
+	(useShim ? _envShim : globalThis);
 
 export const env = new Proxy<EnvObject>(_envShim, {
 	get(_, prop) {
 		const env = _getEnv();
-		const value = env[prop as string] ?? _envShim[prop as string];
-		return typeof value === "string" ? value : undefined;
+		return env[prop as any] ?? _envShim[prop];
 	},
 	has(_, prop) {
 		const env = _getEnv();
@@ -46,7 +27,7 @@ export const env = new Proxy<EnvObject>(_envShim, {
 	},
 	set(_, prop, value) {
 		const env = _getEnv(true);
-		env[prop as string] = value;
+		env[prop as any] = value;
 		return true;
 	},
 	deleteProperty(_, prop) {
@@ -54,7 +35,7 @@ export const env = new Proxy<EnvObject>(_envShim, {
 			return false;
 		}
 		const env = _getEnv(true);
-		delete env[prop as string];
+		delete env[prop as any];
 		return true;
 	},
 	ownKeys() {
@@ -63,39 +44,11 @@ export const env = new Proxy<EnvObject>(_envShim, {
 	},
 });
 
-function resolveNodeEnv(): string | undefined {
-	try {
-		// Keep the literal access so bundlers can replace it without a process shim.
-		const value = process.env.NODE_ENV;
-		if (typeof value === "string") {
-			return value;
-		}
-	} catch {
-		// Some runtimes omit process or restrict environment access.
-	}
-
-	let denoMode: string | undefined;
-	try {
-		denoMode = runtime.Deno?.env.get("NODE_ENV");
-	} catch {
-		// Continue to the other runtime sources if Deno denies access.
-	}
-
-	for (const value of [
-		denoMode,
-		runtime.Bun?.env.NODE_ENV,
-		runtime.__env__?.NODE_ENV,
-		isWorkerd() ? runtime.NODE_ENV : undefined,
-		_envShim.NODE_ENV,
-	]) {
-		if (typeof value === "string") {
-			return value;
-		}
-	}
-	return undefined;
+function toBoolean(val: boolean | string | undefined) {
+	return val ? val !== "false" : false;
 }
 
-export const nodeENV: string = resolveNodeEnv() ?? "";
+export const nodeENV = env.NODE_ENV ?? "";
 
 /** Detect if `NODE_ENV` environment variable is `production` */
 export const isProduction = nodeENV === "production";
@@ -105,7 +58,7 @@ export const isDevelopment = () =>
 	nodeENV === "dev" || nodeENV === "development";
 
 /** Detect if `NODE_ENV` environment variable is `test` */
-export const isTest = () => nodeENV === "test";
+export const isTest = () => nodeENV === "test" || toBoolean(env.TEST);
 
 /**
  * Get environment variable with fallback
@@ -157,7 +110,7 @@ export const ENV = Object.freeze({
 		return getEnvVar("BETTER_AUTH_TELEMETRY_ID");
 	},
 	get NODE_ENV() {
-		return resolveNodeEnv() ?? "development";
+		return getEnvVar("NODE_ENV", "development");
 	},
 	get PACKAGE_VERSION() {
 		return getEnvVar("PACKAGE_VERSION", "0.0.0");

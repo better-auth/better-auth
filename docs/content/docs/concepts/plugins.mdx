@@ -162,7 +162,8 @@ For other properties, you can check the <Link href="https://github.com/bekacru/b
 * Any function that modifies data should be a `POST` method.
 * Any function that fetches data should be a `GET` method.
 * Make sure to use the `createAuthEndpoint` function to create API endpoints.
-* Make sure your paths are unique to avoid conflicts with other plugins. If you're using a common path, add the plugin name as a prefix to the path. (`/my-plugin/hello-world` instead of `/hello-world`.)
+* Give each endpoint a unique key, such as `getHelloWorld`. If two plugins use the same key, the later plugin replaces the earlier endpoint. Better Auth logs a warning when the replacement changes the HTTP route the endpoint serves.
+* Endpoints with different keys must not share a path and HTTP method. Better Auth logs an error when they do. Prefix common paths with your plugin name, for example `/my-plugin/hello-world`.
 
 ### Schema
 
@@ -364,7 +365,7 @@ The `onRequest` function is called right before the request is made. It takes tw
 Here’s how it works:
 
 * **Continue as Normal**: If you don't return anything, the request will proceed as usual.
-* **Interrupt the Request**: To stop the request and send a response, return an object with a `response` property that contains a `Response` object. Returning an early response skips routing and skips `onResponse`.
+* **Interrupt the Request**: To stop the request and send a response, return an object with a `response` property that contains a `Response` object.
 * **Modify the Request**: You can also return a modified `request` object to change the request before it's sent.
 
 ```ts title="plugin.ts"
@@ -603,31 +604,6 @@ const myPlugin = () => {
 ```
 
 If `allowedRoles` is omitted, any organization member is accepted. Members with multiple roles are authorized when any one of their roles matches.
-
-#### `deriveEncryptionKey`
-
-Derives a key from the Better Auth secret for one purpose, so a value your plugin encrypts for that purpose cannot be decrypted as another. Pass a label unique to your plugin, and use the key with `symmetricEncrypt` and `symmetricDecrypt`. In an endpoint, pass `ctx.context`.
-
-```ts title="plugin.ts"
-import type { AuthContext } from "better-auth";
-import {
-    deriveEncryptionKey,
-    symmetricDecrypt,
-    symmetricEncrypt,
-} from "better-auth/crypto";
-
-const PURPOSE = "my-plugin:api-token";
-
-export function encryptApiToken(context: AuthContext, apiToken: string) {
-    const key = deriveEncryptionKey(context.secretConfig, PURPOSE);
-    return symmetricEncrypt({ key, data: apiToken });
-}
-
-export function decryptApiToken(context: AuthContext, stored: string) {
-    const key = deriveEncryptionKey(context.secretConfig, PURPOSE);
-    return symmetricDecrypt({ key, data: stored });
-}
-```
 
 ## Creating a client plugin
 

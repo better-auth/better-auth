@@ -71,29 +71,6 @@ function createDbWithoutAtomicMethods() {
 	};
 }
 
-/**
- * Returns codes for successive unused TOTP steps in the acceptance window,
- * since each step verifies only once.
- */
-function createTotpCodes(secret: string) {
-	let lastStep = Number.NEGATIVE_INFINITY;
-	return async () => {
-		// Near a step boundary, wait for the next step so the returned code
-		// cannot age out of the window before the request checks it.
-		const remaining = 30_000 - (Date.now() % 30_000);
-		if (remaining < 2_000) {
-			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
-		}
-		const current = Math.floor(Date.now() / 30_000);
-		const step = Math.max(current - 1, lastStep + 1);
-		if (step > current + 1) {
-			throw new Error("no unused TOTP step left in the window");
-		}
-		lastStep = step;
-		return createOTP(secret).hotp(step);
-	};
-}
-
 async function setup(
 	accountLockout?: TwoFactorOptions["accountLockout"],
 	database?: BetterAuthOptions["database"],
@@ -134,9 +111,8 @@ async function setup(
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
-	const nextTotp = createTotpCodes(secret);
 	await auth.api.verifyTOTP({
-		body: { code: await nextTotp() },
+		body: { code: await createOTP(secret).totp() },
 		headers,
 	});
 
@@ -163,7 +139,7 @@ async function setup(
 		});
 	}
 	function correctTotp() {
-		return nextTotp();
+		return createOTP(secret).totp();
 	}
 	async function failOtpOnce(): Promise<Response> {
 		const challengeHeaders = await startChallenge();

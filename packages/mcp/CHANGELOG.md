@@ -1,5 +1,19 @@
 # @better-auth/mcp
 
+## 1.7.32
+
+### Patch Changes
+
+- Updated dependencies [[`8500328`](https://github.com/better-auth/better-auth/commit/8500328138e805c6b02d3468984cb5aa30fd02eb)]:
+  - @better-auth/oauth-provider@1.7.32
+
+## 1.7.31
+
+### Patch Changes
+
+- Updated dependencies [[`c39714b`](https://github.com/better-auth/better-auth/commit/c39714b7537becd95438459c55054eca1006bdb5), [`054ac0e`](https://github.com/better-auth/better-auth/commit/054ac0ed9d56efc91af165bb866f2687b39ec968), [`dc7e2c3`](https://github.com/better-auth/better-auth/commit/dc7e2c3a6e303e1006bef66edd7058968c114b3b)]:
+  - @better-auth/oauth-provider@1.7.31
+
 ## 1.7.30
 
 ### Patch Changes

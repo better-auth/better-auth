@@ -1,9 +1,10 @@
 import type { SecretConfig } from "@better-auth/core";
 import { describe, expect, it } from "vitest";
 import { symmetricDecrypt, symmetricEncrypt } from "./index";
-import { deriveEncryptionKey } from "./purpose";
+import type { EncryptionPurpose } from "./purpose";
+import { derivePurposeKey } from "./purpose";
 
-const purposes = [
+const purposes: EncryptionPurpose[] = [
 	"oauth-state-cookie",
 	"oauth-proxy-state",
 	"oauth-proxy-package",
@@ -17,19 +18,19 @@ describe("OAuth encryption purposes", () => {
 	it.each(purposes)("decrypts %s only for its own purpose", async (purpose) => {
 		const secret = "shared-secret-at-least-32-characters";
 		const ciphertext = await symmetricEncrypt({
-			key: deriveEncryptionKey(secret, purpose),
+			key: derivePurposeKey(secret, purpose),
 			data: "synthetic payload",
 		});
 		expect(
 			await symmetricDecrypt({
-				key: deriveEncryptionKey(secret, purpose),
+				key: derivePurposeKey(secret, purpose),
 				data: ciphertext,
 			}),
 		).toBe("synthetic payload");
 		for (const otherPurpose of purposes.filter((other) => other !== purpose)) {
 			await expect(
 				symmetricDecrypt({
-					key: deriveEncryptionKey(secret, otherPurpose),
+					key: derivePurposeKey(secret, otherPurpose),
 					data: ciphertext,
 				}),
 			).rejects.toThrow();
@@ -49,19 +50,19 @@ describe("OAuth encryption purposes", () => {
 				legacySecret: oldSecret,
 			};
 			const ciphertext = await symmetricEncrypt({
-				key: deriveEncryptionKey(oldSecret, purpose),
+				key: derivePurposeKey(oldSecret, purpose),
 				data: "in-flight derived profile",
 			});
 			expect(ciphertext).not.toMatch(/^\$ba\$/);
 			expect(
 				await symmetricDecrypt({
-					key: deriveEncryptionKey(rotatedConfig, purpose),
+					key: derivePurposeKey(rotatedConfig, purpose),
 					data: ciphertext,
 				}),
 			).toBe("in-flight derived profile");
 			await expect(
 				symmetricDecrypt({
-					key: deriveEncryptionKey(
+					key: derivePurposeKey(
 						rotatedConfig,
 						purpose === "oauth-proxy-package"
 							? "oauth-state-cookie"
@@ -91,19 +92,19 @@ describe("OAuth encryption purposes", () => {
 				legacySecret: oldSecret,
 			};
 			const oldCiphertext = await symmetricEncrypt({
-				key: deriveEncryptionKey(oldConfig, purpose),
+				key: derivePurposeKey(oldConfig, purpose),
 				data: "old profile",
 			});
 			expect(oldCiphertext).toMatch(/^\$ba\$1\$/);
 			expect(
 				await symmetricDecrypt({
-					key: deriveEncryptionKey(rotatedConfig, purpose),
+					key: derivePurposeKey(rotatedConfig, purpose),
 					data: oldCiphertext,
 				}),
 			).toBe("old profile");
 			await expect(
 				symmetricDecrypt({
-					key: deriveEncryptionKey(
+					key: derivePurposeKey(
 						rotatedConfig,
 						purpose === "oauth-proxy-package"
 							? "oauth-state-cookie"
@@ -118,44 +119,10 @@ describe("OAuth encryption purposes", () => {
 			});
 			await expect(
 				symmetricDecrypt({
-					key: deriveEncryptionKey(rotatedConfig, purpose),
+					key: derivePurposeKey(rotatedConfig, purpose),
 					data: legacyCiphertext,
 				}),
 			).rejects.toThrow();
 		},
 	);
-});
-
-describe("deriveEncryptionKey", () => {
-	it("derives the HKDF-SHA256 key that existing ciphertexts depend on", async () => {
-		const { hkdfSync } = await import("node:crypto");
-		const { deriveEncryptionKey: exported } = await import("./index");
-		const secret = "shared-secret-at-least-32-characters";
-		const purpose = "my-plugin:stored-value";
-		const expected = Buffer.from(
-			hkdfSync(
-				"sha256",
-				secret,
-				"better-auth:oauth-encryption:v1",
-				`better-auth:${purpose}:v1`,
-				32,
-			),
-		).toString("hex");
-
-		expect(exported(secret, purpose)).toBe(expected);
-		expect(
-			exported(
-				{
-					keys: new Map([[3, secret]]),
-					currentVersion: 3,
-					legacySecret: secret,
-				},
-				purpose,
-			),
-		).toEqual({
-			keys: new Map([[3, expected]]),
-			currentVersion: 3,
-			legacySecret: expected,
-		});
-	});
 });

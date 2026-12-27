@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import * as z from "zod";
 import { createAuthEndpoint } from "../../api";
 import { getTestInstance } from "../../test-utils/test-instance";
+import { anonymous } from "../anonymous";
 import { emailOTP } from "../email-otp";
 import { phoneNumber } from "../phone-number";
 import { username } from "../username";
@@ -352,6 +353,9 @@ describe("open-api", async () => {
 	const { auth: authWithWrapperSemantics } = await getTestInstance({
 		plugins: [openAPI(), wrapperSemanticsPlugin],
 	});
+	const { auth: authWithAnonymous } = await getTestInstance({
+		plugins: [openAPI(), anonymous()],
+	});
 
 	it("should generate OpenAPI schema", async () => {
 		const schema = await auth.api.generateOpenAPISchema();
@@ -437,35 +441,6 @@ describe("open-api", async () => {
 		});
 		expect(schemas["User"]!.required).not.toContain("tags");
 		expect(schemas["User"]!.required).toContain("scores");
-	});
-
-	it("should map enum additionalFields to OpenAPI string enums", async () => {
-		const { auth } = await getTestInstance(
-			{
-				plugins: [openAPI()],
-				user: {
-					additionalFields: {
-						plan: {
-							type: ["free", "pro"],
-							required: false,
-							input: false,
-						},
-					},
-				},
-			},
-			{ disableTestUser: true },
-		);
-		const schema = await auth.api.generateOpenAPISchema();
-		const schemas = schema.components.schemas as Record<
-			string,
-			{ properties: Record<string, unknown> }
-		>;
-
-		expect(schemas["User"]!.properties.plan).toEqual({
-			type: "string",
-			enum: ["free", "pro"],
-			readOnly: true,
-		});
 	});
 
 	/**
@@ -1200,140 +1175,49 @@ describe("open-api", async () => {
 		expect(requestBodySchema.required).not.toContain("caughtOptional");
 		expect(requestBodySchema.required).not.toContain("preprocessedOptional");
 	});
-});
 
-/**
- * @see https://www.w3.org/TR/SRI/
- */
-describe("open-api reference HTML", () => {
-	it("pins Scalar with SRI, crossorigin, nosniff, and no executable inline script", async () => {
-		const { auth } = await getTestInstance({
-			plugins: [openAPI({ theme: "moon", nonce: "abc123" })],
-		});
-
-		const res = await auth.handler(
-			new Request("http://localhost:3000/api/auth/reference"),
-		);
-		const html = await res.text();
-
-		expect(res.status).toBe(200);
-		expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
-		expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-		expect(html).toContain('<meta property="csp-nonce" content="abc123" />');
-		expect(html).toContain(
-			'src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.87.1/dist/browser/standalone.js"',
-		);
-		expect(html).toContain(
-			'integrity="sha384-YfnkC9iq1snsT68j3AW/rvMG5aX/CARjtg3Tou/l5rhf1PlV3S0vObPxeocU4ksK"',
-		);
-		expect(html).toContain('crossorigin="anonymous"');
-		expect(html).toContain('nonce="abc123"');
-		expect(html).not.toMatch(
-			/<script(?![^>]*(?:\bsrc=|type="application\/json"))[^>]*>[\s\S]*?<\/script>/,
-		);
-		expect(html).toContain("data-configuration=");
-	});
-
-	it("escapes schema script content, nonce, and theme values", async () => {
-		const xssDescription = "Desc </script><script>alert(1)</script> & <!--";
-		const xssPlugin = {
-			id: "xss-description-test",
-			endpoints: {
-				testXss: createAuthEndpoint(
-					"/test/xss-desc",
-					{
-						method: "GET",
-						metadata: {
-							openapi: {
-								description: xssDescription,
-							},
-						},
-					},
-					async () => ({ ok: true }),
-				),
-			},
-		} satisfies BetterAuthPlugin;
-
-		const { auth } = await getTestInstance({
-			plugins: [
-				xssPlugin,
-				openAPI({
-					nonce: 'bad" onload="alert(1)',
-					theme: 'default"};alert(1);//' as unknown as "default",
-				}),
-			],
-		});
-
-		const res = await auth.handler(
-			new Request("http://localhost:3000/api/auth/reference"),
-		);
-		const html = await res.text();
-
-		expect(html).not.toContain("</script><script>alert(1)</script>");
-		expect(html).not.toContain('onload="alert(1)');
-		expect(html).toContain('nonce="bad&quot; onload=&quot;alert(1)"');
-
-		const match = html.match(
-			/<script\s+id="api-reference"\s+type="application\/json"\s+data-configuration="([^"]*)">([\s\S]*?)<\/script>/,
-		);
-		expect(match).not.toBeNull();
-		expect(match![1]).not.toContain('"');
-		const decodedConfig = match![1]!
-			.replace(/&quot;/g, '"')
-			.replace(/&#39;/g, "'")
-			.replace(/&lt;/g, "<")
-			.replace(/&gt;/g, ">")
-			.replace(/&amp;/g, "&");
-		const parsedConfig = JSON.parse(decodedConfig) as { theme?: string };
-		expect(parsedConfig.theme).toBe('default"};alert(1);//');
-		const parsedSchema = JSON.parse(match![2]!) as {
-			paths: Record<string, { get?: { description?: string } }>;
-		};
-		expect(parsedSchema.paths["/test/xss-desc"]?.get?.description).toBe(
-			xssDescription,
-		);
-	});
-
-	it("supports custom self-hosted scriptUrl and rejects unsafe or relative schemes", async () => {
-		const { auth: selfHostedAuth } = await getTestInstance({
-			plugins: [openAPI({ scriptUrl: "/vendor/scalar.js" })],
-		});
-		const selfHostedHtml = await (
-			await selfHostedAuth.handler(
-				new Request("http://localhost:3000/api/auth/reference"),
-			)
-		).text();
-		expect(selfHostedHtml).toContain(
-			'<script src="/vendor/scalar.js"></script>',
-		);
-		expect(selfHostedHtml).not.toContain("integrity=");
-		expect(selfHostedHtml).not.toContain("crossorigin=");
-
-		const { auth: customCdnAuth } = await getTestInstance({
-			plugins: [
-				openAPI({
-					scriptUrl: "https://cdn.example.com/scalar.js",
-				}),
-			],
-		});
-		const customCdnHtml = await (
-			await customCdnAuth.handler(
-				new Request("http://localhost:3000/api/auth/reference"),
-			)
-		).text();
-		expect(customCdnHtml).toContain(
-			'<script src="https://cdn.example.com/scalar.js"></script>',
-		);
-		expect(customCdnHtml).not.toContain("integrity=");
-
-		expect(() => openAPI({ scriptUrl: "javascript:alert(1)" })).toThrow();
-		expect(() =>
-			openAPI({ scriptUrl: "//evil.example.com/scalar.js" }),
-		).toThrow();
-		expect(() =>
-			openAPI({ scriptUrl: "/\\evil.example.com/scalar.js" }),
-		).toThrow();
-		expect(() => openAPI({ scriptUrl: "scalar.js" })).toThrow();
-		expect(() => openAPI({ scriptUrl: "" })).toThrow();
+	it("should only use media type object fields in request and response content", async () => {
+		const schema = await authWithAnonymous.api.generateOpenAPISchema();
+		const paths = schema.paths as Record<string, Path>;
+		const methods = ["get", "post", "put", "patch", "delete"] as const;
+		const mediaTypeFields = new Set([
+			"schema",
+			"example",
+			"examples",
+			"encoding",
+		]);
+		const unexpected: string[] = [];
+		for (const [path, item] of Object.entries(paths)) {
+			for (const method of methods) {
+				const operation = item[method];
+				if (!operation) continue;
+				const contents: [string, Record<string, object | undefined>?][] = [
+					["requestBody", operation.requestBody?.content],
+					...Object.entries(operation.responses ?? {}).map(
+						([status, response]): [
+							string,
+							Record<string, object | undefined>?,
+						] => [status, response.content],
+					),
+				];
+				for (const [where, content] of contents) {
+					for (const [mediaType, media] of Object.entries(content ?? {})) {
+						for (const field of Object.keys(media ?? {})) {
+							if (!mediaTypeFields.has(field) && !field.startsWith("x-")) {
+								unexpected.push(
+									`${method} ${path} ${where} ${mediaType} ${field}`,
+								);
+							}
+						}
+					}
+				}
+			}
+		}
+		expect(unexpected).toEqual([]);
+		expect(
+			paths["/delete-anonymous-user"]?.post?.responses?.["400"]?.content?.[
+				"application/json"
+			]?.schema?.required,
+		).toEqual(["message"]);
 	});
 });

@@ -1,4 +1,21 @@
 paths:
+  .github/workflows/*.yml:
+    ignore:
+      # GitHub supports queue: max for concurrency groups, but actionlint does not yet.
+      #
+      # GitHub: https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
+      # actionlint: https://github.com/rhysd/actionlint/issues/657
+      - 'unexpected key "queue" for "concurrency" section'
+      # GitHub supports job.workflow_* for reusable workflow identity, but actionlint does not yet recognize these fields.
+      #
+      # GitHub: https://docs.github.com/actions/reference/workflows-and-actions/contexts#job-context
+      # actionlint: https://github.com/rhysd/actionlint/issues/705
+      - 'property "workflow_(repository|sha)" is not defined in object type'
+      # GitHub supports $/ references to actions in the same repository, but actionlint does not yet.
+      #
+      # GitHub: https://docs.github.com/actions/how-tos/write-workflows/choose-what-workflows-do/find-and-customize-actions#adding-an-action-from-the-same-repository
+      # actionlint: https://github.com/rhysd/actionlint/issues/711
+      - 'specifying action "\$/[^"]+" in invalid format because ref is missing'
   .github/workflows/ci.yml:
     ignore:
       # GitHub supports parallel steps (background, wait, parallel), but actionlint does not yet.
@@ -15,10 +32,3 @@ paths:
       # actionlint: https://github.com/rhysd/actionlint/issues/693
       - 'unexpected key "background" for step to run shell command'
       - 'step must run script with "run" section or run action with "uses" section'
-  .github/workflows/release.yml:
-    ignore:
-      # GitHub supports job.workflow_* for reusable workflow identity, but actionlint does not yet recognize these fields.
-      #
-      # GitHub: https://docs.github.com/actions/reference/workflows-and-actions/contexts#job-context
-      # actionlint: https://github.com/rhysd/actionlint/issues/705
-      - 'property "workflow_(repository|sha)" is not defined in object type'

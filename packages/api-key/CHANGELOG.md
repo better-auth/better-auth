@@ -1,5 +1,15 @@
 # @better-auth/api-key
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13593](https://github.com/better-auth/better-auth/pull/13593) [`8a1386d`](https://github.com/better-auth/better-auth/commit/8a1386d9873760078549910703a9f191b0466aeb) Thanks [@bytaesu](https://github.com/bytaesu)! - API key verifications rejected by the rate limit no longer use up the key's `remaining` quota, so retries after a `RATE_LIMITED` error can no longer exhaust or delete the key.
+
+- [#13502](https://github.com/better-auth/better-auth/pull/13502) [`7243d4f`](https://github.com/better-auth/better-auth/commit/7243d4fe2e1c6ab035609db7dbc86d1907601edb) Thanks [@asaf5767](https://github.com/asaf5767)! - API-key sessions for keys without an expiry now last for `session.expiresIn` seconds. Previously the mocked session treated that value as milliseconds, so a one-hour session expired after about four seconds.
+
+## 1.7.31
+
 ## 1.7.30
 
 ## 1.7.29

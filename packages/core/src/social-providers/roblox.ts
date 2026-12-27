@@ -43,13 +43,7 @@ export const roblox = (options: RobloxOptions) => {
 		id: "roblox",
 		name: "Roblox",
 		accountSubject: ({ profile }) => profile.sub,
-		createAuthorizationURL({
-			state,
-			scopes,
-			codeVerifier,
-			redirectURI,
-			additionalParams,
-		}) {
+		createAuthorizationURL({ state, scopes, redirectURI, additionalParams }) {
 			const _scopes = options.disableDefaultScope ? [] : ["openid", "profile"];
 			if (options.scope) _scopes.push(...options.scope);
 			if (scopes) _scopes.push(...scopes);
@@ -59,16 +53,14 @@ export const roblox = (options: RobloxOptions) => {
 				authorizationEndpoint: "https://apis.roblox.com/oauth/v1/authorize",
 				scopes: _scopes,
 				state,
-				codeVerifier,
 				redirectURI,
 				prompt: options.prompt || "select_account consent",
 				additionalParams,
 			});
 		},
-		validateAuthorizationCode: async ({ code, codeVerifier, redirectURI }) => {
+		validateAuthorizationCode: async ({ code, redirectURI }) => {
 			return validateAuthorizationCode({
 				code,
-				codeVerifier,
 				redirectURI: options.redirectURI || redirectURI,
 				options,
 				tokenEndpoint,

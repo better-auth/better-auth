@@ -1,11 +1,13 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { API_KEY_ERROR_CODES as ERROR_CODES } from "../error-codes";
 
 export function deleteAllExpiredApiKeysEndpoint({
-	deleteExpiredApiKeys,
+	deleteAllExpiredApiKeys,
 }: {
-	deleteExpiredApiKeys(ctx: AuthContext): Promise<void>;
+	deleteAllExpiredApiKeys(
+		ctx: AuthContext,
+		byPassLastCheckTime?: boolean | undefined,
+	): Promise<void>;
 }) {
 	return createAuthEndpoint.serverOnly(
 		{
@@ -13,15 +15,15 @@ export function deleteAllExpiredApiKeysEndpoint({
 		},
 		async (ctx) => {
 			try {
-				await deleteExpiredApiKeys(ctx.context);
+				await deleteAllExpiredApiKeys(ctx.context, true);
 			} catch (error) {
-				ctx.context.logger.error("Failed to delete expired API keys:", error);
+				ctx.context.logger.error(
+					"[API KEY PLUGIN] Failed to delete expired API keys:",
+					error,
+				);
 				return ctx.json({
 					success: false,
-					error: {
-						code: ERROR_CODES.FAILED_TO_DELETE_EXPIRED_API_KEYS.code,
-						message: ERROR_CODES.FAILED_TO_DELETE_EXPIRED_API_KEYS.message,
-					},
+					error: error,
 				});
 			}
 

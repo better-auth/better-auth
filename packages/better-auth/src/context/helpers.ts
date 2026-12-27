@@ -14,18 +14,12 @@ import { createCookieGetter, getCookies } from "../cookies";
 import { createInternalAdapter } from "../db";
 import { isPromise } from "../utils/is-promise";
 import {
-	getConfiguredBaseURL,
+	getBaseURL,
 	getOrigin,
 	isDynamicBaseURLConfig,
 	isRequestLike,
 	resolveBaseURL,
 } from "../utils/url";
-
-type TrustedOriginsResolver = Exclude<
-	NonNullable<BetterAuthOptions["trustedOrigins"]>,
-	string[]
->;
-const staticOriginsByResolver = new WeakMap<TrustedOriginsResolver, string[]>();
 
 export async function runPluginInit(context: AuthContext) {
 	let options = context.options;
@@ -77,7 +71,7 @@ export async function runPluginInit(context: AuthContext) {
 			(s): s is Exclude<typeof s, string[]> => typeof s === "function",
 		);
 		if (dynamicOrigins.length > 0) {
-			const resolveTrustedOrigins: TrustedOriginsResolver = async (request) => {
+			options.trustedOrigins = async (request) => {
 				const resolved = await Promise.all(
 					dynamicOrigins.map((fn) => fn(request)),
 				);
@@ -85,8 +79,6 @@ export async function runPluginInit(context: AuthContext) {
 					(v): v is string => typeof v === "string" && v !== "",
 				);
 			};
-			staticOriginsByResolver.set(resolveTrustedOrigins, staticOrigins);
-			options.trustedOrigins = resolveTrustedOrigins;
 		} else {
 			options.trustedOrigins = staticOrigins;
 		}
@@ -130,8 +122,8 @@ export function getInternalPlugins(options: BetterAuthOptions) {
 export async function getTrustedOrigins(
 	options: BetterAuthOptions,
 	request?: Request,
-) {
-	const staticOrigins: string[] = [];
+): Promise<string[]> {
+	const trustedOrigins: (string | undefined | null)[] = [];
 
 	if (isDynamicBaseURLConfig(options.baseURL)) {
 		const allowedHosts = options.baseURL.allowedHosts;
@@ -139,59 +131,46 @@ export async function getTrustedOrigins(
 		for (const host of allowedHosts) {
 			if (!host.includes("://")) {
 				if (!proto || proto === "https" || proto === "auto") {
-					staticOrigins.push(`https://${host}`);
+					trustedOrigins.push(`https://${host}`);
 				}
 				if (proto === "http" || proto === "auto" || isLoopbackHost(host)) {
-					staticOrigins.push(`http://${host}`);
+					trustedOrigins.push(`http://${host}`);
 				}
 			} else {
-				staticOrigins.push(host);
+				trustedOrigins.push(host);
 			}
 		}
 
 		if (options.baseURL.fallback) {
 			try {
-				staticOrigins.push(new URL(options.baseURL.fallback).origin);
+				trustedOrigins.push(new URL(options.baseURL.fallback).origin);
 			} catch {}
 		}
 	} else {
-		const baseURL = getConfiguredBaseURL(
+		const baseURL = getBaseURL(
 			typeof options.baseURL === "string" ? options.baseURL : undefined,
 			options.basePath,
+			request,
 		);
 		if (baseURL) {
-			staticOrigins.push(new URL(baseURL).origin);
+			trustedOrigins.push(new URL(baseURL).origin);
 		}
 	}
 
-	if (Array.isArray(options.trustedOrigins)) {
-		staticOrigins.push(...options.trustedOrigins);
+	if (options.trustedOrigins) {
+		if (Array.isArray(options.trustedOrigins)) {
+			trustedOrigins.push(...options.trustedOrigins);
+		}
+		if (typeof options.trustedOrigins === "function") {
+			const validOrigins = await options.trustedOrigins(request);
+			trustedOrigins.push(...validOrigins);
+		}
 	}
-	const requestOrigins =
-		typeof options.trustedOrigins === "function"
-			? await options.trustedOrigins(request)
-			: [];
-	const envOrigins = env.BETTER_AUTH_TRUSTED_ORIGINS?.split(",") ?? [];
-	const mergedStaticOrigins =
-		typeof options.trustedOrigins === "function"
-			? (staticOriginsByResolver.get(options.trustedOrigins) ?? [])
-			: [];
-
-	return {
-		trustedOrigins: [...staticOrigins, ...requestOrigins, ...envOrigins].filter(
-			(origin): origin is string => Boolean(origin),
-		),
-		configuredTrustedOrigins: [
-			...staticOrigins,
-			...mergedStaticOrigins,
-			...envOrigins,
-		]
-			.filter(
-				(origin) => origin && !origin.includes("*") && !origin.includes("?"),
-			)
-			.map(getOrigin)
-			.filter((origin): origin is string => origin !== null),
-	};
+	const envTrustedOrigins = env.BETTER_AUTH_TRUSTED_ORIGINS;
+	if (envTrustedOrigins) {
+		trustedOrigins.push(...envTrustedOrigins.split(","));
+	}
+	return trustedOrigins.filter((v): v is string => Boolean(v));
 }
 
 /**
@@ -293,12 +272,10 @@ export async function resolveRequestContext(
 	} else {
 		callbackRequest = undefined;
 	}
-	const { trustedOrigins, configuredTrustedOrigins } = await getTrustedOrigins(
+	resolved.trustedOrigins = await getTrustedOrigins(
 		trustedOriginOptions,
 		callbackRequest,
 	);
-	resolved.trustedOrigins = trustedOrigins;
-	resolved.configuredTrustedOrigins = configuredTrustedOrigins;
 	resolved.trustedProviders = await getTrustedProviders(
 		resolved.options,
 		callbackRequest,

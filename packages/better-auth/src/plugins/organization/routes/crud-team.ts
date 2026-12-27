@@ -3,7 +3,6 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx } from "../../../api";
@@ -15,7 +14,7 @@ import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import { hasPermission } from "../has-permission";
-import type { Invitation, TeamMember } from "../schema";
+import type { TeamMember } from "../schema";
 import { teamSchema } from "../schema";
 import type { OrganizationOptions } from "../types";
 
@@ -146,12 +145,7 @@ export const createTeam = <O extends OrganizationOptions>(options: O) => {
 				}
 			}
 
-			const teamCount = await (
-				await getCurrentAdapter(ctx.context.adapter)
-			).count({
-				model: "team",
-				where: [{ field: "organizationId", value: organizationId }],
-			});
+			const existingTeams = await adapter.listTeams(organizationId);
 			const maximum =
 				typeof ctx.context.orgOptions.teams?.maximumTeams === "function"
 					? await ctx.context.orgOptions.teams?.maximumTeams(
@@ -163,7 +157,7 @@ export const createTeam = <O extends OrganizationOptions>(options: O) => {
 						)
 					: ctx.context.orgOptions.teams?.maximumTeams;
 
-			const maxTeamsReached = maximum ? teamCount >= maximum : false;
+			const maxTeamsReached = maximum ? existingTeams.length >= maximum : false;
 			if (maxTeamsReached) {
 				throw APIError.from(
 					"BAD_REQUEST",
@@ -358,22 +352,10 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 
 				// Drop the removed team from pending invitations so they stay
 				// acceptable; an emptied list degrades to an org-level invitation.
+				const pendingInvitations = await adapter.findPendingInvitations({
+					organizationId,
+				});
 				const trx = await getCurrentAdapter(ctx.context.adapter);
-				const pendingInvitations = await findAllPages<Invitation>(
-					trx,
-					{
-						model: "invitation",
-						where: [
-							{ field: "organizationId", value: organizationId },
-							{ field: "status", value: "pending" },
-							{ field: "teamId", operator: "contains", value: team.id },
-						],
-					},
-					{
-						defaultPageSize:
-							ctx.context.options.advanced?.database?.defaultFindManyLimit,
-					},
-				);
 				for (const invitation of pendingInvitations) {
 					if (!("teamId" in invitation) || !invitation.teamId) {
 						continue;
@@ -800,18 +782,6 @@ export const setActiveTeam = <O extends OrganizationOptions>(options: O) =>
 				throw APIError.from(
 					"BAD_REQUEST",
 					ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
-				);
-			}
-
-			const isOrgMember = await adapter.checkMembership({
-				userId: session.user.id,
-				organizationId: activeOrganizationId,
-			});
-
-			if (!isOrgMember) {
-				throw APIError.from(
-					"FORBIDDEN",
-					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
 				);
 			}
 

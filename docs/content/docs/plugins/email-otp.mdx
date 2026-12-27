@@ -185,6 +185,8 @@ Once the user provides the OTP, use the `verifyEmail()` method to complete email
   ```
 </APIMethod>
 
+`verifyEmail()` does not sign in users whose email is already verified. To sign in with a code, use [`signIn.emailOtp()`](#sign-in-with-otp).
+
 ### Reset Password with OTP
 
 To reset the user's password with OTP, use the `emailOtp.requestPasswordReset()` method to send a "forget-password" OTP to the user's email address.
@@ -246,7 +248,7 @@ Then, use the `resetPassword()` method to reset the user's password.
   ```
 </APIMethod>
 
-If the new password is rejected, for example by the [Have I Been Pwned](/docs/plugins/have-i-been-pwned) plugin, the OTP isn't consumed and can be used again. If a later step of the reset fails, such as revoking sessions or saving the password, the OTP stays usable only when transactions are enabled for your database adapter and verification values are stored in the database. That is the default without secondary storage; with [secondary storage](/docs/concepts/database#secondary-storage), set [`verification.storeInDatabase: true`](/docs/reference/options#verification). A wrong OTP still counts toward [`allowedAttempts`](#options).
+If the new password is rejected, the user can try again with the same OTP. If the reset fails after that, they may need a new one. See [Failed Password Resets](/docs/authentication/email-password#failed-password-resets).
 
 ### Change Email with OTP
 
@@ -400,7 +402,7 @@ export const auth = betterAuth({
 
 * `generateOTP`: A function that generates the OTP. Defaults to a random 6-digit number.
 
-* `allowedAttempts`: The maximum number of attempts allowed for verifying an OTP. Defaults to `3`. Every wrong guess counts, including guesses made at the same time, and a successful `checkVerificationOtp()` call doesn't use an attempt. Once the limit is reached, further attempts return `TOO_MANY_ATTEMPTS` until the OTP expires or a new one is sent.
+* `allowedAttempts`: The maximum number of attempts allowed for verifying an OTP. Defaults to `3`. After exceeding this limit, the OTP becomes invalid and the user needs to request a new one.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"
@@ -420,7 +422,7 @@ When the maximum attempts are exceeded, the `verifyOTP`, `signIn.emailOtp`, `ver
 
 * `resendStrategy`: Controls what happens when a user requests a new OTP while an existing one is still valid. Defaults to `"rotate"`.
   * `"rotate"`: Always generates a new OTP (default behavior).
-  * `"reuse"`: Resends the same OTP and extends its expiry. With secondary storage only (when `verification.storeInDatabase` is not `true`), the resent code keeps its original expiry; set `verification.storeInDatabase: true` to extend it. This prevents multiple valid codes from existing simultaneously when emails are delayed. Only works when the OTP is recoverable (`plain`, `encrypted`, or custom encrypt/decrypt). Falls back to `"rotate"` when the OTP is hashed. If the allowed attempts have been exhausted, a fresh OTP is generated instead of reusing the exhausted one.
+  * `"reuse"`: Resends the same OTP and extends its expiry. This prevents multiple valid codes from existing simultaneously when emails are delayed. Only works when the OTP is recoverable (`plain`, `encrypted`, or custom encrypt/decrypt). Falls back to `"rotate"` when the OTP is hashed. If the allowed attempts have been exhausted, a fresh OTP is generated instead of reusing the exhausted one.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"

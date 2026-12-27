@@ -1,5 +1,25 @@
 # auth
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13599](https://github.com/better-auth/better-auth/pull/13599) [`6e557aa`](https://github.com/better-auth/better-auth/commit/6e557aa671bf3d957f37f8a55ee87e73e0ccad6b) Thanks [@bytaesu](https://github.com/bytaesu)! - `auth generate` and `auth migrate` now load auth configs that import `server-only`. Before, the CLI stopped and asked you to remove the import temporarily.
+
+- Updated dependencies [[`bd4a281`](https://github.com/better-auth/better-auth/commit/bd4a281c06d49ace8ae94ce71f07b6c300ec1fa5), [`e1f666d`](https://github.com/better-auth/better-auth/commit/e1f666dd6ae60964c7db8ad9abe6a50b4fd53e02), [`4e16297`](https://github.com/better-auth/better-auth/commit/4e1629720e58541f65902606f2be3862bcc7a0fc), [`92132d8`](https://github.com/better-auth/better-auth/commit/92132d81cd99b54b9e6bf549c5c4de7896c8956d), [`96a11e7`](https://github.com/better-auth/better-auth/commit/96a11e7e5713c242fc4e9b9c32c3925e656480a7), [`46cb2f0`](https://github.com/better-auth/better-auth/commit/46cb2f0a96bd62c9c789bcb11dd862da378dc14c), [`e12f106`](https://github.com/better-auth/better-auth/commit/e12f106bfc37be2c86f0da48cb67a1bfb5f58d0e), [`9488e7a`](https://github.com/better-auth/better-auth/commit/9488e7acc1c1fa6e8703fc2b6af582de13ea4df3), [`7da22ad`](https://github.com/better-auth/better-auth/commit/7da22ade25493792f550ff343969f021d97ee5ec), [`7da22ad`](https://github.com/better-auth/better-auth/commit/7da22ade25493792f550ff343969f021d97ee5ec), [`52fab01`](https://github.com/better-auth/better-auth/commit/52fab016a7663af0c6f312fa9ecabcb91f57e316), [`02b3578`](https://github.com/better-auth/better-auth/commit/02b3578af8e63a51b3f91648b084c038122085cb), [`0fde9c0`](https://github.com/better-auth/better-auth/commit/0fde9c0e94b1cf688d81f1aa961f93f73035e2eb), [`2d21c77`](https://github.com/better-auth/better-auth/commit/2d21c77580b093f409fca4570e563c67a314ebb9), [`503b3ef`](https://github.com/better-auth/better-auth/commit/503b3ef6a1401b99d562783b068bf0e95415c1f9), [`a099ddb`](https://github.com/better-auth/better-auth/commit/a099ddb257c8224f710d6cde232dac860079076c), [`b15d1a7`](https://github.com/better-auth/better-auth/commit/b15d1a7057a2623f9cd147ce5b2d1cea8c8dd84b), [`624085f`](https://github.com/better-auth/better-auth/commit/624085f15891d9f5bdbc0925a2c12d2fa12cf528)]:
+  - better-auth@1.7.32
+  - @better-auth/core@1.7.32
+  - @better-auth/telemetry@1.7.32
+
+## 1.7.31
+
+### Patch Changes
+
+- Updated dependencies [[`9ec7f6c`](https://github.com/better-auth/better-auth/commit/9ec7f6cf1b7e6f4b0990fc3ce2fe725bc733e5b5), [`97d4a41`](https://github.com/better-auth/better-auth/commit/97d4a418c4360ceb898e3e922f601831a8f6b8a3), [`648f2e1`](https://github.com/better-auth/better-auth/commit/648f2e157d0ed955e756354ba054ae8e52e4d89d), [`9ec7f6c`](https://github.com/better-auth/better-auth/commit/9ec7f6cf1b7e6f4b0990fc3ce2fe725bc733e5b5), [`75bfb5e`](https://github.com/better-auth/better-auth/commit/75bfb5e4397c20bb3a0da46f3e24cc4a8b31c1be), [`cc5e5c3`](https://github.com/better-auth/better-auth/commit/cc5e5c372ebb501be612e39dec0da8703a300e38), [`9e4b5ce`](https://github.com/better-auth/better-auth/commit/9e4b5ceb22dea20ea01d94b7e0ac8f8b89c95465), [`6bb25a5`](https://github.com/better-auth/better-auth/commit/6bb25a5764be15d72e1973e6cd284818e08005e9), [`0caccfd`](https://github.com/better-auth/better-auth/commit/0caccfd7d5b0513d031328ae25ed3945e78c445b), [`c6ca8a7`](https://github.com/better-auth/better-auth/commit/c6ca8a7272806d2b935df10f66a5d27ca67eaf8b), [`7c909b2`](https://github.com/better-auth/better-auth/commit/7c909b2001d35b5bfe8f920c95c6c08e980f6ab8)]:
+  - better-auth@1.7.31
+  - @better-auth/core@1.7.31
+  - @better-auth/telemetry@1.7.31
+
 ## 1.7.30
 
 ### Patch Changes

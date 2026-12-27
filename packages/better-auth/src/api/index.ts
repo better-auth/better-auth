@@ -15,10 +15,9 @@ import {
 } from "@better-auth/core/instrumentation";
 import { normalizePathname } from "@better-auth/core/utils/url";
 import type { Endpoint, Middleware } from "better-call";
-import { createRouter, toResponse } from "better-call";
+import { createRouter } from "better-call";
 import type { OverrideMerge, UnionToIntersection } from "../types";
 import { isAPIError } from "../utils/is-api-error";
-import { mergeAPIErrorHeaders } from "./dispatch";
 import { originCheckMiddleware } from "./middlewares";
 import { onRequestRateLimit } from "./rate-limiter";
 import {
@@ -56,6 +55,45 @@ import {
 } from "./routes";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
+function isRoutable(endpoint: Endpoint) {
+	return !!endpoint.path && !endpoint.options?.metadata?.SERVER_ONLY;
+}
+
+function httpRoute(endpoint: Endpoint) {
+	if (!isRoutable(endpoint)) return;
+	const methods = [...new Set([endpoint.options?.method].flat())].sort();
+	return `${methods} ${endpoint.path}`;
+}
+
+function resolvePluginEndpoints(plugins: BetterAuthOptions["plugins"]) {
+	const endpoints = new Map<string, { pluginId: string; endpoint: Endpoint }>();
+	const overrides: {
+		key: string;
+		pluginId: string;
+		previousPluginId: string;
+	}[] = [];
+
+	for (const plugin of plugins ?? []) {
+		for (const [key, endpoint] of Object.entries(plugin.endpoints ?? {})) {
+			const previous = endpoints.get(key);
+			// Re-defining a key on the same route is how plugins replace a handler.
+			if (previous && httpRoute(previous.endpoint) !== httpRoute(endpoint)) {
+				overrides.push({
+					key,
+					pluginId: plugin.id,
+					previousPluginId: previous.pluginId,
+				});
+			}
+			endpoints.set(key, {
+				pluginId: plugin.id,
+				endpoint,
+			});
+		}
+	}
+
+	return { endpoints, overrides };
+}
+
 export function checkEndpointConflicts(
 	options: BetterAuthOptions,
 	logger: InternalLogger,
@@ -65,39 +103,38 @@ export function checkEndpointConflicts(
 		{ pluginId: string; endpointKey: string; methods: string[] }[]
 	>();
 
-	options.plugins?.forEach((plugin) => {
-		if (plugin.endpoints) {
-			for (const [key, endpoint] of Object.entries(plugin.endpoints)) {
-				if (
-					endpoint &&
-					"path" in endpoint &&
-					typeof endpoint.path === "string"
-				) {
-					const path = endpoint.path;
-					let methods: string[] = [];
-					if (endpoint.options && "method" in endpoint.options) {
-						if (Array.isArray(endpoint.options.method)) {
-							methods = endpoint.options.method;
-						} else if (typeof endpoint.options.method === "string") {
-							methods = [endpoint.options.method];
-						}
-					}
-					if (methods.length === 0) {
-						methods = ["*"];
-					}
+	const { endpoints, overrides } = resolvePluginEndpoints(options.plugins);
+	for (const { key, pluginId, previousPluginId } of overrides) {
+		logger.warn(
+			`Plugin "${pluginId}" replaces endpoint "${key}" from plugin "${previousPluginId}" with a different route.`,
+		);
+	}
 
-					if (!endpointRegistry.has(path)) {
-						endpointRegistry.set(path, []);
-					}
-					endpointRegistry.get(path)!.push({
-						pluginId: plugin.id,
-						endpointKey: key,
-						methods,
-					});
+	for (const [key, { pluginId, endpoint }] of endpoints) {
+		if (isRoutable(endpoint)) {
+			const path = endpoint.path;
+			let methods: string[] = [];
+			if (endpoint.options && "method" in endpoint.options) {
+				if (Array.isArray(endpoint.options.method)) {
+					methods = endpoint.options.method;
+				} else if (typeof endpoint.options.method === "string") {
+					methods = [endpoint.options.method];
 				}
 			}
+			if (methods.length === 0) {
+				methods = ["*"];
+			}
+
+			if (!endpointRegistry.has(path)) {
+				endpointRegistry.set(path, []);
+			}
+			endpointRegistry.get(path)!.push({
+				pluginId,
+				endpointKey: key,
+				methods,
+			});
 		}
-	});
+	}
 
 	const conflicts: {
 		path: string;
@@ -129,7 +166,7 @@ export function checkEndpointConflicts(
 			}
 
 			if (hasConflict) {
-				const uniquePlugins = [...new Set(entries.map((e) => e.pluginId))];
+				const conflictingPlugins = new Set<string>();
 				const conflictingMethods: string[] = [];
 
 				for (const [method, plugins] of methodMap.entries()) {
@@ -139,12 +176,15 @@ export function checkEndpointConflicts(
 						(method !== "*" && methodMap.has("*"))
 					) {
 						conflictingMethods.push(method);
+						for (const pluginId of plugins) {
+							conflictingPlugins.add(pluginId);
+						}
 					}
 				}
 
 				conflicts.push({
 					path,
-					plugins: uniquePlugins,
+					plugins: [...conflictingPlugins],
 					conflictingMethods,
 				});
 			}
@@ -176,13 +216,12 @@ export function getEndpoints<Option extends BetterAuthOptions>(
 	options: Option,
 ) {
 	const withSpan = createWithSpan(options);
-	const pluginEndpoints =
-		options.plugins?.reduce<Record<string, Endpoint>>((acc, plugin) => {
-			return {
-				...acc,
-				...plugin.endpoints,
-			};
-		}, {}) ?? {};
+	const pluginEndpoints = Object.fromEntries(
+		Array.from(
+			resolvePluginEndpoints(options.plugins).endpoints,
+			([key, { endpoint }]) => [key, endpoint],
+		),
+	);
 
 	type PluginEndpoint = UnionToIntersection<
 		Option["plugins"] extends Array<infer T>
@@ -280,76 +319,6 @@ export const router = <Option extends BetterAuthOptions>(
 	const { api, middlewares } = getEndpoints(ctx, options);
 	const basePath = new URL(ctx.baseURL).pathname;
 
-	const reportError = async (e: unknown) => {
-		if (isAPIError(e) && e.status === "FOUND") {
-			return;
-		}
-		if (options.onAPIError?.throw) {
-			throw e;
-		}
-		if (options.onAPIError?.onError) {
-			try {
-				await options.onAPIError.onError(e, ctx);
-			} catch (hookError) {
-				ctx.logger.error("onAPIError.onError threw", hookError);
-			}
-			return;
-		}
-
-		const optLogLevel = options.logger?.level;
-		const log =
-			optLogLevel === "error" ||
-			optLogLevel === "warn" ||
-			optLogLevel === "debug"
-				? logger
-				: undefined;
-		if (options.logger?.disabled !== true) {
-			if (
-				e &&
-				typeof e === "object" &&
-				"message" in e &&
-				typeof e.message === "string"
-			) {
-				if (
-					e.message.includes("no column") ||
-					e.message.includes("column") ||
-					e.message.includes("relation") ||
-					e.message.includes("table") ||
-					e.message.includes("does not exist")
-				) {
-					ctx.logger?.error(e.message);
-					return;
-				}
-			}
-
-			if (isAPIError(e)) {
-				if (e.status === "INTERNAL_SERVER_ERROR") {
-					ctx.logger.error(e.status, e);
-				}
-				log?.error(e.message);
-			} else {
-				ctx.logger?.error(
-					e && typeof e === "object" && "name" in e ? (e.name as string) : "",
-					e,
-				);
-			}
-		}
-	};
-
-	// Answer every error here. Otherwise better-call's fallback also prints
-	// unexpected errors with console.error, bypassing the logger and onAPIError.
-	const onError = async (e: unknown): Promise<Response> => {
-		await reportError(e);
-		if (isAPIError(e)) {
-			const headers = mergeAPIErrorHeaders(e);
-			return toResponse(e, headers ? { headers } : undefined);
-		}
-		return new Response(null, {
-			status: 500,
-			statusText: "Internal Server Error",
-		});
-	};
-
 	return createRouter(api, {
 		routerContext: ctx,
 		openapi: {
@@ -423,7 +392,61 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 			return res;
 		},
-		onError,
+		async onError(e) {
+			if (isAPIError(e) && e.status === "FOUND") {
+				return;
+			}
+			if (options.onAPIError?.throw) {
+				throw e;
+			}
+			if (options.onAPIError?.onError) {
+				try {
+					await options.onAPIError.onError(e, ctx);
+				} catch (hookError) {
+					ctx.logger.error("onAPIError.onError threw", hookError);
+				}
+				return;
+			}
+
+			const optLogLevel = options.logger?.level;
+			const log =
+				optLogLevel === "error" ||
+				optLogLevel === "warn" ||
+				optLogLevel === "debug"
+					? logger
+					: undefined;
+			if (options.logger?.disabled !== true) {
+				if (
+					e &&
+					typeof e === "object" &&
+					"message" in e &&
+					typeof e.message === "string"
+				) {
+					if (
+						e.message.includes("no column") ||
+						e.message.includes("column") ||
+						e.message.includes("relation") ||
+						e.message.includes("table") ||
+						e.message.includes("does not exist")
+					) {
+						ctx.logger?.error(e.message);
+						return;
+					}
+				}
+
+				if (isAPIError(e)) {
+					if (e.status === "INTERNAL_SERVER_ERROR") {
+						ctx.logger.error(e.status, e);
+					}
+					log?.error(e.message);
+				} else {
+					ctx.logger?.error(
+						e && typeof e === "object" && "name" in e ? (e.name as string) : "",
+						e,
+					);
+				}
+			}
+		},
 	});
 };
 

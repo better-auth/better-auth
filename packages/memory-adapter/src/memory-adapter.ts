@@ -211,7 +211,7 @@ export const memoryAdapter = (
 						}
 						// Handle string comparison
 						else if (typeof aValue === "string" && typeof bValue === "string") {
-							comparison = aValue < bValue ? -1 : aValue > bValue ? 1 : 0;
+							comparison = aValue.localeCompare(bValue);
 						}
 						// Handle date comparison
 						else if (aValue instanceof Date && bValue instanceof Date) {
@@ -230,9 +230,7 @@ export const memoryAdapter = (
 						}
 						// Fallback to string comparison
 						else {
-							const aString = String(aValue);
-							const bString = String(bValue);
-							comparison = aString < bString ? -1 : aString > bString ? 1 : 0;
+							comparison = String(aValue).localeCompare(String(bValue));
 						}
 
 						return sortBy.direction === "asc" ? comparison : -comparison;
@@ -245,6 +243,7 @@ export const memoryAdapter = (
 					modelKey: string,
 					join?: JoinConfig,
 					select?: string[],
+					sortBy?: { field: string; direction: "asc" | "desc" },
 				): any[] {
 					const baseRecords = (() => {
 						const table = activeDb[model];
@@ -333,42 +332,41 @@ export const memoryAdapter = (
 							}
 						};
 
-						let records = table.filter((record: any) => {
-							if (!where.length || where.length === 0) {
+						const andGroup = where.filter(
+							(clause) => clause.connector === "AND" || !clause.connector,
+						);
+						const orGroup = where.filter((clause) => clause.connector === "OR");
+
+						const records = table.filter((record: any) => {
+							if (!where.length) {
 								return true;
 							}
 
-							let result = evalClause(record, where[0]!);
-							for (const clause of where) {
-								const clauseResult = evalClause(record, clause);
+							const andMatches =
+								andGroup.length === 0 ||
+								andGroup.every((clause) => evalClause(record, clause));
+							const orMatches =
+								orGroup.length === 0 ||
+								orGroup.some((clause) => evalClause(record, clause));
 
-								if (clause.connector === "OR") {
-									result = result || clauseResult;
-								} else {
-									result = result && clauseResult;
-								}
-							}
-
-							return result;
+							return andMatches && orMatches;
 						});
-						if (select?.length && select.length > 0) {
-							records = records.map((record: any) =>
-								Object.fromEntries(
-									Object.entries(record).filter(([key]) =>
-										select.includes(
-											getDefaultFieldName({
-												model: modelKey,
-												field: key,
-											}),
-										),
-									),
-								),
-							);
-						}
-						return records;
+						return applySortToRecords(records, sortBy, modelKey);
 					})();
 
-					if (!join) return baseRecords;
+					// Sorting and joins read the full record, so only the output is narrowed.
+					const pickSelected = (record: Record<string, unknown>) => {
+						if (!select?.length) return record;
+						return Object.fromEntries(
+							Object.entries(record).filter(([key]) =>
+								select.includes(
+									getDefaultFieldName({ model: modelKey, field: key }),
+								),
+							),
+						);
+					};
+
+					if (!join) return baseRecords.map(pickSelected);
 
 					// Group results by base model and nest joined data as arrays
 					const grouped = new Map<string, any>();
@@ -379,7 +377,7 @@ export const memoryAdapter = (
 						const baseId = String(baseRecord.id);
 
 						if (!grouped.has(baseId)) {
-							const nested: Record<string, any> = { ...baseRecord };
+							const nested = { ...pickSelected(baseRecord) };
 
 							// Initialize joined data structures based on isUnique
 							for (const [joinModel, joinAttr] of Object.entries(join)) {
@@ -489,6 +487,7 @@ export const memoryAdapter = (
 							modelKey,
 							join,
 							select,
+							sortBy,
 						);
 
 						if (join) {
@@ -497,9 +496,6 @@ export const memoryAdapter = (
 							if (!resArray.length) {
 								return [];
 							}
-
-							// Apply sorting to nested objects
-							applySortToRecords(resArray, sortBy, modelKey);
 
 							// Apply offset and limit
 							let paginatedRecords = resArray;
@@ -515,7 +511,7 @@ export const memoryAdapter = (
 
 						// Without join - original logic
 						const resArray = res as any[];
-						let table = applySortToRecords(resArray, sortBy, modelKey);
+						let table = resArray;
 						if (offset !== undefined) {
 							table = table.slice(offset);
 						}

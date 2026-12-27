@@ -14,6 +14,7 @@ class WindowOnlineManager implements OnlineManager {
 	listeners = new Set<OnlineListener>();
 	// Runtimes such as React Native define navigator without onLine.
 	isOnline = globalThis.navigator?.onLine ?? true;
+	activeSetups = 0;
 
 	subscribe(listener: OnlineListener) {
 		this.listeners.add(listener);
@@ -35,6 +36,14 @@ class WindowOnlineManager implements OnlineManager {
 			return () => {};
 		}
 
+		// Events are missed while no client is mounted, so resample without
+		// notifying listeners. Mounted clients' listeners keep the state current.
+		const online = globalThis.navigator?.onLine;
+		if (this.activeSetups === 0 && typeof online === "boolean") {
+			this.isOnline = online;
+		}
+		this.activeSetups++;
+
 		// Cleanup can run after a test environment has removed this global.
 		const target = window;
 		const onOnline = () => this.setOnline(true);
@@ -43,7 +52,11 @@ class WindowOnlineManager implements OnlineManager {
 		target.addEventListener("online", onOnline, false);
 		target.addEventListener("offline", onOffline, false);
 
+		let active = true;
 		return () => {
+			if (!active) return;
+			active = false;
+			this.activeSetups--;
 			target.removeEventListener("online", onOnline, false);
 			target.removeEventListener("offline", onOffline, false);
 		};

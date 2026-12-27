@@ -132,7 +132,6 @@ export function createApiKey({
 			method: "POST",
 			body: createApiKeyBodySchema,
 			metadata: {
-				noStore: true,
 				openapi: {
 					description: "Create a new API key for a user",
 					responses: {

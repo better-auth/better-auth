@@ -13,7 +13,6 @@ type PendingHookFlags = {
 	 * Queued with its own `onError`, so it runs even after another hook failed.
 	 */
 	handled?: boolean;
-	rollback?: () => Promise<void>;
 };
 
 type PendingHook =
@@ -154,22 +153,6 @@ export const runWithTransaction = async <
 			const pendingSchemaCheck = runtimeSchemaCheckFor(adapter)?.();
 			if (pendingSchemaCheck) await pendingSchemaCheck;
 			let pendingHooks: HookContext["pendingHooks"] = [];
-			const rollBackPendingHooks = async () => {
-				for (const { rollback } of pendingHooks) {
-					try {
-						await rollback?.();
-					} catch (error) {
-						try {
-							logger.error(
-								"Failed to clean up rolled-back transaction work",
-								error,
-							);
-						} catch {
-							// Cleanup must not replace the transaction error.
-						}
-					}
-				}
-			};
 			let result: Awaited<R>;
 			let error: unknown;
 			let hasError = false;
@@ -177,7 +160,6 @@ export const runWithTransaction = async <
 				result = await adapter.transaction(async (trx) => {
 					// An adapter may run this callback again after a transient abort.
 					// Only the hooks of the attempt that commits may run.
-					await rollBackPendingHooks();
 					pendingHooks = [];
 					return als.run(
 						{
@@ -240,8 +222,6 @@ export const runWithTransaction = async <
 				// those writes still have to run. The original error wins over theirs.
 				if (adapter.options?.adapterConfig.transaction === false) {
 					await runPendingHooks("log");
-				} else {
-					await rollBackPendingHooks();
 				}
 				throw error;
 			}
@@ -270,8 +250,6 @@ export const queueAfterTransactionHook = async (
 	options?: {
 		/** Handles a queued hook failure after the surrounding work has committed. */
 		onError?: (error: unknown) => void | Promise<void>;
-		/** Cleans up staged work if the transaction attempt aborts. */
-		onRollback?: () => Promise<void>;
 	},
 ): Promise<void> => {
 	const executeHook = async () => {
@@ -296,7 +274,6 @@ export const queueAfterTransactionHook = async (
 		Object.assign(executeHook, {
 			run: executeHook,
 			handled: !!options?.onError,
-			rollback: options?.onRollback,
 		}),
 	);
 };

@@ -4,19 +4,12 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
 import type { JWTPayload, JWTVerifyResult } from "jose";
 import { jwtVerify } from "jose";
-import { JWSSignatureVerificationFailed, JWTExpired } from "jose/errors";
+import { JWTExpired } from "jose/errors";
 import * as z from "zod";
 import { setSessionCookie } from "../../cookies";
 import { signJWT } from "../../crypto/jwt";
-import { verifyWithSecrets } from "../../crypto/secrets";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
-import { assertCredentialLinkAuthority } from "../../utils/credential-link";
-import {
-	applyGenericResponseFloor,
-	encodeCallbackURL,
-} from "../../utils/generic-response";
-import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { safeCloneRequest } from "../../utils/request";
 import { originCheck } from "../middlewares";
 import { getSessionFromCtx } from "./session";
@@ -63,12 +56,6 @@ export async function sendVerificationEmailFn(
 			BASE_ERROR_CODES.VERIFICATION_EMAIL_NOT_ENABLED,
 		);
 	}
-	assertCredentialLinkAuthority(ctx.context);
-	const callbackURL = encodeCallbackURL(
-		ctx.body.callbackURL,
-		"/",
-		BASE_ERROR_CODES.INVALID_CALLBACK_URL,
-	);
 	const token = await createEmailVerificationToken(
 		ctx.context.secret,
 		user.email,
@@ -76,6 +63,9 @@ export async function sendVerificationEmailFn(
 		ctx.context.options.emailVerification?.expiresIn,
 		{ userId: user.id },
 	);
+	const callbackURL = ctx.body.callbackURL
+		? encodeURIComponent(ctx.body.callbackURL)
+		: encodeURIComponent("/");
 	const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
 	// Await directly: `runInBackgroundOrAwait` may defer work or swallow errors (see #8757).
 	// This path only runs once a real unverified user is known, so timing here does not weaken the unauthenticated anti-enumeration behavior above.
@@ -181,12 +171,6 @@ export const sendVerificationEmail = createAuthEndpoint(
 				BASE_ERROR_CODES.VERIFICATION_EMAIL_NOT_ENABLED,
 			);
 		}
-		assertCredentialLinkAuthority(ctx.context);
-		encodeCallbackURL(
-			ctx.body.callbackURL,
-			"/",
-			BASE_ERROR_CODES.INVALID_CALLBACK_URL,
-		);
 		const { email } = ctx.body;
 		const session = await getSessionFromCtx(ctx);
 		if (!session) {
@@ -196,21 +180,31 @@ export const sendVerificationEmail = createAuthEndpoint(
 			 * "email found and unverified" (slow external email-send) by
 			 * comparing response times.
 			 */
-			return applyGenericResponseFloor(async () => {
-				const user = await ctx.context.internalAdapter.findUserByEmail(email);
-				if (!user || user.user.emailVerified) {
-					await createEmailVerificationToken(
-						ctx.context.secret,
-						email,
-						undefined,
-						ctx.context.options.emailVerification?.expiresIn,
-					);
-				} else {
+			const MINIMUM_MS = 500;
+			const start = Date.now();
+			const user = await ctx.context.internalAdapter.findUserByEmail(email);
+			let error: unknown;
+			if (!user || user.user.emailVerified) {
+				await createEmailVerificationToken(
+					ctx.context.secret,
+					email,
+					undefined,
+					ctx.context.options.emailVerification?.expiresIn,
+				);
+			} else {
+				try {
 					await sendVerificationEmailFn(ctx, user.user);
+				} catch (e) {
+					error = e;
 				}
-				return ctx.json({
-					status: true,
-				});
+			}
+			const remaining = MINIMUM_MS - (Date.now() - start);
+			if (remaining > 0) {
+				await new Promise((resolve) => setTimeout(resolve, remaining));
+			}
+			if (error) throw error;
+			return ctx.json({
+				status: true,
 			});
 		}
 		if (session?.user.email.toLowerCase() !== email.toLowerCase()) {
@@ -307,23 +301,13 @@ export const verifyEmail = createAuthEndpoint(
 			throw APIError.from("UNAUTHORIZED", error);
 		}
 		const { token } = ctx.query;
-		let verified: { value: JWTVerifyResult<JWTPayload> } | null;
+		let jwt: JWTVerifyResult<JWTPayload>;
 		try {
-			verified = await verifyWithSecrets(
-				ctx.context.secretConfig,
-				async (secret) => {
-					try {
-						return await jwtVerify(token, new TextEncoder().encode(secret), {
-							algorithms: ["HS256"],
-						});
-					} catch (e) {
-						// jose checks the signature before the claims, so an expired
-						// token still reports `JWTExpired` for the secret that signed it.
-						if (e instanceof JWSSignatureVerificationFailed) {
-							return false;
-						}
-						throw e;
-					}
+			jwt = await jwtVerify(
+				token,
+				new TextEncoder().encode(ctx.context.secret),
+				{
+					algorithms: ["HS256"],
 				},
 			);
 		} catch (e) {
@@ -332,10 +316,6 @@ export const verifyEmail = createAuthEndpoint(
 			}
 			return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
 		}
-		if (!verified) {
-			return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
-		}
-		const jwt = verified.value;
 		const schema = z.object({
 			email: z.email(),
 			updateTo: z.string().optional(),
@@ -344,9 +324,6 @@ export const verifyEmail = createAuthEndpoint(
 		});
 		const parsed = schema.parse(jwt.payload);
 		if (parsed.updateTo) {
-			if (isPlaceholderEmail(parsed.updateTo)) {
-				return redirectOnError(BASE_ERROR_CODES.INVALID_EMAIL);
-			}
 			// A released address must not transfer links to its next owner.
 			if (!parsed.userId) {
 				return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
@@ -369,9 +346,6 @@ export const verifyEmail = createAuthEndpoint(
 				 * User clicks confirmation -> sends verification to new email
 				 */
 				case "change-email-confirmation": {
-					if (ctx.context.options.emailVerification?.sendVerificationEmail) {
-						assertCredentialLinkAuthority(ctx.context);
-					}
 					const newToken = await createEmailVerificationToken(
 						ctx.context.secret,
 						parsed.email,
@@ -456,9 +430,6 @@ export const verifyEmail = createAuthEndpoint(
 				 * - updates email immediately
 				 */
 				default: {
-					if (ctx.context.options.emailVerification?.sendVerificationEmail) {
-						assertCredentialLinkAuthority(ctx.context);
-					}
 					const updatedUser = await ctx.context.internalAdapter.updateUser(
 						boundUser.id,
 						{
