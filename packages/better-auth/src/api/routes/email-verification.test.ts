@@ -1254,6 +1254,49 @@ describe("Email Verification with cookie cache", () => {
 		expect(setCookie).not.toMatch(/better-auth\.session_data=[^;]/);
 	});
 
+	it("should not extend the session when the link is opened", async () => {
+		let token = "";
+		const { auth, client, cookieSetter, testUser } = await getTestInstance({
+			emailVerification: {
+				async sendVerificationEmail({ token: _token }) {
+					token = _token;
+				},
+			},
+			session: {
+				updateAge: 0,
+				cookieCache: {
+					enabled: true,
+				},
+			},
+		});
+		const headers = new Headers();
+		const signedIn = await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const ctx = await auth.$context;
+		const sessionToken = signedIn.data!.token;
+		const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+		await ctx.internalAdapter.updateSession(sessionToken, { expiresAt });
+		await auth.api.sendVerificationEmail({ body: { email: testUser.email } });
+
+		let setCookie = "";
+		await client.verifyEmail({
+			query: { token },
+			fetchOptions: {
+				headers,
+				onSuccess(context) {
+					setCookie = context.response.headers.get("set-cookie") || "";
+				},
+			},
+		});
+
+		expect(setCookie).toContain("better-auth.session_data=");
+		expect(setCookie).not.toContain("better-auth.session_token=");
+		const stored = await ctx.internalAdapter.findSession(sessionToken);
+		expect(stored?.session.expiresAt).toEqual(expiresAt);
+	});
+
 	it("should not mark another signed-in user as verified", async () => {
 		let token = "";
 		const { auth, client, cookieSetter, testUser } = await getTestInstance({

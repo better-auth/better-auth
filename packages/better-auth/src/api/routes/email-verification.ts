@@ -24,6 +24,7 @@ async function refreshCachedUser(ctx: GenericEndpointContext, user: User) {
 	}
 	const currentSession = await getSessionFromCtx(ctx, {
 		disableCookieCache: true,
+		disableRefresh: true,
 	});
 	if (currentSession?.user.id !== user.id) {
 		return;
