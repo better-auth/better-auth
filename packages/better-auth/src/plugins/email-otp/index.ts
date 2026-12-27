@@ -32,10 +32,10 @@ export type { EmailOTPOptions } from "./types";
 
 export const emailOTP = (options: EmailOTPOptions) => {
 	const opts = {
-		expiresIn: 5 * 60,
-		generateOTP: () => defaultOTPGenerator(options),
-		storeOTP: "plain",
 		...options,
+		expiresIn: options.expiresIn ?? 5 * 60,
+		generateOTP: options.generateOTP ?? (() => defaultOTPGenerator(options)),
+		storeOTP: options.storeOTP ?? "plain",
 	} satisfies EmailOTPOptions;
 
 	const sendVerificationOTPAction = sendVerificationOTP(opts);

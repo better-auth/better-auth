@@ -3592,3 +3592,68 @@ describe("trusted device on a custom-gated sign-in path", async () => {
 		).toMatchObject({ value: expect.any(String) });
 	});
 });
+
+describe("two-factor options passed as undefined", () => {
+	it("should send a 6-digit OTP when digits and storeOTP are undefined", async () => {
+		let OTP = "";
+		const { auth, signInWithTestUser, testUser } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [
+				twoFactor({
+					otpOptions: {
+						sendOTP({ otp }) {
+							OTP = otp;
+						},
+						digits: undefined,
+						storeOTP: undefined,
+					},
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.enableTwoFactor({
+			body: { password: testUser.password, method: "otp" },
+			headers,
+		});
+		const signInRes = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			asResponse: true,
+		});
+		const challenge = convertSetCookieToCookie(signInRes.headers);
+		await auth.api.sendTwoFactorOTP({ headers: challenge, body: {} });
+		expect(OTP).toMatch(/^\d{6}$/);
+		const verifyRes = await auth.api.verifyTwoFactorOTP({
+			headers: challenge,
+			body: { code: OTP },
+			asResponse: true,
+		});
+		expect(verifyRes.status).toBe(200);
+	});
+
+	it("should encrypt backup codes when storeBackupCodes is undefined", async () => {
+		const { auth, signInWithTestUser, testUser } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [
+				twoFactor({
+					backupCodeOptions: { storeBackupCodes: undefined },
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const enabled = await auth.api.enableTwoFactor({
+			body: { password: testUser.password },
+			headers,
+		});
+		if (enabled.method !== "totp") throw new Error("expected totp");
+		const session = await auth.api.getSession({ headers });
+		const ctx = await auth.$context;
+		const row = await ctx.adapter.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: session!.user.id }],
+		});
+		expect(row?.backupCodes).toBeDefined();
+		for (const code of enabled.backupCodes) {
+			expect(row?.backupCodes).not.toContain(code);
+		}
+	});
+});

@@ -122,8 +122,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 		options?.trustDeviceMaxAge ?? TRUST_DEVICE_COOKIE_MAX_AGE;
 	const allowPasswordless = options?.allowPasswordless;
 	const backupCodeOptions = {
-		storeBackupCodes: "encrypted",
 		...options?.backupCodeOptions,
+		storeBackupCodes:
+			options?.backupCodeOptions?.storeBackupCodes ?? "encrypted",
 	} satisfies BackupCodeOptions;
 	const totp = totp2fa({
 		...options?.totpOptions,

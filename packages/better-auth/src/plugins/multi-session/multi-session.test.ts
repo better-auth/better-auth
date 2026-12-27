@@ -487,3 +487,33 @@ describe("multi-session", async () => {
 		expect(otherAfter.data?.session.token).toBe(otherToken);
 	});
 });
+
+describe("multi-session options passed as undefined", () => {
+	it("should keep the default limit of 5 when maximumSessions is undefined", async () => {
+		const { client, cookieSetter } = await getTestInstance(
+			{
+				plugins: [multiSession({ maximumSessions: undefined })],
+			},
+			{
+				clientOptions: {
+					plugins: [multiSessionClient()],
+				},
+			},
+		);
+		const headers = new Headers();
+		for (let i = 0; i < 7; i++) {
+			await client.signUp.email(
+				{
+					email: `undefined-max-${i}@test.com`,
+					password: "password",
+					name: `User ${i}`,
+				},
+				{ headers, onSuccess: cookieSetter(headers) },
+			);
+		}
+		const res = await client.multiSession.listDeviceSessions({
+			fetchOptions: { headers },
+		});
+		expect(res.data).toHaveLength(5);
+	});
+});
