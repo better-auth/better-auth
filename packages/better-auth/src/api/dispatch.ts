@@ -15,6 +15,7 @@ import { kAPIErrorHeaderSymbol, toResponse } from "better-call";
 import { createDefu } from "defu";
 import { isAPIError } from "../utils/is-api-error";
 import { isRequestLike } from "../utils/url";
+import { omitSessionTokens } from "./session-token-response";
 
 /**
  * Input accepted by {@link dispatchAuthEndpoint}. `context` must already be a
@@ -410,7 +411,9 @@ export async function dispatchAuthEndpoint(
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
 					const responseHeaders = internalContext.context.responseHeaders;
 					return shouldReturnResponse
-						? toResponse(before, { headers: responseHeaders })
+						? toResponse(omitSessionTokens(before, internalContext.context), {
+								headers: responseHeaders,
+							})
 						: input.returnHeaders
 							? { headers: responseHeaders, response: before }
 							: before;
@@ -484,10 +487,13 @@ export async function dispatchAuthEndpoint(
 				}
 
 				return shouldReturnResponse
-					? toResponse(result.response, {
-							headers: result.headers ?? undefined,
-							status: result.status,
-						})
+					? toResponse(
+							omitSessionTokens(result.response, internalContext.context),
+							{
+								headers: result.headers ?? undefined,
+								status: result.status,
+							},
+						)
 					: input.returnHeaders
 						? input.returnStatus
 							? {

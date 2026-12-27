@@ -139,13 +139,18 @@ const sessions = await authClient.listSessions()
 
 When a user signs out of a device, the session is automatically ended. However, you can also end a session manually from any device the user is signed into.
 
-To end a session, use the `revokeSession` function. Just pass the session token as a parameter.
+To end a session, use the `revokeSession` function. Pass either the token or the ID of the session.
 
 ```ts title="auth-client.ts"
 import { authClient } from "@/lib/auth-client"
 
 await authClient.revokeSession({
     token: "session-token"
+})
+
+// or by ID
+await authClient.revokeSession({
+    sessionId: "session-id"
 })
 ```
 
@@ -210,6 +215,33 @@ await authClient.changePassword({
 ```
 
 For sessions stored in the database, the password change and the session revocation run in one transaction when transactions are enabled for your adapter, and the sessions are revoked first. If revocation fails, the request returns an error and the current password stays in place. Without transactions, a failure while saving the new password leaves the current password in place with the sessions already revoked. With [secondary storage](/docs/concepts/database#secondary-storage), sessions are removed from it after commit. A failure there is logged, the new password is kept, and those sessions can stay valid until they expire.
+
+### Keeping Session Tokens out of Responses
+
+By default, routes such as `/sign-in/email`, `/get-session`, and `/list-sessions` include session tokens in their JSON body. Browser apps that authenticate only with the httpOnly session cookie do not need them there, and any script on the page can read them. Set `exposeTokenInResponse` to `false` to leave them out:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth"
+
+export const auth = betterAuth({
+    session: {
+        exposeTokenInResponse: false // default: true
+    }
+})
+```
+
+This removes the `token` property from session objects, and any `token` property that holds the token of the current or newly created session. It applies to core and plugin routes. To act on a specific session, use its ID with [`revokeSession`](#revoke-session), or with the matching [admin](/docs/plugins/admin#revoke-user-session) and [multi-session](/docs/plugins/multi-session#set-active-session) methods.
+
+Some places still return the token:
+
+* Direct `auth.api` calls on the server, unless they return a `Response` (for example with `asResponse: true`).
+* The `set-auth-token` header of the [bearer plugin](/docs/plugins/bearer).
+* Flows that hand a token to a client on purpose: the `access_token` of the device authorization plugin and the completion page of the OAuth popup plugin.
+* A `Response` that your own endpoints or hooks build.
+
+<Callout type="info">
+  The inferred client types do not change with this option. `session.token` is still typed as a string on the client, but it is `undefined` at runtime.
+</Callout>
 
 ## Session Caching
 

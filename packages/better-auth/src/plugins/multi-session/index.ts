@@ -1,4 +1,7 @@
-import type { BetterAuthPlugin } from "@better-auth/core";
+import type {
+	BetterAuthPlugin,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import {
 	createAuthEndpoint,
 	createAuthMiddleware,
@@ -37,17 +40,31 @@ import { MULTI_SESSION_ERROR_CODES as ERROR_CODES } from "./error-codes";
 
 export { MULTI_SESSION_ERROR_CODES as ERROR_CODES } from "./error-codes";
 
-const setActiveSessionBodySchema = z.object({
-	sessionToken: z.string().meta({
-		description: "The session token to set as active",
+const setActiveSessionBodySchema = z.union([
+	z.object({
+		sessionToken: z.string().meta({
+			description: "The session token to set as active",
+		}),
 	}),
-});
+	z.object({
+		sessionId: z.string().meta({
+			description: "The id of the session to set as active",
+		}),
+	}),
+]);
 
-const revokeDeviceSessionBodySchema = z.object({
-	sessionToken: z.string().meta({
-		description: "The session token to revoke",
+const revokeDeviceSessionBodySchema = z.union([
+	z.object({
+		sessionToken: z.string().meta({
+			description: "The session token to revoke",
+		}),
 	}),
-});
+	z.object({
+		sessionId: z.string().meta({
+			description: "The id of the session to revoke",
+		}),
+	}),
+]);
 
 export const multiSession = (options?: MultiSessionConfig | undefined) => {
 	const opts = {
@@ -56,6 +73,37 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 	};
 
 	const isMultiSessionCookie = (key: string) => key.includes("_multi-");
+
+	/** Session tokens proven by the signed multi-session cookies of the request. */
+	const getDeviceSessionTokens = async (ctx: GenericEndpointContext) => {
+		const cookies = parseCookies(ctx.headers?.get("cookie") || "");
+		const tokens = await Promise.all(
+			[...cookies.keys()]
+				.filter(isMultiSessionCookie)
+				.map((key) => ctx.getSignedCookie(key, ctx.context.secret)),
+		);
+		return tokens.filter((token) => typeof token === "string");
+	};
+
+	/**
+	 * Resolves the session a request names by token or by id. An id is matched
+	 * only against sessions this device holds a signed cookie for.
+	 */
+	const resolveSessionToken = async (
+		ctx: GenericEndpointContext,
+		body: { sessionToken: string } | { sessionId: string },
+	) => {
+		if ("sessionToken" in body) return body.sessionToken;
+		const tokens = await getDeviceSessionTokens(ctx);
+		const sessions = tokens.length
+			? await ctx.context.internalAdapter.findSessions(tokens)
+			: [];
+		const match = sessions.find((s) => s.session.id === body.sessionId);
+		if (!match) {
+			throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_SESSION_TOKEN);
+		}
+		return match.session.token;
+	};
 
 	return {
 		id: "multi-session",
@@ -86,17 +134,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					const cookieHeader = ctx.headers?.get("cookie");
 					if (!cookieHeader) return ctx.json([]);
 
-					const cookies = Object.fromEntries(parseCookies(cookieHeader));
-					const sessionTokens = (
-						await Promise.all(
-							Object.entries(cookies)
-								.filter(([key]) => isMultiSessionCookie(key))
-								.map(
-									async ([key]) =>
-										await ctx.getSignedCookie(key, ctx.context.secret),
-								),
-						)
-					).filter((v) => typeof v === "string");
+					const sessionTokens = await getDeviceSessionTokens(ctx);
 
 					if (!sessionTokens.length) return ctx.json([]);
 					const sessions = await ctx.context.internalAdapter.findSessions(
@@ -168,7 +206,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					},
 				},
 				async (ctx) => {
-					const sessionToken = ctx.body.sessionToken;
+					const sessionToken = await resolveSessionToken(ctx, ctx.body);
 					const multiSessionCookieName = `${
 						ctx.context.authCookies.sessionToken.name
 					}_multi-${sessionToken.toLowerCase()}`;
@@ -252,7 +290,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					},
 				},
 				async (ctx) => {
-					const sessionToken = ctx.body.sessionToken;
+					const sessionToken = await resolveSessionToken(ctx, ctx.body);
 					const multiSessionCookieName = `${
 						ctx.context.authCookies.sessionToken.name
 					}_multi-${sessionToken.toLowerCase()}`;
@@ -280,18 +318,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 
 					const cookieHeader = ctx.headers?.get("cookie");
 					if (cookieHeader) {
-						const cookies = Object.fromEntries(parseCookies(cookieHeader));
-
-						const sessionTokens = (
-							await Promise.all(
-								Object.entries(cookies)
-									.filter(([key]) => isMultiSessionCookie(key))
-									.map(
-										async ([key]) =>
-											await ctx.getSignedCookie(key, ctx.context.secret),
-									),
-							)
-						).filter((v) => typeof v === "string");
+						const sessionTokens = await getDeviceSessionTokens(ctx);
 						const internalAdapter = ctx.context.internalAdapter;
 
 						if (sessionTokens.length > 0) {

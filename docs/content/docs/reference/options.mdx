@@ -462,7 +462,8 @@ export const auth = betterAuth({
 			enabled: true, // Enable caching session in cookie (default: `false`)	
 			maxAge: 300, // 5 minutes
 			strategy: "jwt"
-		}
+		},
+		exposeTokenInResponse: false, // Keep session tokens out of JSON response bodies (default: `true`)
 	},
 })
 ```
@@ -475,6 +476,7 @@ export const auth = betterAuth({
 * `storeSessionInDatabase`: Store session in database when secondary storage is provided (default: `false`)
 * `preserveSessionInDatabase`: Preserve session records in database when deleted from secondary storage (default: `false`)
 * `cookieCache`: Enable caching session in cookie
+* `exposeTokenInResponse`: Include session tokens in JSON response bodies (default: `true`). See [Keeping Session Tokens out of Responses](/docs/concepts/session-management#keeping-session-tokens-out-of-responses)
 
 ## `account`
 
