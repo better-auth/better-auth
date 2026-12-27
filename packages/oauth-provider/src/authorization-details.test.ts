@@ -762,3 +762,72 @@ describe("client_credentials with authorization_details", async () => {
 		).toBeUndefined();
 	});
 });
+
+describe("client metadata document refresh with validate-only extensions", async () => {
+	const validate = vi.fn(
+		({ client }: { client: { redirect_uris?: string[] } }) => {
+			if (
+				client.redirect_uris?.includes("https://blocked.example.com/callback")
+			) {
+				throw new Error("blocked redirect");
+			}
+		},
+	);
+	const { auth } = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+			}),
+			{
+				id: "validate-only-client-metadata",
+				init(ctx) {
+					extendOAuthProvider(ctx, {
+						clientMetadata: { validate },
+					});
+				},
+			} satisfies BetterAuthPlugin,
+		],
+	});
+	const context = await auth.$context;
+	const endpointContext = { context } as unknown as GenericEndpointContext;
+	const opts = (
+		context.getPlugin("oauth-provider") as {
+			options: Parameters<typeof registerClientMetadataDocument>[1];
+		}
+	).options;
+	const clientId = "https://client.example.com/validate-only.json";
+
+	it("runs a validate-only extension when a metadata document is refreshed", async () => {
+		const created = await registerClientMetadataDocument(
+			endpointContext,
+			opts,
+			{
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				metadata: {
+					client_id: clientId,
+					redirect_uris: ["https://client.example.com/callback"],
+					token_endpoint_auth_method: "none",
+				},
+			},
+		);
+		validate.mockClear();
+
+		await expect(
+			registerClientMetadataDocument(endpointContext, opts, {
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				existingClient: created.client,
+				metadata: {
+					client_id: clientId,
+					redirect_uris: ["https://blocked.example.com/callback"],
+					token_endpoint_auth_method: "none",
+				},
+			}),
+		).rejects.toThrow("blocked redirect");
+		expect(validate).toHaveBeenCalled();
+	});
+});

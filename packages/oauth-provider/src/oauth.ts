@@ -1153,7 +1153,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 												authorization_details: {
 													type: "string",
 													description:
-														"RFC 9396 authorization details as a JSON array, for the client_credentials grant",
+														"RFC 9396 authorization details for the client_credentials grant. POST /oauth2/token accepts only application/x-www-form-urlencoded, so send this field as a JSON array serialized into the form value.",
 												},
 											},
 											required: ["grant_type"],

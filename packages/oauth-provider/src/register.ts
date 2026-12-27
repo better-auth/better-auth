@@ -28,6 +28,7 @@ import {
 	getExtensionClientMetadataFields,
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
+	hasExtensionClientMetadata,
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
@@ -1432,7 +1433,7 @@ async function persistOAuthClientRegistration(
 				if (currentClient?.enableEndSession) assertEndSessionOrigins();
 				let metadata: Record<string, unknown> | null | undefined;
 				const registeredFields = getRegisteredClientMetadataFields(opts);
-				if (registeredFields.size > 0) {
+				if (hasExtensionClientMetadata(opts) || registeredFields.size > 0) {
 					const merged = stripReservedOAuthClientMetadataExtensions(
 						mergeDocumentExtensionMetadata(
 							registeredFields,
@@ -1441,7 +1442,11 @@ async function persistOAuthClientRegistration(
 						),
 					);
 					await validateExtensionClientMetadata(opts, body, merged);
-					metadata = merged && Object.keys(merged).length > 0 ? merged : null;
+					// A validate-only extension has no fields to persist. Leave the
+					// stored metadata alone unless this refresh owns registered fields.
+					if (registeredFields.size > 0) {
+						metadata = merged && Object.keys(merged).length > 0 ? merged : null;
+					}
 				}
 				// Server-owned fields (disabled, consent and logout settings, the
 				// ceiling) can change while this refresh fetches metadata, so the

@@ -63,11 +63,13 @@ export const ciba = (options: CibaOptions) => {
 	// object can serve several. Ping delivery trusts only these, never the list
 	// a request resolves, which can come from request input such as the Host
 	// header and so from the party the delivery check defends against.
-	let providerAuthorizationDetailsTypes: Record<string, unknown> | undefined;
 	const configuredOrigins = new WeakMap<object, (url: string) => boolean>();
 	const isConfiguredOrigin: IsConfiguredOrigin = (ctx, url) =>
 		configuredOrigins.get(ctx.context.tables)?.(url) ?? false;
-	const extension: OAuthProviderExtension = {
+	const extensionsByInstance = new WeakMap<object, OAuthProviderExtension>();
+	const createExtension = (
+		providerAuthorizationDetailsTypes: Record<string, unknown> | undefined,
+	): OAuthProviderExtension => ({
 		name: "ciba",
 		grants: {
 			[CIBA_GRANT_TYPE]: createCibaGrantHandler(resolvedOptions),
@@ -119,7 +121,8 @@ export const ciba = (options: CibaOptions) => {
 					}
 				: {}),
 		}),
-	};
+	});
+
 	return {
 		id: "ciba",
 		version: PACKAGE_VERSION,
@@ -127,8 +130,13 @@ export const ciba = (options: CibaOptions) => {
 		schema: mergeSchema(structuredClone(schema), options.schema),
 		init(ctx) {
 			configuredOrigins.set(ctx.tables, (url) => ctx.isTrustedOrigin(url));
-			providerAuthorizationDetailsTypes =
-				ctx.getPlugin("oauth-provider")?.options.authorizationDetailsTypes;
+			let extension = extensionsByInstance.get(ctx.tables);
+			if (!extension) {
+				extension = createExtension(
+					ctx.getPlugin("oauth-provider")?.options.authorizationDetailsTypes,
+				);
+				extensionsByInstance.set(ctx.tables, extension);
+			}
 			extendOAuthProvider(ctx, extension);
 		},
 		endpoints: {
