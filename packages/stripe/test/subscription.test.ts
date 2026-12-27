@@ -1848,6 +1848,61 @@ describe("stripe subscription", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/6863
 	 */
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13666
+	 */
+	test("should not start a new checkout while a subscription is past due", async ({
+		stripeMock,
+		memory,
+		stripeOptions,
+	}) => {
+		const { client, auth, sessionSetter } = await getTestInstance(
+			{
+				database: memory,
+				plugins: [stripe(stripeOptions)],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [stripeClient({ subscription: true })],
+				},
+			},
+		);
+		const ctx = await auth.$context;
+		const email = "past-due@email.com";
+		const userRes = await client.signUp.email(
+			{ ...testUser, email },
+			{ throw: true },
+		);
+		const headers = new Headers();
+		await client.signIn.email(
+			{ ...testUser, email },
+			{ throw: true, onSuccess: sessionSetter(headers) },
+		);
+
+		await client.subscription.upgrade({
+			plan: "starter",
+			fetchOptions: { headers },
+		});
+		// The renewal payment failed, so Stripe moved the subscription to past_due.
+		await ctx.adapter.update({
+			model: "subscription",
+			update: { status: "past_due", stripeSubscriptionId: "sub_past_due" },
+			where: [{ field: "referenceId", value: userRes.user.id }],
+		});
+		stripeMock.checkout.sessions.create.mockClear();
+
+		for (const subscriptionId of [undefined, "sub_past_due"]) {
+			const res = await client.subscription.upgrade({
+				plan: "starter",
+				subscriptionId,
+				fetchOptions: { headers },
+			});
+			expect(res.error?.code).toBe("SUBSCRIPTION_PAST_DUE");
+		}
+		expect(stripeMock.checkout.sessions.create).not.toHaveBeenCalled();
+	});
+
 	describe("trial abuse prevention", () => {
 		test("should check all subscriptions for trial history even when processing a specific incomplete subscription", async ({
 			stripeMock,

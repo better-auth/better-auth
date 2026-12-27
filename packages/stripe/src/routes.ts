@@ -569,6 +569,28 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				}
 			}
 
+			// A past_due subscription still belongs to the customer: Stripe keeps
+			// retrying its invoice, and it becomes active again if a retry succeeds.
+			// A new checkout now would leave two subscriptions that both bill.
+			const pastDueSubscription =
+				subscriptionToUpdate?.status === "past_due"
+					? subscriptionToUpdate
+					: !subscriptionToUpdate && !activeOrTrialingSubscription
+						? await ctx.context.adapter.findOne<Subscription>({
+								model: "subscription",
+								where: [
+									{ field: "referenceId", value: referenceId },
+									{ field: "status", value: "past_due" },
+								],
+							})
+						: null;
+			if (pastDueSubscription) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					STRIPE_ERROR_CODES.SUBSCRIPTION_PAST_DUE,
+				);
+			}
+
 			const activeSubscriptions = await client.subscriptions
 				.list({
 					customer: customerId,

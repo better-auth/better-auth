@@ -18,6 +18,8 @@ export const STRIPE_ERROR_CODES = defineErrorCodes({
 	EMAIL_VERIFICATION_REQUIRED:
 		"Email verification is required before you can subscribe to a plan",
 	SUBSCRIPTION_NOT_ACTIVE: "Subscription is not active",
+	SUBSCRIPTION_PAST_DUE:
+		"Subscription has a failed payment. Update the payment method instead of starting a new subscription",
 	/**
 	 * @deprecated Use `SUBSCRIPTION_NOT_PENDING_CHANGE` instead.
 	 */
