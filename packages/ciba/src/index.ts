@@ -63,6 +63,7 @@ export const ciba = (options: CibaOptions) => {
 	// object can serve several. Ping delivery trusts only these, never the list
 	// a request resolves, which can come from request input such as the Host
 	// header and so from the party the delivery check defends against.
+	let providerAuthorizationDetailsTypes: Record<string, unknown> | undefined;
 	const configuredOrigins = new WeakMap<object, (url: string) => boolean>();
 	const isConfiguredOrigin: IsConfiguredOrigin = (ctx, url) =>
 		configuredOrigins.get(ctx.context.tables)?.(url) ?? false;
@@ -93,7 +94,11 @@ export const ciba = (options: CibaOptions) => {
 				DETAILS_TYPES_FIELD,
 			],
 			validate: ({ client, metadata }) => {
-				validateRegisteredDetailsTypes(metadata, resolvedOptions);
+				validateRegisteredDetailsTypes(
+					metadata,
+					resolvedOptions,
+					Object.keys(providerAuthorizationDetailsTypes ?? {}),
+				);
 				if (client.grant_types?.includes(CIBA_GRANT_TYPE)) {
 					resolveCibaDelivery(metadata, resolvedOptions.deliveryModes);
 				}
@@ -122,6 +127,8 @@ export const ciba = (options: CibaOptions) => {
 		schema: mergeSchema(structuredClone(schema), options.schema),
 		init(ctx) {
 			configuredOrigins.set(ctx.tables, (url) => ctx.isTrustedOrigin(url));
+			providerAuthorizationDetailsTypes =
+				ctx.getPlugin("oauth-provider")?.options.authorizationDetailsTypes;
 			extendOAuthProvider(ctx, extension);
 		},
 		endpoints: {

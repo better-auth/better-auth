@@ -1,3 +1,4 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { generateRandomString } from "better-auth/crypto";
 import { generateCodeChallenge } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
@@ -8,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as z from "zod";
 import { extendOAuthProvider } from "./extensions";
 import { oauthProvider } from "./oauth";
+import { registerClientMetadataDocument } from "./register";
 
 const baseURL = "http://localhost:3000";
 const redirectUri = "https://rp.example.com/api/auth/callback/test";
@@ -253,6 +255,7 @@ describe("issueTokens with authorizationDetails", async () => {
 describe("client_credentials with authorization_details", async () => {
 	const apiResource = "https://api.example.com";
 	const filesResource = "https://files.example.com";
+	const readOnlyResource = "https://readonly.example.com";
 	const forged = [{ type: "forged" }];
 	const accountSchema = z.strictObject({
 		type: z.literal("account"),
@@ -297,6 +300,10 @@ describe("client_credentials with authorization_details", async () => {
 						customClaims: { authorization_details: forged },
 					},
 					filesResource,
+					{
+						identifier: readOnlyResource,
+						allowedScopes: ["accounts:read"],
+					},
 				],
 				customAccessTokenClaims: () => ({ authorization_details: forged }),
 				beforeTokenIssuance: ({ authorizationDetails }) => {
@@ -316,7 +323,7 @@ describe("client_credentials with authorization_details", async () => {
 	});
 	const { headers } = await signInWithTestUser();
 
-	async function createM2mClient(metadata?: Record<string, unknown>) {
+	async function createM2MClient(metadata?: Record<string, unknown>) {
 		return auth.api.adminCreateOAuthClient({
 			headers,
 			body: {
@@ -328,7 +335,7 @@ describe("client_credentials with authorization_details", async () => {
 		});
 	}
 
-	const client = await createM2mClient();
+	const client = await createM2MClient();
 
 	async function postToken(
 		body: Record<string, string>,
@@ -485,7 +492,7 @@ describe("client_credentials with authorization_details", async () => {
 	});
 
 	it("limits a client to its registered authorization_details_types (RFC 9396 §10)", async () => {
-		const restrictedClient = await createM2mClient({
+		const restrictedClient = await createM2MClient({
 			authorization_details_types: ["audit"],
 		});
 
@@ -519,7 +526,7 @@ describe("client_credentials with authorization_details", async () => {
 		"refuses to register authorization_details_types with %s",
 		async (_, types) => {
 			await expect(
-				createM2mClient({ authorization_details_types: types }),
+				createM2MClient({ authorization_details_types: types }),
 			).rejects.toMatchObject({ body: { error: "invalid_client_metadata" } });
 		},
 	);
@@ -537,6 +544,8 @@ describe("client_credentials with authorization_details", async () => {
 			}),
 		});
 		expect(okRes.status).toBe(201);
+		const registered = (await okRes.json()) as Record<string, unknown>;
+		expect(registered.authorization_details_types).toEqual(["account"]);
 
 		const badRes = await customFetchImpl(
 			`${baseURL}/api/auth/oauth2/register`,
@@ -631,5 +640,125 @@ describe("client_credentials with authorization_details", async () => {
 		expect(await res.json()).toMatchObject({
 			error: "invalid_authorization_details",
 		});
+	});
+
+	it("rejects a detail that needs a scope the resource removes", async () => {
+		const res = await postToken({
+			scope: "accounts:read accounts:write",
+			resource: readOnlyResource,
+			authorization_details: JSON.stringify([
+				{ type: "account", identifier: "acc_1", actions: ["write"] },
+			]),
+		});
+		expect(res.status).toBe(400);
+		expect(res.body.error).toBe("invalid_authorization_details");
+
+		const allowed = await postToken({
+			scope: "accounts:read accounts:write",
+			resource: readOnlyResource,
+			authorization_details: JSON.stringify([
+				{ type: "account", identifier: "acc_1", actions: ["read"] },
+			]),
+		});
+		expect(allowed.status).toBe(200);
+		expect(allowed.body.scope).toBe("accounts:read");
+		expect(allowed.body.authorization_details).toEqual([
+			{ type: "account", identifier: "acc_1", actions: ["read"] },
+		]);
+	});
+
+	it("rejects details when stored authorization_details_types is malformed", async () => {
+		const malformed = await createM2MClient();
+		const context = await auth.$context;
+		await context.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: malformed.client_id }],
+			update: {
+				metadata: { authorization_details_types: "account" },
+			},
+		});
+		const res = await postToken(
+			{
+				scope: "accounts:read",
+				authorization_details: JSON.stringify([{ type: "audit" }]),
+			},
+			malformed,
+		);
+		expect(res.status).toBe(400);
+		expect(res.body.error).toBe("invalid_authorization_details");
+	});
+
+	it("persists authorization_details_types across client metadata document refreshes", async () => {
+		const context = await auth.$context;
+		const endpointContext = {
+			context,
+		} as unknown as GenericEndpointContext;
+		const clientId = "https://client.example.com/authorization-details.json";
+		const document = {
+			client_id: clientId,
+			redirect_uris: ["https://client.example.com/callback"],
+			token_endpoint_auth_method: "none" as const,
+		};
+		const created = await registerClientMetadataDocument(
+			endpointContext,
+			(
+				context.getPlugin("oauth-provider") as {
+					options: Parameters<typeof registerClientMetadataDocument>[1];
+				}
+			).options,
+			{
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				metadata: {
+					...document,
+					...{ authorization_details_types: ["account"] },
+				},
+			},
+		);
+		expect(
+			(created.client.metadata as Record<string, unknown> | null | undefined)
+				?.authorization_details_types,
+		).toEqual(["account"]);
+
+		const refreshed = await registerClientMetadataDocument(
+			endpointContext,
+			(
+				context.getPlugin("oauth-provider") as {
+					options: Parameters<typeof registerClientMetadataDocument>[1];
+				}
+			).options,
+			{
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				existingClient: created.client,
+				metadata: {
+					...document,
+					...{ authorization_details_types: ["audit"] },
+				},
+			},
+		);
+		expect(
+			(refreshed.client.metadata as Record<string, unknown> | null | undefined)
+				?.authorization_details_types,
+		).toEqual(["audit"]);
+
+		const cleared = await registerClientMetadataDocument(
+			endpointContext,
+			(
+				context.getPlugin("oauth-provider") as {
+					options: Parameters<typeof registerClientMetadataDocument>[1];
+				}
+			).options,
+			{
+				clientId,
+				clientDiscoveryId: "test-client-discovery",
+				existingClient: refreshed.client,
+				metadata: document,
+			},
+		);
+		expect(
+			(cleared.client.metadata as Record<string, unknown> | null | undefined)
+				?.authorization_details_types,
+		).toBeUndefined();
 	});
 });

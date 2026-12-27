@@ -1150,6 +1150,11 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 													description:
 														"Requested scopes (for client_credentials grant)",
 												},
+												authorization_details: {
+													type: "string",
+													description:
+														"RFC 9396 authorization details as a JSON array, for the client_credentials grant",
+												},
 											},
 											required: ["grant_type"],
 										},

@@ -403,12 +403,6 @@ export interface OAuthTokenIssueParams {
 }
 
 /**
- * An RFC 9396 authorization detail: a `type`, the common fields, and any
- * fields the type defines.
- *
- * @see https://www.rfc-editor.org/rfc/rfc9396.html#section-2
- */
-/**
  * An RFC 9396 authorization details type clients may request on
  * `client_credentials` token requests.
  *
@@ -432,6 +426,12 @@ export interface OAuthAuthorizationDetailsType {
 	) => Awaitable<boolean>;
 }
 
+/**
+ * An RFC 9396 authorization detail: a `type`, the common fields, and any
+ * fields the type defines.
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc9396.html#section-2
+ */
 export interface OAuthAuthorizationDetail {
 	type: string;
 	locations?: string[];

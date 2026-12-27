@@ -3011,13 +3011,21 @@ async function handleClientCredentialsGrant(
 	let authorizationDetails: OAuthAuthorizationDetail[] | undefined;
 	if (authorization_details !== undefined) {
 		const parsedDetails = parseAuthorizationDetails(authorization_details);
+		// Resource `allowedScopes` can narrow the granted scopes after this
+		// grant reads the request, so validate details against the scopes the
+		// token will actually carry.
+		const policy = await resolveResourcePolicy(ctx, opts, {
+			resource: resources,
+			clientId: client.clientId,
+			requestedScopes,
+		});
 		const allowedTypes = getRegisteredDetailsTypes(
 			parseClientMetadata(client.metadata),
 		);
 		authorizationDetails = await validateAuthorizationDetails(parsedDetails, {
 			types: opts.authorizationDetailsTypes,
 			client,
-			scopes: requestedScopes,
+			scopes: policy.effectiveScopes,
 			resources,
 			ctx,
 			allowedTypes,

@@ -28,7 +28,6 @@ import {
 	getExtensionClientMetadataFields,
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
-	hasExtensionClientMetadata,
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
@@ -1432,19 +1431,17 @@ async function persistOAuthClientRegistration(
 				});
 				if (currentClient?.enableEndSession) assertEndSessionOrigins();
 				let metadata: Record<string, unknown> | null | undefined;
-				if (hasExtensionClientMetadata(opts)) {
-					const extensionFields = getExtensionClientMetadataFields(opts);
+				const registeredFields = getRegisteredClientMetadataFields(opts);
+				if (registeredFields.size > 0) {
 					const merged = stripReservedOAuthClientMetadataExtensions(
 						mergeDocumentExtensionMetadata(
-							extensionFields,
+							registeredFields,
 							currentClient?.metadata,
 							body.metadata,
 						),
 					);
 					await validateExtensionClientMetadata(opts, body, merged);
-					if (extensionFields.size > 0) {
-						metadata = merged && Object.keys(merged).length > 0 ? merged : null;
-					}
+					metadata = merged && Object.keys(merged).length > 0 ? merged : null;
 				}
 				// Server-owned fields (disabled, consent and logout settings, the
 				// ceiling) can change while this refresh fetches metadata, so the

@@ -40,15 +40,16 @@ export function getRegisteredDetailsTypes(
 export function validateRegisteredDetailsTypes(
 	metadata: Record<string, unknown> | undefined,
 	options: ResolvedCibaOptions,
+	additionalSupportedTypes: Iterable<string> = [],
 ) {
 	const value = metadata?.[DETAILS_TYPES_FIELD];
 	if (value === undefined) return;
 	const types = typesSchema.safeParse(value);
-	const supported = options.authorizationDetailsTypes ?? {};
-	if (
-		!types.success ||
-		!types.data.every((type) => Object.hasOwn(supported, type))
-	) {
+	const supported = new Set([
+		...Object.keys(options.authorizationDetailsTypes ?? {}),
+		...additionalSupportedTypes,
+	]);
+	if (!types.success || !types.data.every((type) => supported.has(type))) {
 		oauthError(
 			"invalid_client_metadata",
 			`${DETAILS_TYPES_FIELD} must list types from authorization_details_types_supported`,

@@ -2763,3 +2763,53 @@ describe("ciba on scalar list columns", async () => {
 		expect(claims).not.toHaveProperty("amr");
 	});
 });
+
+describe("authorization_details_types shared with oauth-provider", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				clientPrivileges: () => true,
+				authorizationDetailsTypes: {
+					account: { validate: () => true },
+				},
+			}),
+			ciba({
+				resultPage: "/ciba",
+				sendNotification: () => {},
+				authorizationDetailsTypes: {
+					[PAYMENT]: { validate: () => true },
+				},
+			}),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+
+	it("lets a client register an oauth-provider authorization details type", async () => {
+		const client = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account"] },
+			},
+		});
+		expect(client.client_id).toBeTruthy();
+	});
+
+	it("still rejects a type neither plugin supports", async () => {
+		await expect(
+			auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					client_name: "Machine Client",
+					grant_types: ["client_credentials"],
+					metadata: { authorization_details_types: ["unknown_type"] },
+				},
+			}),
+		).rejects.toMatchObject({ body: { error: "invalid_client_metadata" } });
+	});
+});

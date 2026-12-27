@@ -25,12 +25,19 @@ export const DETAILS_TYPES_FIELD = "authorization_details_types";
 
 const typesSchema = z.array(z.string());
 
-/** The types a client registered, or `undefined` when it may request any. */
+/**
+ * The types a client registered, or `undefined` when it may request any.
+ * A present but malformed value allows no type, so the client cannot request
+ * any configured detail type.
+ */
 export function getRegisteredDetailsTypes(
 	metadata: Record<string, unknown> | undefined,
 ): string[] | undefined {
-	const parsed = typesSchema.safeParse(metadata?.[DETAILS_TYPES_FIELD]);
-	return parsed.success ? parsed.data : undefined;
+	if (!metadata || !Object.hasOwn(metadata, DETAILS_TYPES_FIELD)) {
+		return undefined;
+	}
+	const parsed = typesSchema.safeParse(metadata[DETAILS_TYPES_FIELD]);
+	return parsed.success ? parsed.data : [];
 }
 
 /**
