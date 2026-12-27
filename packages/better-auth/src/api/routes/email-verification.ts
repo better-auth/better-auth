@@ -6,7 +6,7 @@ import type { JWTPayload, JWTVerifyResult } from "jose";
 import { jwtVerify } from "jose";
 import { JWTExpired } from "jose/errors";
 import * as z from "zod";
-import { setSessionCookie } from "../../cookies";
+import { setCookieCache, setSessionCookie } from "../../cookies";
 import { signJWT } from "../../crypto/jwt";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
@@ -548,13 +548,15 @@ export const verifyEmail = createAuthEndpoint(
 		} else {
 			const currentSession = await getSessionFromCtx(ctx);
 			if (currentSession?.user.id === user.user.id) {
-				await setSessionCookie(ctx, {
-					session: currentSession.session,
-					user: {
-						...currentSession.user,
-						emailVerified: true,
-					},
-				});
+				const dontRememberMeCookie = await ctx.getSignedCookie(
+					ctx.context.authCookies.dontRememberToken.name,
+					ctx.context.secret,
+				);
+				await setCookieCache(
+					ctx,
+					{ session: currentSession.session, user: updatedUser },
+					!!dontRememberMeCookie,
+				);
 			}
 		}
 

@@ -1109,15 +1109,64 @@ describe("Email Verification with cookie cache", () => {
 		expect(before.data?.user.emailVerified).toBe(false);
 
 		await auth.api.sendVerificationEmail({ body: { email: testUser.email } });
+		let setCookie = "";
 		const verified = await client.verifyEmail({
 			query: { token },
-			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+			fetchOptions: {
+				headers,
+				onSuccess(context) {
+					setCookie = context.response.headers.get("set-cookie") || "";
+					cookieSetter(headers)(context);
+				},
+			},
 		});
 		expect(verified.data?.status).toBe(true);
+		expect(setCookie).toContain("better-auth.session_data=");
+		// Signing the token cookie again would restart its lifetime.
+		expect(setCookie).not.toContain("better-auth.session_token=");
 
 		const after = await client.getSession({ fetchOptions: { headers } });
 		expect(after.data?.session.token).toBe(before.data?.session.token);
 		expect(after.data?.user.emailVerified).toBe(true);
+	});
+
+	it("should show an email that was changed after the session was cached", async () => {
+		let token = "";
+		const { auth, client, cookieSetter, testUser } = await getTestInstance({
+			emailVerification: {
+				async sendVerificationEmail({ token: _token }) {
+					token = _token;
+				},
+			},
+			session: {
+				cookieCache: {
+					enabled: true,
+				},
+			},
+		});
+		const headers = new Headers();
+		await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const before = await client.getSession({ fetchOptions: { headers } });
+
+		const newEmail = "new-address@example.com";
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateUser(before.data!.user.id, {
+			email: newEmail,
+		});
+		await auth.api.sendVerificationEmail({ body: { email: newEmail } });
+		await client.verifyEmail({
+			query: { token },
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+
+		const after = await client.getSession({ fetchOptions: { headers } });
+		expect(after.data?.user).toMatchObject({
+			email: newEmail,
+			emailVerified: true,
+		});
 	});
 
 	it("should not mark another signed-in user as verified", async () => {
@@ -1146,10 +1195,11 @@ describe("Email Verification with cookie cache", () => {
 		expect(headers.get("cookie")).toContain("better-auth.session_data=");
 
 		await auth.api.sendVerificationEmail({ body: { email: otherEmail } });
-		await client.verifyEmail({
+		const verified = await client.verifyEmail({
 			query: { token },
 			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
 		});
+		expect(verified.data?.status).toBe(true);
 
 		const session = await client.getSession({ fetchOptions: { headers } });
 		expect(session.data?.user.emailVerified).toBe(false);
