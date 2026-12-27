@@ -604,6 +604,10 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 					},
 					ctx,
 				);
+				await setSessionCookie(ctx, {
+					session: session.session,
+					user,
+				});
 				return ctx.json({
 					status: true,
 					token: session.session.token,

@@ -118,6 +118,68 @@ describe("phone-number", async () => {
 });
 
 /**
+ * @see https://github.com/better-auth/better-auth/issues/1697
+ */
+describe("phone-number update with cookie cache", async () => {
+	let otp = "";
+	const { client, cookieSetter } = await getTestInstance(
+		{
+			session: {
+				cookieCache: {
+					enabled: true,
+				},
+			},
+			plugins: [
+				phoneNumber({
+					async sendOTP({ code }) {
+						otp = code;
+					},
+					signUpOnVerification: {
+						getTempEmail(phoneNumber) {
+							return `temp-${phoneNumber}@example.com`;
+						},
+					},
+				}),
+			],
+		},
+		{
+			clientOptions: {
+				plugins: [phoneNumberClient()],
+			},
+		},
+	);
+
+	it("returns the new number from the next cached session read", async () => {
+		const headers = new Headers();
+		const oldPhoneNumber = "+251911121320";
+		const newPhoneNumber = "+251911121321";
+
+		await client.phoneNumber.sendOtp({ phoneNumber: oldPhoneNumber });
+		await client.phoneNumber.verify(
+			{ phoneNumber: oldPhoneNumber, code: otp },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const before = await client.getSession({ fetchOptions: { headers } });
+		expect(before.data?.user.phoneNumber).toBe(oldPhoneNumber);
+
+		await client.phoneNumber.sendOtp({
+			phoneNumber: newPhoneNumber,
+			fetchOptions: { headers },
+		});
+		const updated = await client.phoneNumber.verify(
+			{ phoneNumber: newPhoneNumber, updatePhoneNumber: true, code: otp },
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		expect(updated.data?.user.phoneNumber).toBe(newPhoneNumber);
+
+		const after = await client.getSession({ fetchOptions: { headers } });
+		expect(after.data?.session.token).toBe(before.data?.session.token);
+		expect(after.data?.user.phoneNumber).toBe(newPhoneNumber);
+		expect(after.data?.user.phoneNumberVerified).toBe(true);
+	});
+});
+
+/**
  * @see https://github.com/better-auth/better-auth/issues/9754
  */
 describe("consume phone-number OTP", async () => {
