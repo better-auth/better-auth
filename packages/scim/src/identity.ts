@@ -284,6 +284,12 @@ async function clearProfileSource(
 
 /** Create the user-level identity coordinator for one plugin instance. */
 export function createSCIMIdentityCoordinator(options: SCIMOptions) {
+	const customSessionRevoker =
+		options.identity?.sessionRevocation?.mode === "custom" &&
+		typeof options.identity.sessionRevocation.revokeSessions === "function"
+			? options.identity.sessionRevocation.revokeSessions
+			: undefined;
+
 	return {
 		async resolveUser(
 			input: SCIMIdentityResolutionInput,
@@ -506,23 +512,35 @@ export function createSCIMIdentityCoordinator(options: SCIMOptions) {
 				.sort((left, right) => left.id.localeCompare(right.id));
 			const userId = input.subject.userId;
 			const active = sources.some((source) => source.active);
-			const state: SCIMIdentityState = {
+			const createState = (): SCIMIdentityState => ({
 				userId,
 				active,
 				...(subject.profileSourceId
 					? { profileSourceId: subject.profileSourceId }
 					: {}),
 				sources: sources.map((source) => ({ ...source })),
-			};
+			});
 			await runSCIMApplicationCallback(
 				() =>
-					options.identity?.reconcileUser?.(state, {
+					options.identity?.reconcileUser?.(createState(), {
 						database: input.database,
 					}),
 				"SCIM identity reconciliation failed",
 			);
 			if (!active) {
-				await input.auth.internalAdapter.deleteUserSessions(userId);
+				if (customSessionRevoker) {
+					await runSCIMApplicationCallback(
+						() =>
+							customSessionRevoker(createState(), {
+								database: input.database,
+								deleteUserSessions: () =>
+									input.auth.internalAdapter.deleteUserSessions(userId),
+							}),
+						"SCIM session revocation failed",
+					);
+				} else {
+					await input.auth.internalAdapter.deleteUserSessions(userId);
+				}
 			}
 			return {
 				userId,

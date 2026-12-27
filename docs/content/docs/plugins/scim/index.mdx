@@ -299,7 +299,36 @@ scim({
 
 The callback runs in the same database transaction as the SCIM change. Make it idempotent and use the supplied `database` transaction for writes. Throwing from the callback rejects the request and rolls back the SCIM change.
 
-When the final active source is deactivated or deleted, Better Auth deletes the User's sessions. Reactivating a source updates the lifecycle state but does not create a session.
+When the final active source is deactivated or deleted, Better Auth deletes every session for the User by default. Reactivating a source updates the lifecycle state but does not create a session.
+
+For multi-tenant applications where a User may still hold independent access to other organizations, you can opt in to custom session revocation with `identity.sessionRevocation`:
+
+```ts title="auth.ts"
+scim({
+  connections,
+  identity: {
+    async reconcileUser(state, { database }) {
+      await setDirectoryAccessState(database, state.userId, state.active);
+    },
+    sessionRevocation: {
+      mode: "custom",
+      async revokeSessions(state, { database, deleteUserSessions }) {
+        const hasOtherOrgAccess = await hasIndependentOrganizationAccess(
+          database,
+          state.userId,
+        );
+        if (!hasOtherOrgAccess) {
+          await deleteUserSessions();
+          return;
+        }
+        await revokeDeprovisionedOrganizationSessions(database, state);
+      },
+    },
+  },
+});
+```
+
+`revokeSessions` runs inside the same database transaction right after `identity.reconcileUser`. If it throws, the SCIM request fails and the transaction rolls back.
 
 <Callout type="warn">
   Deleting sessions does not prevent a user from signing in again. Persist the disabled state in `identity.reconcileUser`, then enforce it in your authentication or authorization policy when deactivation must block future sign-in.

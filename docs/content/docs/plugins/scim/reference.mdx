@@ -459,6 +459,30 @@ type reconcileUser = (
 
 Use this callback to store the global enabled or disabled state. The callback runs inside the SCIM transaction.
 
+### `identity.sessionRevocation`
+
+```ts
+type SCIMSessionRevocationPolicy =
+  | {
+      mode: "global";
+      revokeSessions?: never;
+    }
+  | {
+      mode: "custom";
+      revokeSessions: (
+        state: SCIMIdentityState,
+        context: {
+          database: DBTransactionAdapter;
+          deleteUserSessions: () => Promise<void>;
+        },
+      ) => void | Promise<void>;
+    };
+```
+
+Controls how sessions are revoked when no active SCIM source remains for the linked Better Auth User. Defaults to `{ mode: "global" }`, which deletes every session for the User.
+
+Set `mode: "custom"` with a callable `revokeSessions` handler to replace global session deletion with application-managed revocation. The handler runs inside the SCIM transaction after `identity.reconcileUser`, receives a defensive copy of the inactive `SCIMIdentityState`, and can call `context.deleteUserSessions()` when full global revocation is still desired. Throwing from `revokeSessions` rejects the SCIM request and rolls back the transaction.
+
 ## Projection callbacks
 
 ### `projection.roles.map`

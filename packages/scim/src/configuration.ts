@@ -298,6 +298,46 @@ export interface SCIMTransactionContext {
 	database: DBTransactionAdapter;
 }
 
+/**
+ * Transaction-bound context passed to a custom SCIM session revocation handler.
+ */
+export interface SCIMSessionRevocationContext extends SCIMTransactionContext {
+	/**
+	 * Revokes every Better Auth session for the inactive user, including
+	 * secondary storage entries, using the active transaction.
+	 */
+	deleteUserSessions(): Promise<void>;
+}
+
+/** Policy that revokes every Better Auth session for an inactive user. */
+export interface SCIMGlobalSessionRevocationPolicy {
+	mode: "global";
+	/** Global revocation cannot also declare a custom handler. */
+	revokeSessions?: never;
+}
+
+/**
+ * Policy that delegates session revocation for an inactive user to the
+ * application.
+ */
+export interface SCIMCustomSessionRevocationPolicy {
+	mode: "custom";
+	/**
+	 * Revokes sessions or organization-scoped access when no active SCIM source
+	 * remains for the linked user (`input.active` is `false`). Runs inside the
+	 * SCIM transaction after `identity.reconcileUser`.
+	 */
+	revokeSessions(
+		input: SCIMIdentityState,
+		context: SCIMSessionRevocationContext,
+	): void | Promise<void>;
+}
+
+/** Session revocation policy applied when a linked SCIM user becomes inactive. */
+export type SCIMSessionRevocationPolicy =
+	| SCIMGlobalSessionRevocationPolicy
+	| SCIMCustomSessionRevocationPolicy;
+
 /** Explicit identity linking and application lifecycle reconciliation. */
 export interface SCIMIdentity {
 	/**
@@ -313,6 +353,11 @@ export interface SCIMIdentity {
 		input: SCIMIdentityState,
 		context: SCIMTransactionContext,
 	): void | Promise<void>;
+	/**
+	 * Controls how sessions are revoked when no active SCIM source remains for
+	 * the linked user. Defaults to `{ mode: "global" }`.
+	 */
+	sessionRevocation?: SCIMSessionRevocationPolicy;
 }
 
 /** A SCIM Group used as an application authorization source. */

@@ -900,6 +900,39 @@ export type SCIMPlugin = ReturnType<typeof createSCIMPlugin>;
 /** The server endpoints installed by the SCIM plugin. */
 export type SCIMEndpoints = SCIMPlugin["endpoints"];
 
+function validateIdentity(options: SCIMOptions): void {
+	if (options.identity === undefined) return;
+	if (!isRecord(options.identity)) {
+		throw new BetterAuthError("SCIM identity options must be an object.");
+	}
+	const sessionRevocation = options.identity.sessionRevocation;
+	if (sessionRevocation === undefined) return;
+	if (!isRecord(sessionRevocation)) {
+		throw new BetterAuthError(
+			'SCIM identity.sessionRevocation must be an object with mode "global" or "custom".',
+		);
+	}
+	if (sessionRevocation.mode === "global") {
+		if (sessionRevocation.revokeSessions !== undefined) {
+			throw new BetterAuthError(
+				"SCIM global session revocation cannot specify revokeSessions.",
+			);
+		}
+		return;
+	}
+	if (sessionRevocation.mode === "custom") {
+		if (typeof sessionRevocation.revokeSessions !== "function") {
+			throw new BetterAuthError(
+				"SCIM custom session revocation requires a callable revokeSessions handler.",
+			);
+		}
+		return;
+	}
+	throw new BetterAuthError(
+		'SCIM identity.sessionRevocation.mode must be "global" or "custom".',
+	);
+}
+
 /**
  * Adds an inbound SCIM 2.0 service provider to Better Auth.
  *
@@ -909,6 +942,7 @@ export type SCIMEndpoints = SCIMPlugin["endpoints"];
  */
 export function scim(options: SCIMOptions): SCIMPlugin {
 	validateConnections(options);
+	validateIdentity(options);
 	return createSCIMPlugin(options);
 }
 
@@ -931,9 +965,11 @@ export type {
 	SCIMConnection,
 	SCIMConnectionDecommissionStatus,
 	SCIMConnectionOptions,
+	SCIMCustomSessionRevocationPolicy,
 	SCIMDeclaredConnectionVerificationResult,
 	SCIMEmail,
 	SCIMEnterpriseUser,
+	SCIMGlobalSessionRevocationPolicy,
 	SCIMGroupAuthorizationSource,
 	SCIMIdentity,
 	SCIMIdentityResolution,
@@ -956,6 +992,8 @@ export type {
 	SCIMRoleMappingInput,
 	SCIMRoleProjection,
 	SCIMScope,
+	SCIMSessionRevocationContext,
+	SCIMSessionRevocationPolicy,
 	SCIMStaticBearerPrincipal,
 	SCIMTransactionContext,
 } from "./configuration";
