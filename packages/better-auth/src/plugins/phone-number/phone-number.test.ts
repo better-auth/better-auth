@@ -166,11 +166,21 @@ describe("phone-number update with cookie cache", async () => {
 			phoneNumber: newPhoneNumber,
 			fetchOptions: { headers },
 		});
+		let setCookie = "";
 		const updated = await client.phoneNumber.verify(
 			{ phoneNumber: newPhoneNumber, updatePhoneNumber: true, code: otp },
-			{ headers, onSuccess: cookieSetter(headers) },
+			{
+				headers,
+				onSuccess(context) {
+					setCookie = context.response.headers.get("set-cookie") || "";
+					cookieSetter(headers)(context);
+				},
+			},
 		);
 		expect(updated.data?.user.phoneNumber).toBe(newPhoneNumber);
+		expect(setCookie).toContain("better-auth.session_data=");
+		// Signing the token cookie again would restart its lifetime.
+		expect(setCookie).not.toContain("better-auth.session_token=");
 
 		const after = await client.getSession({ fetchOptions: { headers } });
 		expect(after.data?.session.token).toBe(before.data?.session.token);
