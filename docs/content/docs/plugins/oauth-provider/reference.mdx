@@ -259,9 +259,9 @@ Custom refresh token encoding sent to clients.
 
 Issues opaque access tokens and HS256 ID tokens. Defaults to `false`. See [Without the JWT plugin](/docs/plugins/oauth-provider/tokens#without-the-jwt-plugin).
 
-`dpop` <span className="opacity-70">`{ proofMaxAgeSeconds?, signingAlgorithms? }`</span>
+`dpop` <span className="opacity-70">`{ proofMaxAgeSeconds?, signingAlgorithms?, requireProofForRevocation? }`</span>
 
-DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, and `signingAlgorithms` to `["EdDSA", "ES256", "ES512", "PS256", "RS256"]`. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
+DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, `signingAlgorithms` to `["EdDSA", "ES256", "ES512", "PS256", "RS256"]`, and `requireProofForRevocation` to `false`. Set `requireProofForRevocation: true` to require a matching DPoP proof when revoking active DPoP-bound opaque access or refresh tokens at `/oauth2/revoke` (replaying a rotated DPoP-bound refresh token always requires a matching proof before invalidating the family). See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
 
 `requestUriResolver` <span className="opacity-70">`(input) => Promise<Record<string, string> | null>`</span>
 

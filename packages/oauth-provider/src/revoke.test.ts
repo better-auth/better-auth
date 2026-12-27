@@ -16,7 +16,7 @@ import {
 	errors as joseErrors,
 	SignJWT,
 } from "jose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import type { OAuthOptions, Scope } from "./types";
@@ -1068,6 +1068,7 @@ describe("oauth revoke - config", async () => {
 			}
 
 			return {
+				auth,
 				authClient,
 				dpopPublicClient,
 				otherPublicClient,
@@ -1331,6 +1332,148 @@ describe("oauth revoke - config", async () => {
 				tokenTypeHint: "refresh_token",
 			});
 			expect(revokeBearerRefresh.error).toBeNull();
+		});
+
+		it("verifies DPoP proof before family invalidation after losing a concurrent rotation CAS race", async () => {
+			// 1. With requireProofForRevocation off: missing or wrong-key proof on a racing
+			//    revocation returns invalid_dpop_proof and preserves both rotated & sibling grants.
+			const harness = await setupDpopRevokeHarness();
+			const adapter = (await harness.auth.$context).adapter;
+			const keyA = await createDpopKey();
+			const keyB = await createDpopKey();
+
+			const grantA1 = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: keyA,
+			});
+			const grantB1 = await harness.issueGrant({
+				targetClient: harness.dpopPublicClient,
+				dpopKey: keyB,
+			});
+
+			let currentRefreshA = grantA1.refresh_token;
+			const raceOnceWithRotation = async (dpopProof?: string) => {
+				const originalIncrementOne = adapter.incrementOne.bind(adapter);
+				let intercepted = false;
+				const spy = vi
+					.spyOn(adapter, "incrementOne")
+					.mockImplementation(async (params) => {
+						if (!intercepted && params.model === "oauthRefreshToken") {
+							intercepted = true;
+							// Let a concurrent rotation win before revocation's CAS executes
+							const rotated = await harness.refreshGrant({
+								targetClient: harness.dpopPublicClient,
+								refreshToken: currentRefreshA,
+								dpopKey: keyA,
+							});
+							expect(rotated.error).toBeNull();
+							currentRefreshA = rotated.data!.refresh_token!;
+						}
+						return originalIncrementOne(params);
+					});
+				try {
+					return await harness.revokeToken({
+						targetClient: harness.dpopPublicClient,
+						token: currentRefreshA,
+						tokenTypeHint: "refresh_token",
+						dpopProof,
+					});
+				} finally {
+					spy.mockRestore();
+				}
+			};
+
+			// Missing proof loses CAS race -> invalid_dpop_proof, grants preserved
+			const missingProofRace = await raceOnceWithRotation();
+			expect(missingProofRace.error?.status).toBe(400);
+			expect(missingProofRace.error).toMatchObject({
+				error: "invalid_dpop_proof",
+			});
+
+			// Wrong-key proof loses CAS race -> invalid_dpop_proof, grants preserved
+			const wrongKeyProof = await createDpopProof({
+				privateKey: keyB.privateKey,
+				publicJwk: keyB.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			const wrongKeyRace = await raceOnceWithRotation(wrongKeyProof);
+			expect(wrongKeyRace.error?.status).toBe(400);
+			expect(wrongKeyRace.error).toMatchObject({ error: "invalid_dpop_proof" });
+
+			// Both the newly rotated grant A and sibling grant B are still alive
+			const verifyA = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: currentRefreshA,
+				dpopKey: keyA,
+			});
+			expect(verifyA.error).toBeNull();
+			const verifyB = await harness.refreshGrant({
+				targetClient: harness.dpopPublicClient,
+				refreshToken: grantB1.refresh_token,
+				dpopKey: keyB,
+			});
+			expect(verifyB.error).toBeNull();
+
+			// 2. With requireProofForRevocation on: a valid proof verified before CAS must NOT
+			//    be re-verified as a replay after losing the CAS race; it tears down the family.
+			const strictHarness = await setupDpopRevokeHarness({
+				requireProofForRevocation: true,
+			});
+			const strictAdapter = (await strictHarness.auth.$context).adapter;
+			const strictKey = await createDpopKey();
+			const strictGrant1 = await strictHarness.issueGrant({
+				targetClient: strictHarness.dpopPublicClient,
+				dpopKey: strictKey,
+			});
+
+			let strictRotatedRefresh = "";
+			const origStrictInc = strictAdapter.incrementOne.bind(strictAdapter);
+			let strictIntercepted = false;
+			const strictSpy = vi
+				.spyOn(strictAdapter, "incrementOne")
+				.mockImplementation(async (params) => {
+					if (!strictIntercepted && params.model === "oauthRefreshToken") {
+						strictIntercepted = true;
+						const rotated = await strictHarness.refreshGrant({
+							targetClient: strictHarness.dpopPublicClient,
+							refreshToken: strictGrant1.refresh_token,
+							dpopKey: strictKey,
+						});
+						expect(rotated.error).toBeNull();
+						strictRotatedRefresh = rotated.data!.refresh_token!;
+					}
+					return origStrictInc(params);
+				});
+
+			const validProof = await createDpopProof({
+				privateKey: strictKey.privateKey,
+				publicJwk: strictKey.publicJwk,
+				method: "POST",
+				url: revokeEndpointUrl,
+			});
+			let strictRaceRes: Awaited<ReturnType<typeof strictHarness.revokeToken>>;
+			try {
+				strictRaceRes = await strictHarness.revokeToken({
+					targetClient: strictHarness.dpopPublicClient,
+					token: strictGrant1.refresh_token,
+					tokenTypeHint: "refresh_token",
+					dpopProof: validProof,
+				});
+			} finally {
+				strictSpy.mockRestore();
+			}
+
+			// Not rejected as invalid_dpop_proof (no double-check replay) — invalidates family
+			expect(strictRaceRes.error?.status).toBe(400);
+			expect(strictRaceRes.error).toMatchObject({ error: "invalid_request" });
+
+			const afterStrictRace = await strictHarness.refreshGrant({
+				targetClient: strictHarness.dpopPublicClient,
+				refreshToken: strictRotatedRefresh,
+				dpopKey: strictKey,
+			});
+			expect(afterStrictRace.error).toMatchObject({ error: "invalid_grant" });
 		});
 	});
 });

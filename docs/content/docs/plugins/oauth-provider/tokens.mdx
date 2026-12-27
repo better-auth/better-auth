@@ -276,8 +276,10 @@ oauthProvider({
 `POST /oauth2/revoke` implements [RFC 7009 §2.1](https://datatracker.ietf.org/doc/html/rfc7009#section-2.1). What it does depends on the token:
 
 * **Opaque access token**: deleted. Refresh tokens from the same grant stay valid.
-* **Refresh token**: revoked, and the opaque access tokens it issued are deleted. JWT access tokens it issued stay valid until they expire.
+* **Refresh token**: revoked, and the opaque access tokens it issued are deleted. JWT access tokens it issued stay valid until they expire. Replaying an already-revoked DPoP-bound refresh token requires a valid DPoP proof matching `cnf.jkt` before invalidating the refresh-token family.
 * **JWT access token**: cannot be revoked, because it is never stored. A JWT that still verifies returns 400 `unsupported_token_type` ([RFC 7009 §2.2.1](https://datatracker.ietf.org/doc/html/rfc7009#section-2.2.1)). An expired JWT, or one whose audience names a resource that is not registered, is treated as unknown and returns 200.
+
+By default, active DPoP-bound opaque access tokens and refresh tokens can be revoked without a DPoP proof. Set `dpop: { requireProofForRevocation: true }` to require a valid DPoP proof matching `cnf.jkt` for active DPoP-bound tokens as well; bearer tokens are unaffected.
 
 To limit a JWT access token, keep `accessTokenExpiresIn` short or end the user's session. A JWT that carries a `sid` is reported inactive by introspection and rejected by UserInfo once its session ends. A `client_credentials` JWT has no session. Its lifetime is the only limit.
 
