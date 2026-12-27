@@ -1353,16 +1353,38 @@ export async function createOAuthClientEndpoint(
 	const session = await getSessionFromCtx(ctx);
 	await assertClientPrivileges(ctx, session, opts, "create");
 	if (!session) throw new APIError("UNAUTHORIZED");
-	const referenceId = opts.clientReference
-		? await opts.clientReference({
-				user: session.user,
-				session: session.session,
-			})
+	const {
+		client_credentials_scopes: rawClientCredentialsScopes,
+		user_id: requestedUserId,
+		reference_id: requestedReferenceId,
+		...metadata
+	} = ctx.body as OAuthClientRegistrationMetadata & {
+		client_credentials_scopes?: string[];
+		user_id?: string;
+		reference_id?: string;
+	};
+	// Only the server-only admin endpoint accepts an explicit owner.
+	const explicitUserId = settings?.admin ? requestedUserId : undefined;
+	const explicitReferenceId = settings?.admin
+		? requestedReferenceId
 		: undefined;
-	const { client_credentials_scopes: rawClientCredentialsScopes, ...metadata } =
-		ctx.body as OAuthClientRegistrationMetadata & {
-			client_credentials_scopes?: string[];
-		};
+	if (explicitUserId && explicitReferenceId) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description: "user_id and reference_id must not both be provided",
+		});
+	}
+	// An explicit owner replaces clientReference entirely, so clientReference is
+	// not called and cannot fail for an admin without an active organization.
+	const referenceId =
+		explicitUserId || explicitReferenceId
+			? explicitReferenceId
+			: opts.clientReference
+				? await opts.clientReference({
+						user: session.user,
+						session: session.session,
+					})
+				: undefined;
 	const clientCredentialsScopes = settings?.admin
 		? normalizeClientCredentialsScopes(rawClientCredentialsScopes ?? [])
 		: [];
@@ -1388,7 +1410,9 @@ export async function createOAuthClientEndpoint(
 	const registrationInput: CreateOAuthClientRegistrationInput = {
 		metadata,
 		registrationSource: "managed",
-		userId: referenceId ? undefined : session.session.userId,
+		userId: referenceId
+			? undefined
+			: (explicitUserId ?? session.session.userId),
 		referenceId,
 		clientCredentialsScopes,
 		...(requestedResources ? { requestedResources } : {}),

@@ -66,6 +66,10 @@ export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				dpop_bound_access_tokens: z.boolean().optional(),
 				subject_type: z.enum(["public", "pairwise"]).optional(),
 				metadata: z.record(z.string(), z.unknown()).optional(),
+				// SERVER_ONLY owner override. Without it, the owner comes from
+				// clientReference, or from the signed-in user.
+				user_id: z.string().trim().min(1).optional(),
+				reference_id: z.string().trim().min(1).optional(),
 			}),
 			metadata: {
 				noStore: true,

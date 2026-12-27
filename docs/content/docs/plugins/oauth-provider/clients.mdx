@@ -80,6 +80,8 @@ Only the server-only `adminCreateOAuthClient` and `adminUpdateOAuthClient` metho
 * `client_credentials_scopes`: see [Client credentials scopes](#client-credentials-scopes).
 * `resources`: create only. Links the client to [resources](/docs/plugins/oauth-provider/tokens#resources). When `resourcePrivileges` is set, it must approve the `link` action for each one.
 * `disabled`: update only. Pauses the client.
+* `user_id`: create only. Makes this user the owner of the new client.
+* `reference_id`: create only. Makes this reference, such as an organization, the owner of the new client. See [Organizations](#organizations).
 * `metadata`: data attached to the client. The public endpoints do not return it, but the client's owner can read it, and so can members of an [owning organization](#an-organization-owns-the-client). Do not store secrets here. A non-empty `metadata` value in `adminUpdateOAuthClient` replaces the whole stored object, so include every key you want to keep. An empty object, or one that holds only reserved keys such as client field names, leaves the stored metadata unchanged.
 
 Both methods:
@@ -348,7 +350,7 @@ oauthProvider({
 
 ## Organizations
 
-To make an organization own new clients instead of the user, set `clientReference`. It receives the signed-in `user` and `session`. It returns the owner's ID, or `undefined` to make the user the owner. A client's owner is set at creation and never changes. This example returns the active [organization](/docs/plugins/organization):
+To make an organization own new clients instead of the user, set `clientReference`. It receives the signed-in `user` and `session`. It returns the owner's ID, or `undefined` to make the user the owner. A client's owner is set at creation and never changes. To give one client a different owner, pass `user_id` or `reference_id` to the server-only `adminCreateOAuthClient`. Either one replaces `clientReference` for that call, so an admin can create a client for an organization they do not have active, or for a user. Passing both returns a 400 error. This example returns the active [organization](/docs/plugins/organization):
 
 ```ts title="auth.ts"
 oauthProvider({
