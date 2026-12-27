@@ -464,11 +464,18 @@ await redis.connect();
 export const auth = betterAuth({
   secondaryStorage: {
     get: async (key) => await redis.get(key),
+    getAndDelete: async (key) => await redis.getDel(key),
+    increment: async (key, ttl) => {
+      const [value] = await redis.multi().incr(key).expire(key, ttl, "NX").execTyped();
+      return value;
+    },
     set: async (key, value, ttl) => {
       if (ttl) await redis.set(key, value, { EX: ttl });
       else await redis.set(key, value);
     },
-    delete: async (key) => await redis.del(key),
+    delete: async (key) => {
+      await redis.del(key);
+    },
   },
   plugins: [
     apiKey({
@@ -496,6 +503,7 @@ Check secondary storage first, then fallback to database if not found.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"
+import { apiKey } from "@better-auth/api-key"
 import { createClient } from "redis";
 
 const redis = createClient();
@@ -504,11 +512,18 @@ await redis.connect();
 export const auth = betterAuth({
   secondaryStorage: {
     get: async (key) => await redis.get(key),
+    getAndDelete: async (key) => await redis.getDel(key),
+    increment: async (key, ttl) => {
+      const [value] = await redis.multi().incr(key).expire(key, ttl, "NX").execTyped();
+      return value;
+    },
     set: async (key, value, ttl) => {
       if (ttl) await redis.set(key, value, { EX: ttl });
       else await redis.set(key, value);
     },
-    delete: async (key) => await redis.del(key),
+    delete: async (key) => {
+      await redis.del(key);
+    },
   },
   plugins: [
     apiKey({
@@ -535,6 +550,14 @@ export const auth = betterAuth({
         get: async (key) => {
           // Custom get logic for API keys
           return await customStorage.get(key);
+        },
+        getAndDelete: async (key) => {
+          // Get and delete the value in one atomic step
+          return await customStorage.getAndDelete(key);
+        },
+        increment: async (key, ttl) => {
+          // Add 1 to the counter and return it. Set the TTL only when creating it
+          return await customStorage.increment(key, ttl);
         },
         set: async (key, value, ttl) => {
           // Custom set logic for API keys
