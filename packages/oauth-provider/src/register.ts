@@ -1364,14 +1364,30 @@ export async function createOAuthClientEndpoint(
 		reference_id?: string;
 	};
 	// Only the server-only admin endpoint accepts an explicit owner.
-	const explicitUserId = settings?.admin ? requestedUserId : undefined;
-	const explicitReferenceId = settings?.admin
-		? requestedReferenceId
-		: undefined;
+	const explicitUserId =
+		settings?.admin && requestedUserId !== undefined
+			? requestedUserId.trim()
+			: undefined;
+	const explicitReferenceId =
+		settings?.admin && requestedReferenceId !== undefined
+			? requestedReferenceId.trim()
+			: undefined;
 	if (explicitUserId && explicitReferenceId) {
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_client_metadata",
 			error_description: "user_id and reference_id must not both be provided",
+		});
+	}
+	if (explicitUserId !== undefined && explicitUserId.length === 0) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description: "user_id must not be empty",
+		});
+	}
+	if (explicitReferenceId !== undefined && explicitReferenceId.length === 0) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description: "reference_id must not be empty",
 		});
 	}
 	// An explicit owner replaces clientReference entirely, so clientReference is

@@ -127,8 +127,25 @@ describe("adminCreateOAuthClient explicit owner", async () => {
 						headers: t.headers,
 						body: { redirect_uris: [redirectUri], ...body },
 					}),
-				).rejects.toMatchObject({ statusCode: 400 });
+				).rejects.toMatchObject({
+					statusCode: 400,
+					body: expect.objectContaining({
+						error: "invalid_client_metadata",
+					}),
+				});
 			}
+		});
+
+		it("stores owner values without surrounding whitespace", async () => {
+			const created = await t.auth.api.adminCreateOAuthClient({
+				headers: t.headers,
+				body: {
+					redirect_uris: [redirectUri],
+					reference_id: "  target-organization  ",
+				},
+			});
+			const stored = await t.readStored(created.client_id);
+			expect(stored?.referenceId).toBe("target-organization");
 		});
 
 		it("does not store owner fields inside client metadata", async () => {

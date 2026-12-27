@@ -81,7 +81,7 @@ Only the server-only `adminCreateOAuthClient` and `adminUpdateOAuthClient` metho
 * `resources`: create only. Links the client to [resources](/docs/plugins/oauth-provider/tokens#resources). When `resourcePrivileges` is set, it must approve the `link` action for each one.
 * `disabled`: update only. Pauses the client.
 * `user_id`: create only. Makes this user the owner of the new client.
-* `reference_id`: create only. Makes this reference, such as an organization, the owner of the new client. See [Organizations](#organizations).
+* `reference_id`: create only. Makes this reference, such as an organization, the owner of the new client. The reference can manage the client only if `clientReference` is configured; otherwise the value is only stored. See [Organizations](#organizations).
 * `metadata`: data attached to the client. The public endpoints do not return it, but the client's owner can read it, and so can members of an [owning organization](#an-organization-owns-the-client). Do not store secrets here. A non-empty `metadata` value in `adminUpdateOAuthClient` replaces the whole stored object, so include every key you want to keep. An empty object, or one that holds only reserved keys such as client field names, leaves the stored metadata unchanged.
 
 Both methods:

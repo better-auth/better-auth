@@ -68,8 +68,10 @@ export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				metadata: z.record(z.string(), z.unknown()).optional(),
 				// SERVER_ONLY owner override. Without it, the owner comes from
 				// clientReference, or from the signed-in user.
-				user_id: z.string().trim().min(1).optional(),
-				reference_id: z.string().trim().min(1).optional(),
+				// Blank values pass schema parsing so the handler can reject them
+				// with invalid_client_metadata.
+				user_id: z.string().optional(),
+				reference_id: z.string().optional(),
 			}),
 			metadata: {
 				noStore: true,
