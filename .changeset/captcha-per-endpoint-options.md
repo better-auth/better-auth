@@ -2,4 +2,4 @@
 "better-auth": minor
 ---
 
-feat(captcha): allow `expectedAction` and `minScore` overrides per endpoint
+Allow `expectedAction` and `minScore` overrides per endpoint in the captcha plugin.
