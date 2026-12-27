@@ -2571,7 +2571,7 @@ describe("compact cookie cache signature", () => {
  * @see https://github.com/better-auth/better-auth/issues/12193
  */
 describe("getCookieCache with custom clock", () => {
-	it("respects the clock option for compact cookie cache and embedded session expiry", async () => {
+	it("respects the clock option for compact cookie cache expiry", async () => {
 		const secret = "better-auth.secret";
 		let currentTime = new Date("2026-07-01T00:00:00.000Z");
 		const clock = { now: () => currentTime };
@@ -2613,5 +2613,50 @@ describe("getCookieCache with custom clock", () => {
 		currentTime = new Date("2026-07-01T00:05:00.000Z");
 		const expiredCache = await getCookieCache(headers, config);
 		expect(expiredCache).toBeNull();
+	});
+
+	it("respects the clock option for embedded session expiry when cache maxAge exceeds session expiresIn", async () => {
+		const secret = "better-auth.secret";
+		let currentTime = new Date("2026-07-02T00:00:00.000Z");
+		const clock = { now: () => currentTime };
+
+		const { client, testUser, cookieSetter } = await getTestInstance({
+			secret,
+			session: {
+				expiresIn: 60,
+				cookieCache: {
+					enabled: true,
+					strategy: "compact",
+					maxAge: 300,
+				},
+			},
+			advanced: {
+				clock,
+			},
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+
+		const config = { secret, isSecure: false, clock };
+
+		// Before session expiresIn (60s): embedded session and cache are valid
+		currentTime = new Date("2026-07-02T00:00:59.000Z");
+		const validCache = await getCookieCache(headers, config);
+		expect(validCache?.user.email).toBe(testUser.email);
+
+		// At exact session expiresIn (60s), still well within cache maxAge (300s):
+		// embedded session expiry rejects the cached payload
+		currentTime = new Date("2026-07-02T00:01:00.000Z");
+		const expiredSessionCache = await getCookieCache(headers, config);
+		expect(expiredSessionCache).toBeNull();
 	});
 });
