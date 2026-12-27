@@ -485,15 +485,12 @@ You can combine stateless sessions with secondary storage (Redis, etc.) for the 
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"
-import { redis } from "./redis"
+import { redisStorage } from "@better-auth/redis-storage"
+import { redis } from "./redis" // Your ioredis client
 
 export const auth = betterAuth({
     // No primary database needed
-    secondaryStorage: {
-        get: async (key) => await redis.get(key),
-        set: async (key, value, ttl) => await redis.set(key, value, "EX", ttl),
-        delete: async (key) => await redis.del(key)
-    },
+    secondaryStorage: redisStorage({ client: redis }),
     session: {
         cookieCache: {
             maxAge: 5 * 60, // [!code highlight] 5 minutes (short-lived cookie)
