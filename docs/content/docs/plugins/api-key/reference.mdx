@@ -169,6 +169,8 @@ Default is `false`.
   If an API key has an expiration date (`expiresAt`), a TTL will be automatically set in secondary storage to ensure automatic cleanup.
 </Callout>
 
+This example uses a [node-redis](https://github.com/redis/node-redis) client and needs Redis 7 or later.
+
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";
 import { apiKey } from "@better-auth/api-key"
