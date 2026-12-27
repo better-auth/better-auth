@@ -312,23 +312,38 @@ async function clearDeletedTeamFromSessions(
 	const sessionsInDatabase =
 		!ctx.context.options.secondaryStorage ||
 		Boolean(ctx.context.options.session?.storeSessionInDatabase);
+	const listReadsDatabase = sessionListReadsDatabase(ctx);
+	const pageSize =
+		ctx.context.options.advanced?.database?.defaultFindManyLimit ?? 100;
 
-	if (sessionsInDatabase) {
-		// Match the deleted team in the write itself. A session that switched
-		// teams after the scan is left alone.
-		await ctx.context.adapter.updateMany({
-			model: "session",
-			where: [{ field: "activeTeamId", value: teamId }],
-			update: { activeTeamId: null },
-		});
+	if (sessionsInDatabase && !ctx.context.options.secondaryStorage) {
+		const tokens: string[] = [];
+		let offset = 0;
+		while (true) {
+			const rows = await ctx.context.adapter.findMany<{ token: string }>({
+				model: "session",
+				where: [{ field: "activeTeamId", value: teamId }],
+				limit: pageSize,
+				offset,
+			});
+			for (const row of rows) {
+				tokens.push(row.token);
+			}
+			if (rows.length < pageSize) {
+				break;
+			}
+			offset += rows.length;
+		}
+		for (const token of tokens) {
+			await clearCachedSessionIfStillOnTeam(ctx, token, teamId);
+		}
+		return;
 	}
 
 	if (!ctx.context.options.secondaryStorage) {
 		return;
 	}
 
-	const listReadsDatabase = sessionListReadsDatabase(ctx);
-	const pageSize = 100;
 	let offset = 0;
 	while (true) {
 		const { members } = await adapter.listMembers({
@@ -337,18 +352,36 @@ async function clearDeletedTeamFromSessions(
 			offset,
 		});
 		await forEachBounded(members, MEMBER_SCAN_CONCURRENCY, async (member) => {
+			if (listReadsDatabase) {
+				let sessionOffset = 0;
+				while (true) {
+					const rows = await ctx.context.adapter.findMany<{ token: string }>({
+						model: "session",
+						where: [{ field: "userId", value: member.userId }],
+						limit: pageSize,
+						offset: sessionOffset,
+					});
+					for (const row of rows) {
+						const cached = await ctx.context.internalAdapter.findSession(
+							row.token,
+						);
+						if (readActiveTeamId(cached?.session ?? {}) !== teamId) {
+							continue;
+						}
+						await clearCachedSessionIfStillOnTeam(ctx, row.token, teamId);
+					}
+					if (rows.length < pageSize) {
+						break;
+					}
+					sessionOffset += rows.length;
+				}
+				return;
+			}
 			const sessions = await ctx.context.internalAdapter.listSessions(
 				member.userId,
 			);
 			for (const listed of sessions) {
-				let activeTeamId = readActiveTeamId(listed);
-				if (listReadsDatabase) {
-					const cached = await ctx.context.internalAdapter.findSession(
-						listed.token,
-					);
-					activeTeamId = cached ? readActiveTeamId(cached.session) : undefined;
-				}
-				if (activeTeamId !== teamId) {
+				if (readActiveTeamId(listed) !== teamId) {
 					continue;
 				}
 				await clearCachedSessionIfStillOnTeam(ctx, listed.token, teamId);

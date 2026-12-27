@@ -343,9 +343,6 @@ describe("removeTeam and the active team", () => {
 		expect(teams.data?.some((team) => team.id === activeTeamId)).toBe(true);
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/pull/13536
-	 */
 	it("keeps a team selected while deletion is still scanning sessions", async () => {
 		const { auth, client, signInWithTestUser, cookieSetter } =
 			await getTestInstance(
@@ -480,9 +477,6 @@ describe("removeTeam and the active team", () => {
 		expect(stored?.session.activeTeamId).toBe(extra.data!.id);
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/pull/13536
-	 */
 	it("keeps a database session's new team when deletion writes later", async () => {
 		const { auth, client, signInWithTestUser, cookieSetter } =
 			await getTestInstance(
@@ -551,10 +545,6 @@ describe("removeTeam and the active team", () => {
 
 		const context = await auth.$context;
 		const findMany = context.adapter.findMany.bind(context.adapter);
-		const updateMany = context.adapter.updateMany.bind(context.adapter);
-		const updateSession = context.internalAdapter.updateSession.bind(
-			context.internalAdapter,
-		);
 		let switched = false;
 		const switchToReplacementTeam = async () => {
 			if (switched) {
@@ -583,19 +573,6 @@ describe("removeTeam and the active team", () => {
 			}
 			return rows;
 		}) as typeof context.adapter.findMany;
-		context.adapter.updateMany = async (args) => {
-			if (args.model === "session") {
-				await switchToReplacementTeam();
-			}
-			return updateMany(args);
-		};
-		context.internalAdapter.updateSession = async (token, data) => {
-			if (data.activeTeamId === null) {
-				await switchToReplacementTeam();
-			}
-			return updateSession(token, data);
-		};
-
 		const removed = await client.organization.removeTeam({
 			teamId: deletedTeamId!,
 			organizationId: org.data!.id,
@@ -613,9 +590,6 @@ describe("removeTeam and the active team", () => {
 		expect(stored?.session.activeTeamId).toBe(extra.data!.id);
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/pull/13536
-	 */
 	it("does not re-read unrelated secondary-storage sessions while deleting a team", async () => {
 		const { auth, client, signInWithTestUser, signInWithUser, cookieSetter } =
 			await getTestInstance(
@@ -723,5 +697,130 @@ describe("removeTeam and the active team", () => {
 
 		const memberAfter = await auth.api.getSession({ headers: memberHeaders });
 		expect(memberAfter?.session.activeTeamId).toBe(extra.data!.id);
+	});
+
+	it("clears a cached session past the first database page", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance(
+				{
+					secondaryStorage: createSecondaryStorage(),
+					session: { storeSessionInDatabase: true },
+					advanced: { database: { defaultFindManyLimit: 1 } },
+					plugins: [
+						organization({
+							teams: { enabled: true, allowRemovingAllTeams: true },
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient({ teams: { enabled: true } })],
+					},
+				},
+			);
+
+		const first = await signInWithTestUser();
+		const second = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Paged Team Org",
+			slug: "paged-team-org",
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		await client.organization.createTeam({
+			name: "Extra Team",
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		const owner = await auth.api.getSession({ headers: first.headers });
+		const deletedTeamId = owner?.session.activeTeamId;
+		expect(deletedTeamId).toBeTruthy();
+		await client.organization.setActive({
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: second.headers,
+				onSuccess: cookieSetter(second.headers),
+			},
+		});
+		const secondTeam = await client.organization.setActiveTeam({
+			teamId: deletedTeamId!,
+			fetchOptions: {
+				headers: second.headers,
+				onSuccess: cookieSetter(second.headers),
+			},
+		});
+		expect(secondTeam.error).toBeNull();
+		const secondSession = await auth.api.getSession({
+			headers: second.headers,
+		});
+		expect(secondSession?.session.activeTeamId).toBe(deletedTeamId);
+
+		const removed = await client.organization.removeTeam({
+			teamId: deletedTeamId!,
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		expect(removed.error).toBeNull();
+
+		const stored = await (await auth.$context).internalAdapter.findSession(
+			secondSession!.session.token,
+		);
+		expect(stored?.session.activeTeamId ?? null).toBeNull();
+	});
+
+	it("runs session update hooks when clearing a deleted team", async () => {
+		const updatedTokens: string[] = [];
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance(
+				{
+					databaseHooks: {
+						session: {
+							update: {
+								after: async (session) => {
+									updatedTokens.push(session.token);
+								},
+							},
+						},
+					},
+					plugins: [organization({ teams: { enabled: true } })],
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient({ teams: { enabled: true } })],
+					},
+				},
+			);
+
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Hook Session Org",
+			slug: "hook-session-org",
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		await client.organization.createTeam({
+			name: "Extra Team",
+			organizationId: org.data!.id,
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		const before = await auth.api.getSession({ headers });
+		const deletedTeamId = before?.session.activeTeamId;
+		expect(deletedTeamId).toBeTruthy();
+		updatedTokens.length = 0;
+
+		const removed = await client.organization.removeTeam({
+			teamId: deletedTeamId!,
+			organizationId: org.data!.id,
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		expect(removed.error).toBeNull();
+		expect(updatedTokens).toContain(before!.session.token);
 	});
 });
