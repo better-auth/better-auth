@@ -12,8 +12,31 @@ export interface BaseCaptchaOptions {
 	siteVerifyURLOverride?: string | undefined;
 }
 
-export interface GoogleRecaptchaOptions extends BaseCaptchaOptions {
+export type GoogleRecaptchaEndpoint =
+	| string
+	| {
+			path: string;
+			expectedAction?: string | undefined;
+			minScore?: number | undefined;
+	  };
+
+export type CloudflareTurnstileEndpoint =
+	| string
+	| {
+			path: string;
+			expectedAction?: string | undefined;
+	  };
+
+export interface GoogleRecaptchaOptions
+	extends Omit<BaseCaptchaOptions, "endpoints"> {
 	provider: typeof Providers.GOOGLE_RECAPTCHA;
+	/**
+	 * Paths where captcha verification is enforced, relative to the auth base
+	 * path. Entries may be path strings (including wildcards like `/sign-in/*`
+	 * or `/sign-in/**`) or objects overriding `expectedAction` / `minScore` for
+	 * that path.
+	 */
+	endpoints?: GoogleRecaptchaEndpoint[] | undefined;
 	minScore?: number | undefined;
 	/**
 	 * Expected reCAPTCHA v3 `action`. When set, a verification whose action does
@@ -28,8 +51,15 @@ export interface GoogleRecaptchaOptions extends BaseCaptchaOptions {
 	allowedHostnames?: string[] | undefined;
 }
 
-export interface CloudflareTurnstileOptions extends BaseCaptchaOptions {
+export interface CloudflareTurnstileOptions
+	extends Omit<BaseCaptchaOptions, "endpoints"> {
 	provider: typeof Providers.CLOUDFLARE_TURNSTILE;
+	/**
+	 * Paths where captcha verification is enforced, relative to the auth base
+	 * path. Entries may be path strings (including wildcards like `/sign-in/*`
+	 * or `/sign-in/**`) or objects overriding `expectedAction` for that path.
+	 */
+	endpoints?: CloudflareTurnstileEndpoint[] | undefined;
 	/**
 	 * Expected Turnstile `action`. When set, a verification whose action does
 	 * not match is rejected, preventing cross-context token reuse.
