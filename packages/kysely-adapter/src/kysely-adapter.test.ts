@@ -189,6 +189,7 @@ describe("kysely-adapter", () => {
 	describe("JSON arrays on PostgreSQL", () => {
 		const compiledParameters = () => {
 			const parameters: unknown[][] = [];
+			const statements: string[] = [];
 			const db = new Kysely<unknown>({
 				dialect: {
 					createAdapter: () => new PostgresAdapter(),
@@ -198,6 +199,7 @@ describe("kysely-adapter", () => {
 				},
 				log: (event) => {
 					parameters.push([...event.query.parameters]);
+					statements.push(event.query.sql);
 				},
 			});
 			const adapter = kyselyAdapter(db, { type: "postgres" })({
@@ -212,7 +214,7 @@ describe("kysely-adapter", () => {
 					},
 				],
 			});
-			return { adapter, parameters };
+			return { adapter, parameters, statements };
 		};
 
 		it("writes a top-level JSON array as JSON text", async () => {
@@ -223,6 +225,22 @@ describe("kysely-adapter", () => {
 				update: { json: [{ type: "payment" }] },
 			});
 			expect(parameters).toEqual([['[{"type":"payment"}]', "row-1"]]);
+		});
+
+		/**
+		 * @see https://github.com/porsager/postgres/blob/v3.4.8/src/types.js
+		 */
+		it("binds the JSON text as text, so the driver does not encode it again", async () => {
+			const { adapter, statements } = compiledParameters();
+			await adapter.updateMany({
+				model: "testModel",
+				where: [{ field: "id", value: "row-1" }],
+				update: { json: [{ type: "payment" }] },
+			});
+			expect(statements).toHaveLength(1);
+			expect(statements[0]).toContain(
+				'set "json" = cast(cast($1 as text) as json)',
+			);
 		});
 
 		it("keeps each value of an in or not_in filter on a JSON field", async () => {
