@@ -300,6 +300,48 @@ describe("drizzle-adapter", () => {
 		});
 	});
 
+	describe("Drizzle Effect databases", () => {
+		const user = pgTable("user", {
+			id: text("id").primaryKey(),
+			email: text("email").notNull(),
+		});
+		const entityKind = Symbol.for("drizzle:entityKind");
+		// Shaped like drizzle-orm/effect-postgres: the classes carry Drizzle's
+		// entity kind, and a query is an Effect, so it has no `then`.
+		class PgEffectDatabase {
+			static [entityKind] = "EffectPgDatabase";
+			_ = { fullSchema: { user } };
+			select = vi.fn(() => ({
+				from: () => ({ where: () => ({ _tag: "Effect" }) }),
+			}));
+		}
+		class EffectPostgresDatabase extends PgEffectDatabase {
+			static [entityKind] = "EffectPostgresDatabase";
+		}
+
+		it.for([
+			{ relations: "Relations v1", createAdapter: drizzleAdapter },
+			{ relations: "Relations v2", createAdapter: drizzleRelationsV2Adapter },
+		] as const)(
+			"throws instead of returning null with the $relations adapter",
+			async ({ createAdapter }) => {
+				const db = new EffectPostgresDatabase();
+				const adapter = createAdapter(db as unknown as DB, {
+					provider: "pg",
+					schema: { user },
+				})({ secret: "test-secret-that-is-at-least-32-chars-long!!" });
+
+				await expect(
+					adapter.findOne({
+						model: "user",
+						where: [{ field: "email", value: "a@example.com" }],
+					}),
+				).rejects.toThrow("Drizzle's Effect databases");
+				expect(db.select).not.toHaveBeenCalled();
+			},
+		);
+	});
+
 	describe("where field validation", () => {
 		it("rejects a missing field in multiple AND conditions before querying", async () => {
 			const account = pgTable("account", {
