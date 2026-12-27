@@ -2901,3 +2901,54 @@ describe("shared ciba plugin across auth instances", async () => {
 		).rejects.toMatchObject({ body: { error: "invalid_client_metadata" } });
 	});
 });
+
+describe("shared oauthProvider and ciba plugins across auth instances", async () => {
+	const sharedProvider = oauthProvider({
+		loginPage: "/login",
+		consentPage: "/consent",
+		clientPrivileges: () => true,
+		authorizationDetailsTypes: {
+			account: { validate: () => true },
+		},
+	});
+	const sharedCiba = ciba({
+		resultPage: "/ciba",
+		sendNotification: () => {},
+		authorizationDetailsTypes: {
+			[PAYMENT]: { validate: () => true },
+		},
+	});
+
+	const first = await getTestInstance({
+		baseURL,
+		plugins: [jwt({ jwt: { issuer: baseURL } }), sharedProvider, sharedCiba],
+	});
+	const second = await getTestInstance({
+		baseURL,
+		plugins: [jwt({ jwt: { issuer: baseURL } }), sharedProvider, sharedCiba],
+	});
+
+	it("starts both instances and keeps the shared provider detail types", async () => {
+		const { headers } = await first.signInWithTestUser();
+		const client = await first.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account", PAYMENT] },
+			},
+		});
+		expect(client.client_id).toBeTruthy();
+
+		const { headers: secondHeaders } = await second.signInWithTestUser();
+		const secondClient = await second.auth.api.adminCreateOAuthClient({
+			headers: secondHeaders,
+			body: {
+				client_name: "Machine Client",
+				grant_types: ["client_credentials"],
+				metadata: { authorization_details_types: ["account", PAYMENT] },
+			},
+		});
+		expect(secondClient.client_id).toBeTruthy();
+	});
+});

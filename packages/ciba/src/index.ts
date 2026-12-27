@@ -66,7 +66,12 @@ export const ciba = (options: CibaOptions) => {
 	const configuredOrigins = new WeakMap<object, (url: string) => boolean>();
 	const isConfiguredOrigin: IsConfiguredOrigin = (ctx, url) =>
 		configuredOrigins.get(ctx.context.tables)?.(url) ?? false;
-	const extensionsByInstance = new WeakMap<object, OAuthProviderExtension>();
+	// Keyed by the provider options object, not by auth instance tables. Two
+	// auth instances that share one oauthProvider() share those options, so they
+	// must reuse one CIBA extension; otherwise extendOAuthProvider rejects the
+	// duplicate CIBA grant. Distinct oauthProvider() instances keep separate
+	// extensions, which keeps each provider's authorization detail types apart.
+	const extensionsByProvider = new WeakMap<object, OAuthProviderExtension>();
 	const createExtension = (
 		providerAuthorizationDetailsTypes: Record<string, unknown> | undefined,
 	): OAuthProviderExtension => ({
@@ -130,12 +135,12 @@ export const ciba = (options: CibaOptions) => {
 		schema: mergeSchema(structuredClone(schema), options.schema),
 		init(ctx) {
 			configuredOrigins.set(ctx.tables, (url) => ctx.isTrustedOrigin(url));
-			let extension = extensionsByInstance.get(ctx.tables);
+			const providerOptions = ctx.getPlugin("oauth-provider")?.options;
+			const providerKey = providerOptions ?? ctx.tables;
+			let extension = extensionsByProvider.get(providerKey);
 			if (!extension) {
-				extension = createExtension(
-					ctx.getPlugin("oauth-provider")?.options.authorizationDetailsTypes,
-				);
-				extensionsByInstance.set(ctx.tables, extension);
+				extension = createExtension(providerOptions?.authorizationDetailsTypes);
+				extensionsByProvider.set(providerKey, extension);
 			}
 			extendOAuthProvider(ctx, extension);
 		},
