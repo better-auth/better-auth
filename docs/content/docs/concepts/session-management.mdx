@@ -481,7 +481,7 @@ export const auth = betterAuth({
 
 ### Stateless with Secondary Storage
 
-You can combine stateless sessions with secondary storage (Redis, etc.) for the best of both worlds:
+You can combine stateless sessions with secondary storage (Redis, etc.) for the best of both worlds. This example uses the [official Redis storage package](/docs/concepts/database#official-redis-storage):
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"
