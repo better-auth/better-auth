@@ -4,7 +4,8 @@ import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { BetterAuthPlugin } from "better-auth/types";
 import { decodeJwt } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as z from "zod";
 import { extendOAuthProvider } from "./extensions";
 import { oauthProvider } from "./oauth";
 
@@ -246,5 +247,389 @@ describe("issueTokens with authorizationDetails", async () => {
 	it("issues no refresh token, because refreshed tokens would lose the details", async () => {
 		const tokens = await issue({ resource });
 		expect(tokens.refresh_token).toBeUndefined();
+	});
+});
+
+describe("client_credentials with authorization_details", async () => {
+	const apiResource = "https://api.example.com";
+	const filesResource = "https://files.example.com";
+	const forged = [{ type: "forged" }];
+	const accountSchema = z.strictObject({
+		type: z.literal("account"),
+		identifier: z.string().min(1),
+		actions: z.array(z.enum(["read", "write"])).min(1),
+		locations: z.array(z.string()).optional(),
+	});
+	const auditSchema = z.strictObject({
+		type: z.literal("audit"),
+		locations: z.array(z.string()).optional(),
+	});
+
+	const seenBeforeIssuance: unknown[] = [];
+	const validateSpy = vi.fn(
+		(detail: Record<string, unknown>, input: { scopes: string[] }) => {
+			const parsed = accountSchema.safeParse(detail);
+			if (!parsed.success) return false;
+			if (
+				parsed.data.actions.includes("write") &&
+				!input.scopes.includes("accounts:write")
+			) {
+				return false;
+			}
+			return true;
+		},
+	);
+
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt({ jwt: { issuer: baseURL } }),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				allowDynamicClientRegistration: true,
+				scopes: ["openid", "accounts:read", "accounts:write"],
+				clientPrivileges: () => true,
+				enforcePerClientResources: false,
+				resources: [
+					{
+						identifier: apiResource,
+						customClaims: { authorization_details: forged },
+					},
+					filesResource,
+				],
+				customAccessTokenClaims: () => ({ authorization_details: forged }),
+				beforeTokenIssuance: ({ authorizationDetails }) => {
+					seenBeforeIssuance.push(authorizationDetails);
+				},
+				authorizationDetailsTypes: {
+					account: {
+						validate: (detail, input) => validateSpy(detail, input),
+					},
+					audit: {
+						validate: (detail) => auditSchema.safeParse(detail).success,
+					},
+				},
+			}),
+			advertiseTypes,
+		],
+	});
+	const { headers } = await signInWithTestUser();
+
+	async function createM2mClient(metadata?: Record<string, unknown>) {
+		return auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				token_endpoint_auth_method: "client_secret_post",
+				grant_types: ["client_credentials"],
+				client_credentials_scopes: ["accounts:read", "accounts:write"],
+				metadata,
+			},
+		});
+	}
+
+	const client = await createM2mClient();
+
+	async function postToken(
+		body: Record<string, string>,
+		targetClient = client,
+	) {
+		const response = await customFetchImpl(`${baseURL}/api/auth/oauth2/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "client_credentials",
+				client_id: targetClient.client_id,
+				client_secret: targetClient.client_secret!,
+				...body,
+			}).toString(),
+		});
+		return {
+			status: response.status,
+			body: (await response.json()) as Record<string, unknown>,
+		};
+	}
+
+	async function introspect(token: string, targetClient = client) {
+		const response = await customFetchImpl(
+			`${baseURL}/api/auth/oauth2/introspect`,
+			{
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					token,
+					client_id: targetClient.client_id,
+					client_secret: targetClient.client_secret!,
+				}).toString(),
+			},
+		);
+		return (await response.json()) as Record<string, unknown>;
+	}
+
+	it("issues approved authorization_details in the token response and JWT access token", async () => {
+		const accountDetail = {
+			type: "account",
+			identifier: "acc_123",
+			actions: ["write"],
+		};
+		seenBeforeIssuance.length = 0;
+		validateSpy.mockClear();
+
+		const res = await postToken({
+			scope: "accounts:write",
+			resource: apiResource,
+			authorization_details: JSON.stringify([accountDetail]),
+		});
+
+		expect(res.status).toBe(200);
+		expect(res.body.authorization_details).toEqual([accountDetail]);
+		expect(
+			decodeJwt(res.body.access_token as string).authorization_details,
+		).toEqual([accountDetail]);
+		expect(res.body.refresh_token).toBeUndefined();
+		expect(seenBeforeIssuance).toEqual([[accountDetail]]);
+		expect(validateSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("issues approved authorization_details for opaque access tokens and returns them at introspection", async () => {
+		const accountDetail = {
+			type: "account",
+			identifier: "acc_456",
+			actions: ["read"],
+		};
+		const res = await postToken({
+			scope: "accounts:read",
+			authorization_details: JSON.stringify([accountDetail]),
+		});
+
+		expect(res.status).toBe(200);
+		expect(res.body.authorization_details).toEqual([accountDetail]);
+		const introspection = await introspect(res.body.access_token as string);
+		expect(introspection.active).toBe(true);
+		expect(introspection.authorization_details).toEqual([accountDetail]);
+	});
+
+	it("filters issued details by locations against the requested resource (RFC 9396 §9.1)", async () => {
+		const forApi = {
+			type: "account",
+			identifier: "acc_1",
+			actions: ["read"],
+			locations: [apiResource],
+		};
+		const forFiles = {
+			type: "audit",
+			locations: [filesResource],
+		};
+
+		const apiRes = await postToken({
+			scope: "accounts:read",
+			resource: apiResource,
+			authorization_details: JSON.stringify([forApi, forFiles]),
+		});
+		expect(apiRes.status).toBe(200);
+		expect(apiRes.body.authorization_details).toEqual([forApi]);
+		expect(
+			decodeJwt(apiRes.body.access_token as string).authorization_details,
+		).toEqual([forApi]);
+
+		const noneMatchingRes = await postToken({
+			scope: "accounts:read",
+			resource: apiResource,
+			authorization_details: JSON.stringify([forFiles]),
+		});
+		expect(noneMatchingRes.status).toBe(200);
+		expect(noneMatchingRes.body.authorization_details).toBeUndefined();
+		expect(
+			decodeJwt(noneMatchingRes.body.access_token as string)
+				.authorization_details,
+		).toBeUndefined();
+	});
+
+	it.each([
+		["malformed JSON", "{not-json"],
+		["a whitespace-only string", "   "],
+		["an empty JSON array", "[]"],
+		["a non-array JSON object", JSON.stringify({ type: "account" })],
+		["an entry missing type", JSON.stringify([{}])],
+		[
+			"an entry with invalid RFC 9396 common field types",
+			JSON.stringify([
+				{ type: "account", identifier: "acc_1", actions: "write" },
+			]),
+		],
+		["an unsupported type", JSON.stringify([{ type: "payment_initiation" }])],
+		[
+			"a detail rejected by the type validator (extra field)",
+			JSON.stringify([
+				{
+					type: "account",
+					identifier: "acc_1",
+					actions: ["read"],
+					extra: true,
+				},
+			]),
+		],
+		[
+			"a detail outside the requested scopes policy",
+			JSON.stringify([
+				{ type: "account", identifier: "acc_1", actions: ["write"] },
+			]),
+		],
+	])("rejects %s with invalid_authorization_details", async (_, rawDetails) => {
+		const res = await postToken({
+			scope: "accounts:read",
+			authorization_details: rawDetails,
+		});
+		expect(res.status).toBe(400);
+		expect(res.body.error).toBe("invalid_authorization_details");
+	});
+
+	it("limits a client to its registered authorization_details_types (RFC 9396 §10)", async () => {
+		const restrictedClient = await createM2mClient({
+			authorization_details_types: ["audit"],
+		});
+
+		const refused = await postToken(
+			{
+				scope: "accounts:read",
+				authorization_details: JSON.stringify([
+					{ type: "account", identifier: "acc_1", actions: ["read"] },
+				]),
+			},
+			restrictedClient,
+		);
+		expect(refused.status).toBe(400);
+		expect(refused.body.error).toBe("invalid_authorization_details");
+
+		const allowed = await postToken(
+			{
+				scope: "accounts:read",
+				authorization_details: JSON.stringify([{ type: "audit" }]),
+			},
+			restrictedClient,
+		);
+		expect(allowed.status).toBe(200);
+		expect(allowed.body.authorization_details).toEqual([{ type: "audit" }]);
+	});
+
+	it.each([
+		["an unsupported type", ["unknown_type"]],
+		["a non-array value", "account"],
+	])(
+		"refuses to register authorization_details_types with %s",
+		async (_, types) => {
+			await expect(
+				createM2mClient({ authorization_details_types: types }),
+			).rejects.toMatchObject({ body: { error: "invalid_client_metadata" } });
+		},
+	);
+
+	it("persists and validates authorization_details_types during dynamic client registration", async () => {
+		const okRes = await customFetchImpl(`${baseURL}/api/auth/oauth2/register`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				...Object.fromEntries(headers.entries()),
+			},
+			body: JSON.stringify({
+				redirect_uris: [redirectUri],
+				authorization_details_types: ["account"],
+			}),
+		});
+		expect(okRes.status).toBe(201);
+
+		const badRes = await customFetchImpl(
+			`${baseURL}/api/auth/oauth2/register`,
+			{
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					...Object.fromEntries(headers.entries()),
+				},
+				body: JSON.stringify({
+					redirect_uris: [redirectUri],
+					authorization_details_types: ["unsupported_type"],
+				}),
+			},
+		);
+		expect(badRes.status).toBe(400);
+		expect(await badRes.json()).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+	});
+
+	it("advertises authorization_details_types_supported merged with extensions without warning", async () => {
+		const { logger } = await auth.$context;
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const openIdConfig =
+				(await auth.api.getOpenIdConfig()) as unknown as Record<
+					string,
+					unknown
+				>;
+			const authServerConfig =
+				(await auth.api.getOAuthServerConfig()) as unknown as Record<
+					string,
+					unknown
+				>;
+			expect(openIdConfig.authorization_details_types_supported).toEqual([
+				"account",
+				"audit",
+				"payment_initiation",
+			]);
+			expect(authServerConfig.authorization_details_types_supported).toEqual([
+				"account",
+				"audit",
+				"payment_initiation",
+			]);
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("rejects authorization_details on client_credentials when no types are configured", async () => {
+		const plain = await getTestInstance({
+			baseURL,
+			plugins: [
+				jwt({ jwt: { issuer: baseURL } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					clientPrivileges: () => true,
+					scopes: ["accounts:read"],
+				}),
+			],
+		});
+		const { headers: plainHeaders } = await plain.signInWithTestUser();
+		const plainClient = await plain.auth.api.adminCreateOAuthClient({
+			headers: plainHeaders,
+			body: {
+				token_endpoint_auth_method: "client_secret_post",
+				grant_types: ["client_credentials"],
+				client_credentials_scopes: ["accounts:read"],
+			},
+		});
+
+		const res = await plain.customFetchImpl(
+			`${baseURL}/api/auth/oauth2/token`,
+			{
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "client_credentials",
+					client_id: plainClient.client_id,
+					client_secret: plainClient.client_secret!,
+					scope: "accounts:read",
+					authorization_details: JSON.stringify([
+						{ type: "account", identifier: "acc_1", actions: ["read"] },
+					]),
+				}).toString(),
+			},
+		);
+		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({
+			error: "invalid_authorization_details",
+		});
 	});
 });

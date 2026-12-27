@@ -1064,6 +1064,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 								.union([ResourceUriSchema, z.array(ResourceUriSchema).min(1)])
 								.optional(),
 							scope: z.string().optional(),
+							authorization_details: z.string().optional(),
 						})
 						.passthrough(),
 					errorCodesByField: {
@@ -1072,6 +1073,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							invalid: "unsupported_grant_type",
 						},
 						resource: { invalid: "invalid_target" },
+						authorization_details: { invalid: "invalid_authorization_details" },
 					},
 					metadata: {
 						noStore: true,

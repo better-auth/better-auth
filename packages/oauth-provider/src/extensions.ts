@@ -554,9 +554,17 @@ export function applyOAuthProviderMetadataExtensions<
 			const owner = owners.get(key);
 			const discoveryOwner = discoveryOwners.get(key);
 			if (Object.hasOwn(core, key)) {
-				warn(
-					`oauth-provider: ${describe(extension)} contributed the discovery metadata key "${key}" to ${type}, which the provider owns; ignoring it.`,
-				);
+				if (
+					key === "authorization_details_types_supported" &&
+					Array.isArray(existing) &&
+					Array.isArray(value)
+				) {
+					next[key] = [...new Set([...existing, ...value])];
+				} else {
+					warn(
+						`oauth-provider: ${describe(extension)} contributed the discovery metadata key "${key}" to ${type}, which the provider owns; ignoring it.`,
+					);
+				}
 			} else if (discoveryOwner !== undefined) {
 				warn(
 					`oauth-provider: ${describe(extension)} contributed the discovery metadata key "${key}" to ${type}, which the client discovery of ${describe(discoveryOwner)} sets; keeping the client discovery's value.`,

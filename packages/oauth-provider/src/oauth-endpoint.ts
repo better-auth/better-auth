@@ -46,6 +46,8 @@ export type OAuthErrorCode =
 	| "invalid_target"
 	// RFC 9101 §6 JWT-secured authorization requests (JAR)
 	| "invalid_request_object"
+	// RFC 9396 §5, §6 rich authorization requests
+	| "invalid_authorization_details"
 	// OIDC Core 1.0 §3.1.2.6 authorization error response
 	| "login_required"
 	| "consent_required"

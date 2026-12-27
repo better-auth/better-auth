@@ -186,6 +186,13 @@ function buildAuthServerMetadata(
 		authMetadata.require_pushed_authorization_requests =
 			opts.pushedAuthorizationRequests?.required === true;
 	}
+	const authorizationDetailsTypes = Object.keys(
+		opts.authorizationDetailsTypes ?? {},
+	);
+	if (authorizationDetailsTypes.length > 0) {
+		authMetadata.authorization_details_types_supported =
+			authorizationDetailsTypes;
+	}
 	return { jwtPluginOptions, authMetadata };
 }
 
