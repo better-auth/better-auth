@@ -758,4 +758,127 @@ describe("standalone verifyApiKey (@better-auth/api-key/verify)", () => {
 		expect(a.rows.has("expired-a")).toBe(false);
 		expect(b.rows.has("expired-b")).toBe(false);
 	});
+
+	it("rethrows the original customAPIKeyValidator error on scoped standalone calls", async () => {
+		const rawKey = "sk_scoped_validator_error";
+		const stored = await makeStoredKey(rawKey, {
+			id: "scoped-validator",
+			configId: "billing",
+		});
+		const { adapter } = createInMemoryVerifyAdapter([stored]);
+		const original = new TypeError("missing internalAdapter");
+
+		const error = await verifyApiKey({
+			key: rawKey,
+			adapter,
+			configId: "billing",
+			options: [
+				{ configId: "default" },
+				{
+					configId: "billing",
+					customAPIKeyValidator: () => {
+						throw original;
+					},
+				},
+			],
+		}).catch((caught) => caught);
+
+		expect(error).toBe(original);
+		expect(error).toBeInstanceOf(TypeError);
+		expect(error.message).toBe("missing internalAdapter");
+	});
+
+	it("rejects a secondary-storage key that expires before the usage write is accepted", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+		const rawKey = "sk_secondary_expires_during_claim";
+		const stored = await makeStoredKey(rawKey, {
+			id: "sec-expire",
+			expiresAt: new Date("2026-01-01T00:00:10.000Z"),
+			rateLimitEnabled: false,
+		});
+		const { storage, store } = createInMemorySecondaryStorage();
+		store.set(
+			`api-key:${stored.key}`,
+			JSON.stringify({
+				...stored,
+				createdAt: stored.createdAt.toISOString(),
+				updatedAt: stored.updatedAt.toISOString(),
+				expiresAt: stored.expiresAt?.toISOString() ?? null,
+				lastRefillAt: null,
+				lastRequest: null,
+			}),
+		);
+
+		const originalSet = storage.set.bind(storage);
+		storage.set = async (key, value, ttl) => {
+			await originalSet(key, value, ttl);
+			vi.setSystemTime(new Date("2026-01-01T00:00:11.000Z"));
+		};
+
+		const result = await verifyApiKey({
+			key: rawKey,
+			secondaryStorage: storage,
+			options: { storage: "secondary-storage" },
+			logger: { error: vi.fn(), warn: vi.fn() },
+		});
+
+		expect(result.valid).toBe(false);
+		expect(result.error?.code).toBe(API_KEY_ERROR_CODES.KEY_EXPIRED.code);
+	});
+
+	it("does not accept a deferred secondary-storage key that expired before acceptance", async () => {
+		const rawKey = "sk_secondary_deferred_expired";
+		const stored = await makeStoredKey(rawKey, {
+			id: "sec-deferred",
+			expiresAt: new Date(Date.now() + 60_000),
+			rateLimitEnabled: false,
+		});
+		const { storage, store } = createInMemorySecondaryStorage();
+		store.set(
+			`api-key:${stored.key}`,
+			JSON.stringify({
+				...stored,
+				createdAt: stored.createdAt.toISOString(),
+				updatedAt: stored.updatedAt.toISOString(),
+				expiresAt: stored.expiresAt?.toISOString() ?? null,
+				lastRefillAt: null,
+				lastRequest: null,
+			}),
+		);
+
+		let reads = 0;
+		const originalGet = storage.get.bind(storage);
+		storage.get = async (key) => {
+			const value = await originalGet(key);
+			reads++;
+			if (reads === 1 && typeof value === "string") {
+				const parsed = JSON.parse(value) as Record<string, unknown>;
+				store.set(
+					key,
+					JSON.stringify({
+						...parsed,
+						expiresAt: new Date(Date.now() - 1_000).toISOString(),
+					}),
+				);
+			}
+			return value;
+		};
+
+		const background: Promise<unknown>[] = [];
+		const result = await verifyApiKey({
+			key: rawKey,
+			secondaryStorage: storage,
+			options: { storage: "secondary-storage", deferUpdates: true },
+			logger: { error: vi.fn(), warn: vi.fn() },
+			runInBackground: (promise) => {
+				background.push(promise);
+			},
+		});
+		await Promise.all(background);
+
+		expect(result.valid).toBe(false);
+		expect(result.error?.code).toBe(API_KEY_ERROR_CODES.KEY_EXPIRED.code);
+	});
 });

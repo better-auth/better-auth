@@ -624,37 +624,49 @@ async function claimUsageInSecondaryStorage(
 		updatedAt: new Date(),
 	};
 
-	const performUpdate = async (): Promise<ApiKey | null> => {
+	const readAcceptableSecondaryKey = async (): Promise<ApiKey> => {
 		const fresh = await getApiKey(ctx, apiKey.key, opts);
 		if (!fresh) {
-			return null;
+			throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
 		}
 		if (isExpired(fresh)) {
 			await deleteExpiredApiKey(ctx, fresh, opts);
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
 		}
+		return fresh;
+	};
+
+	const performUpdate = async (): Promise<ApiKey> => {
+		const fresh = await readAcceptableSecondaryKey();
 		const merged: ApiKey = { ...fresh, ...mutations };
 		await setApiKey(ctx, merged, opts);
-		return merged;
+		// setApiKey is not an expiry-guarded compare-and-set. SecondaryStorage
+		// has no conditional write, so re-read at the acceptance boundary and
+		// reject if the key expired or disappeared while the usage write ran.
+		const accepted = await getApiKey(ctx, apiKey.key, opts);
+		if (!accepted) {
+			throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
+		}
+		if (isExpired(accepted)) {
+			await deleteExpiredApiKey(ctx, accepted, opts);
+			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
+		}
+		return accepted;
 	};
 
 	if (opts.deferUpdates) {
+		// Deferred writes return before the background update finishes, so the
+		// expiry check has to happen synchronously before accepting the key.
+		const fresh = await readAcceptableSecondaryKey();
 		ctx.context.runInBackground(
 			performUpdate().catch((error) => {
 				ctx.context.logger.error("Failed to update API key:", error);
 			}),
 		);
-		return { ...apiKey, ...mutations };
+		return { ...fresh, ...mutations };
 	}
 
-	const updated = await performUpdate();
-	if (!updated) {
-		throw APIError.from(
-			"INTERNAL_SERVER_ERROR",
-			ERROR_CODES.FAILED_TO_UPDATE_API_KEY,
-		);
-	}
-	return updated;
+	return performUpdate();
 }
 
 /**
@@ -728,11 +740,21 @@ export async function verifyApiKeyCore({
 	// Scoped: lookup config is the key's config, so run the validator now.
 	// Unscoped runs it inside validateApiKey once the key's config is known.
 	if (configId !== undefined && lookupOpts.customAPIKeyValidator) {
-		const isValid = await runCustomAPIKeyValidator(
-			lookupOpts.customAPIKeyValidator,
-			ctx,
-			key,
-		);
+		let isValid: boolean;
+		try {
+			isValid = await runCustomAPIKeyValidator(
+				lookupOpts.customAPIKeyValidator,
+				ctx,
+				key,
+			);
+		} catch (error) {
+			// This scoped call runs before the verification try/catch, so restore
+			// the validator's original error here instead of leaking the wrapper.
+			if (error instanceof StandaloneValidatorError) {
+				throw error.causeError;
+			}
+			throw error;
+		}
 		if (!isValid) {
 			return {
 				valid: false,
