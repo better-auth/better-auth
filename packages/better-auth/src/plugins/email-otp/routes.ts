@@ -512,6 +512,12 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 						emailVerified: true,
 					},
 				);
+				if (!updatedUser) {
+					throw APIError.from(
+						"INTERNAL_SERVER_ERROR",
+						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
+					);
+				}
 				verificationCompleted = true;
 
 				await ctx.context.options.emailVerification?.afterEmailVerification?.(
@@ -564,7 +570,12 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				});
 			} catch (error) {
 				if (!verificationCompleted) {
-					await restoreConsumedOTP(ctx, identifier, consumed);
+					const current =
+						await ctx.context.internalAdapter.findUserByEmail(email);
+					// An update.after hook can throw after the write has committed.
+					if (!current?.user.emailVerified) {
+						await restoreConsumedOTP(ctx, identifier, consumed);
+					}
 				}
 				throw error;
 			}
@@ -1293,6 +1304,12 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 						emailVerified: true,
 					},
 				);
+				if (!updatedUser) {
+					throw APIError.from(
+						"INTERNAL_SERVER_ERROR",
+						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
+					);
+				}
 				changeCompleted = true;
 				if (ctx.context.options.emailVerification?.afterEmailVerification) {
 					await ctx.context.options.emailVerification.afterEmailVerification(
@@ -1314,7 +1331,12 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				});
 			} catch (error) {
 				if (!changeCompleted) {
-					await restoreConsumedOTP(ctx, identifier, consumed);
+					const current =
+						await ctx.context.internalAdapter.findUserByEmail(newEmail);
+					// An update.after hook can throw after the new email is stored.
+					if (current?.user.id !== session.user.id) {
+						await restoreConsumedOTP(ctx, identifier, consumed);
+					}
 				}
 				throw error;
 			}
@@ -1326,12 +1348,17 @@ async function restoreConsumedOTP(
 	identifier: string,
 	consumed: Verification,
 ) {
-	await restoreVerification(ctx, {
+	const restored = await restoreVerification(ctx, {
 		value: consumed.value,
 		identifier,
 		expiresAt: consumed.expiresAt,
 		createdAt: consumed.createdAt,
 	});
+	if (!restored) {
+		throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+			message: "Unable to restore OTP verification",
+		});
+	}
 }
 
 /**
