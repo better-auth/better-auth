@@ -22,6 +22,7 @@ import { discord } from "./discord";
 import { socialProviders } from "./index";
 import { kakao } from "./kakao";
 import { microsoft } from "./microsoft-entra-id";
+import { railway } from "./railway";
 import { roblox } from "./roblox";
 import { slack } from "./slack";
 import { tiktok } from "./tiktok";
@@ -295,6 +296,24 @@ describe("discord provider", () => {
 		});
 		expect(url.searchParams.get("custom")).toBe("value");
 		expect(url.searchParams.get("state")).toBe(baseState);
+	});
+});
+
+describe("railway provider", () => {
+	/**
+	 * @see https://docs.railway.com/integrations/oauth/login-and-tokens
+	 */
+	it("sends the configured prompt so offline_access can return a refresh token", async () => {
+		const provider = railway({
+			...credentials,
+			scope: ["offline_access"],
+			prompt: "consent",
+		});
+		const url = await provider.createAuthorizationURL(baseInput);
+		expect(url.searchParams.get("scope")).toBe(
+			"openid email profile offline_access",
+		);
+		expect(url.searchParams.get("prompt")).toBe("consent");
 	});
 });
 
