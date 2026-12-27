@@ -292,7 +292,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 				const session =
 					await ctx.context.internalAdapter.findSession(sessionCookieToken);
 				const now = getNow(ctx.context.options);
-				if (!session || session.session.expiresAt < now) {
+				if (!session || session.session.expiresAt <= now) {
 					deleteSessionCookie(ctx);
 					if (session) {
 						/**

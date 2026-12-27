@@ -2566,3 +2566,52 @@ describe("compact cookie cache signature", () => {
 		expect(await getCookieCache(editedHeaders, config)).toBeNull();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12193
+ */
+describe("getCookieCache with custom clock", () => {
+	it("respects the clock option for compact cookie cache and embedded session expiry", async () => {
+		const secret = "better-auth.secret";
+		let currentTime = new Date("2026-07-01T00:00:00.000Z");
+		const clock = { now: () => currentTime };
+
+		const { client, testUser, cookieSetter } = await getTestInstance({
+			secret,
+			session: {
+				expiresIn: 600,
+				cookieCache: {
+					enabled: true,
+					strategy: "compact",
+					maxAge: 300,
+				},
+			},
+			advanced: {
+				clock,
+			},
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+
+		const config = { secret, isSecure: false, clock };
+
+		// Before maxAge (300s): cache is valid
+		currentTime = new Date("2026-07-01T00:04:59.000Z");
+		const validCache = await getCookieCache(headers, config);
+		expect(validCache?.user.email).toBe(testUser.email);
+
+		// At exact maxAge (300s): cache is expired
+		currentTime = new Date("2026-07-01T00:05:00.000Z");
+		const expiredCache = await getCookieCache(headers, config);
+		expect(expiredCache).toBeNull();
+	});
+});

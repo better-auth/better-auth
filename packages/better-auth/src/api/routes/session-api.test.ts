@@ -3229,9 +3229,9 @@ describe("advanced.clock", () => {
 			currentTime.getTime() + expiresIn * 1000,
 		);
 
-		// Advance 91 days without activity: session should expire and be deleted
+		// Advance 90 days to the exact expiry instant: session should expire and be deleted
 		const token = stillValid.data!.session.token;
-		currentTime = new Date(currentTime.getTime() + 91 * DAY * 1000);
+		currentTime = new Date(currentTime.getTime() + 90 * DAY * 1000);
 		const expired = await client.getSession({
 			fetchOptions: { headers },
 		});
@@ -3239,6 +3239,123 @@ describe("advanced.clock", () => {
 
 		const ctx = await auth.$context;
 		expect(await ctx.internalAdapter.findSession(token)).toBeNull();
+	});
+
+	it("uses advanced.clock for /update-session updatedAt in both stateful and DB-less modes", async () => {
+		let currentTime = new Date("2026-05-01T00:00:00.000Z");
+
+		const { client, testUser, cookieSetter } = await getTestInstance({
+			session: {
+				additionalFields: { theme: { type: "string", defaultValue: "light" } },
+			},
+			advanced: {
+				clock: {
+					now: () => currentTime,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		currentTime = new Date("2026-05-01T02:00:00.000Z");
+		const statefulRes = await client.$fetch("/update-session", {
+			method: "POST",
+			body: { theme: "dark" },
+			headers,
+		});
+		expect(statefulRes.error).toBeNull();
+		expect(
+			new Date(
+				(statefulRes.data as { session: { updatedAt: string } }).session
+					.updatedAt,
+			).toISOString(),
+		).toBe("2026-05-01T02:00:00.000Z");
+
+		// DB-less (cookie-only) fallback path
+		let statelessTime = new Date("2026-05-02T00:00:00.000Z");
+		const stateless = await getTestInstance({
+			database: undefined,
+			session: {
+				additionalFields: { theme: { type: "string", defaultValue: "light" } },
+			},
+			advanced: {
+				clock: {
+					now: () => statelessTime,
+				},
+			},
+		});
+		const statelessHeaders = new Headers();
+		await stateless.client.signIn.email(
+			{
+				email: stateless.testUser.email,
+				password: stateless.testUser.password,
+			},
+			{ onSuccess: stateless.cookieSetter(statelessHeaders) },
+		);
+		const initial = await stateless.client.getSession({
+			fetchOptions: {
+				headers: statelessHeaders,
+				onSuccess: stateless.cookieSetter(statelessHeaders),
+			},
+		});
+		const statelessCtx = await stateless.auth.$context;
+		await statelessCtx.internalAdapter.deleteSession(
+			initial.data!.session.token,
+		);
+
+		statelessTime = new Date("2026-05-02T03:00:00.000Z");
+		const statelessRes = await stateless.client.$fetch("/update-session", {
+			method: "POST",
+			body: { theme: "dark" },
+			headers: statelessHeaders,
+		});
+		expect(statelessRes.error).toBeNull();
+		expect(
+			new Date(
+				(statelessRes.data as { session: { updatedAt: string } }).session
+					.updatedAt,
+			).toISOString(),
+		).toBe("2026-05-02T03:00:00.000Z");
+	});
+
+	it("uses advanced.clock for /delete-user session freshness check", async () => {
+		const HOUR = 60 * 60;
+		let currentTime = new Date("2026-06-01T00:00:00.000Z");
+
+		const { client, testUser, cookieSetter } = await getTestInstance({
+			user: {
+				deleteUser: {
+					enabled: true,
+				},
+			},
+			session: {
+				expiresIn: 24 * HOUR,
+				updateAge: 12 * HOUR,
+				freshAge: 1 * HOUR,
+			},
+			advanced: {
+				clock: {
+					now: () => currentTime,
+				},
+			},
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		// Advance past freshAge: /delete-user without password must fail with SESSION_EXPIRED
+		currentTime = new Date(currentTime.getTime() + 61 * 60 * 1000);
+		const staleDelete = await client.deleteUser({
+			fetchOptions: { headers },
+		});
+		expect(staleDelete.error?.code).toBe("SESSION_EXPIRED");
 	});
 
 	it("uses advanced.clock for freshSessionMiddleware and /list-sessions", async () => {

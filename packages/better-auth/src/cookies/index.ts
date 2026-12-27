@@ -577,6 +577,7 @@ export function deleteSessionCookie(
 
 function isEmbeddedSessionExpired(
 	session: { expiresAt?: unknown } | undefined,
+	now: number = Date.now(),
 ) {
 	if (!session?.expiresAt) {
 		return false;
@@ -585,7 +586,7 @@ function isEmbeddedSessionExpired(
 	const expiresAt = new Date(
 		session.expiresAt as string | number | Date,
 	).getTime();
-	return Number.isFinite(expiresAt) && expiresAt < Date.now();
+	return Number.isFinite(expiresAt) && expiresAt <= now;
 }
 
 export type EligibleCookies = (string & {}) | (keyof BetterAuthCookies & {});
@@ -663,6 +664,7 @@ export const getCookieCache = async <
 					  }
 					| undefined;
 				version?: CookieCacheVersion;
+				clock?: { now: () => Date } | undefined;
 		  }
 		| undefined,
 ) => {
@@ -711,6 +713,7 @@ export const getCookieCache = async <
 
 	if (sessionData) {
 		const strategy = config?.strategy || "compact";
+		const now = config?.clock ? config.clock.now().getTime() : Date.now();
 
 		if (strategy === "jwe") {
 			const secret = config?.secret || env.BETTER_AUTH_SECRET;
@@ -732,7 +735,7 @@ export const getCookieCache = async <
 				const versionMatches = await matchesVersion(payload, config.version);
 				if (!versionMatches) return null;
 			}
-			if (isEmbeddedSessionExpired(payload.session)) return null;
+			if (isEmbeddedSessionExpired(payload.session, now)) return null;
 
 			return payload as S;
 		} else if (strategy === "jwt") {
@@ -759,7 +762,7 @@ export const getCookieCache = async <
 				const versionMatches = await matchesVersion(payload, config.version);
 				if (!versionMatches) return null;
 			}
-			if (isEmbeddedSessionExpired(payload.session)) return null;
+			if (isEmbeddedSessionExpired(payload.session, now)) return null;
 
 			return payload as S;
 		} else {
@@ -791,11 +794,11 @@ export const getCookieCache = async <
 			// jwt/jwe strategies get the outer window from their `exp` claim).
 			if (
 				typeof sessionDataPayload.expiresAt === "number" &&
-				sessionDataPayload.expiresAt < Date.now()
+				sessionDataPayload.expiresAt <= now
 			) {
 				return null;
 			}
-			if (isEmbeddedSessionExpired(payload.session)) {
+			if (isEmbeddedSessionExpired(payload.session, now)) {
 				return null;
 			}
 
