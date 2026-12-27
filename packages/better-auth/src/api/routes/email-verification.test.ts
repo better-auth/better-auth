@@ -1169,6 +1169,91 @@ describe("Email Verification with cookie cache", () => {
 		});
 	});
 
+	it("should show the verified email in a second browser that opens the same link", async () => {
+		let token = "";
+		let verifications = 0;
+		const { auth, client, cookieSetter, testUser } = await getTestInstance({
+			emailVerification: {
+				async sendVerificationEmail({ token: _token }) {
+					token = _token;
+				},
+				async afterEmailVerification() {
+					verifications += 1;
+				},
+			},
+			session: {
+				cookieCache: {
+					enabled: true,
+				},
+			},
+		});
+		const first = new Headers();
+		const second = new Headers();
+		for (const headers of [first, second]) {
+			await client.signIn.email(
+				{ email: testUser.email, password: testUser.password },
+				{ onSuccess: cookieSetter(headers) },
+			);
+		}
+		const before = await client.getSession({
+			fetchOptions: { headers: second },
+		});
+
+		await auth.api.sendVerificationEmail({ body: { email: testUser.email } });
+		for (const headers of [first, second]) {
+			const verified = await client.verifyEmail({
+				query: { token },
+				fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+			});
+			expect(verified.data?.status).toBe(true);
+		}
+
+		const after = await client.getSession({
+			fetchOptions: { headers: second },
+		});
+		expect(after.data?.session.token).toBe(before.data?.session.token);
+		expect(after.data?.user.emailVerified).toBe(true);
+		expect(verifications).toBe(1);
+	});
+
+	it("should not cache a revoked session again when the link is opened twice", async () => {
+		let token = "";
+		const { auth, client, cookieSetter, testUser } = await getTestInstance({
+			emailVerification: {
+				async sendVerificationEmail({ token: _token }) {
+					token = _token;
+				},
+			},
+			session: {
+				cookieCache: {
+					enabled: true,
+				},
+			},
+		});
+		const headers = new Headers();
+		await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const session = await client.getSession({ fetchOptions: { headers } });
+		await auth.api.sendVerificationEmail({ body: { email: testUser.email } });
+		await client.verifyEmail({ query: { token } });
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.deleteSession(session.data!.session.token);
+
+		let setCookie = "";
+		await client.verifyEmail({
+			query: { token },
+			fetchOptions: {
+				headers,
+				onSuccess(context) {
+					setCookie = context.response.headers.get("set-cookie") || "";
+				},
+			},
+		});
+		expect(setCookie).not.toMatch(/better-auth\.session_data=[^;]/);
+	});
+
 	it("should not mark another signed-in user as verified", async () => {
 		let token = "";
 		const { auth, client, cookieSetter, testUser } = await getTestInstance({

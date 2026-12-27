@@ -14,6 +14,31 @@ import { safeCloneRequest } from "../../utils/request";
 import { originCheck } from "../middlewares";
 import { getSessionFromCtx } from "./session";
 
+/**
+ * Put the user's current data in the cookie cache of their own session. The
+ * session is read from the store, so a revoked one is not cached again.
+ */
+async function refreshCachedUser(ctx: GenericEndpointContext, user: User) {
+	if (!ctx.context.options.session?.cookieCache?.enabled) {
+		return;
+	}
+	const currentSession = await getSessionFromCtx(ctx, {
+		disableCookieCache: true,
+	});
+	if (currentSession?.user.id !== user.id) {
+		return;
+	}
+	const dontRememberMeCookie = await ctx.getSignedCookie(
+		ctx.context.authCookies.dontRememberToken.name,
+		ctx.context.secret,
+	);
+	await setCookieCache(
+		ctx,
+		{ session: currentSession.session, user },
+		!!dontRememberMeCookie,
+	);
+}
+
 export async function createEmailVerificationToken(
 	secret: string,
 	email: string,
@@ -491,6 +516,7 @@ export const verifyEmail = createAuthEndpoint(
 			return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
 		}
 		if (user.user.emailVerified) {
+			await refreshCachedUser(ctx, user.user);
 			if (ctx.query.callbackURL) {
 				throw ctx.redirect(ctx.query.callbackURL);
 			}
@@ -546,18 +572,7 @@ export const verifyEmail = createAuthEndpoint(
 				});
 			}
 		} else {
-			const currentSession = await getSessionFromCtx(ctx);
-			if (currentSession?.user.id === user.user.id) {
-				const dontRememberMeCookie = await ctx.getSignedCookie(
-					ctx.context.authCookies.dontRememberToken.name,
-					ctx.context.secret,
-				);
-				await setCookieCache(
-					ctx,
-					{ session: currentSession.session, user: updatedUser },
-					!!dontRememberMeCookie,
-				);
-			}
+			await refreshCachedUser(ctx, updatedUser);
 		}
 
 		if (ctx.query.callbackURL) {
