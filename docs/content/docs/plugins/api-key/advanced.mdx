@@ -453,6 +453,8 @@ export const auth = betterAuth({
 Store API keys only in secondary storage (e.g., Redis).
 No fallback to database. Best for high-performance scenarios where all keys are migrated to secondary storage.
 
+This example needs Redis 7 or later.
+
 ```ts title="auth.ts"
 import { createClient } from "redis";
 import { betterAuth } from "better-auth";
@@ -500,6 +502,8 @@ Check secondary storage first, then fallback to database if not found.
 
 * Writes to **both** database and secondary storage
 * Ensures consistency between both storage layers
+
+This example needs Redis 7 or later.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"
