@@ -178,6 +178,13 @@ export const auth = betterAuth({
     get: async (key) => {
       return await redis.get(key);
     },
+    getAndDelete: async (key) => {
+      return await redis.getDel(key);
+    },
+    increment: async (key, ttl) => {
+      const [value] = await redis.multi().incr(key).expire(key, ttl, "NX").execTyped();
+      return value;
+    },
     set: async (key, value, ttl) => {
       if (ttl) await redis.set(key, value, { EX: ttl });
       else await redis.set(key, value);
