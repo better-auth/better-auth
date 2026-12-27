@@ -16,47 +16,55 @@ function createInMemoryVerifyAdapter(initialRows: ApiKey[] = []): {
 		initialRows.map((row) => [row.id, { ...row }]),
 	);
 
-	const matchesWhere = (row: Record<string, any>, where: Where[]) => {
-		return where.every((clause) => {
-			const val = row[clause.field];
-			const target = clause.value;
-			const op = clause.operator ?? "eq";
-			const toComparable = (v: unknown) =>
-				v instanceof Date ? v.getTime() : v;
+	const matchesClause = (row: Record<string, any>, clause: Where) => {
+		const val = row[clause.field];
+		const target = clause.value;
+		const op = clause.operator ?? "eq";
+		const toComparable = (v: unknown) => (v instanceof Date ? v.getTime() : v);
 
-			switch (op) {
-				case "eq":
-					return toComparable(val) === toComparable(target);
-				case "ne":
-					return toComparable(val) !== toComparable(target);
-				case "gt":
-					return (
-						val != null &&
-						target != null &&
-						(toComparable(val) as number) > (toComparable(target) as number)
-					);
-				case "gte":
-					return (
-						val != null &&
-						target != null &&
-						(toComparable(val) as number) >= (toComparable(target) as number)
-					);
-				case "lt":
-					return (
-						val != null &&
-						target != null &&
-						(toComparable(val) as number) < (toComparable(target) as number)
-					);
-				case "lte":
-					return (
-						val != null &&
-						target != null &&
-						(toComparable(val) as number) <= (toComparable(target) as number)
-					);
-				default:
-					return false;
-			}
-		});
+		switch (op) {
+			case "eq":
+				return toComparable(val) === toComparable(target);
+			case "ne":
+				return toComparable(val) !== toComparable(target);
+			case "gt":
+				return (
+					val != null &&
+					target != null &&
+					(toComparable(val) as number) > (toComparable(target) as number)
+				);
+			case "gte":
+				return (
+					val != null &&
+					target != null &&
+					(toComparable(val) as number) >= (toComparable(target) as number)
+				);
+			case "lt":
+				return (
+					val != null &&
+					target != null &&
+					(toComparable(val) as number) < (toComparable(target) as number)
+				);
+			case "lte":
+				return (
+					val != null &&
+					target != null &&
+					(toComparable(val) as number) <= (toComparable(target) as number)
+				);
+			default:
+				return false;
+		}
+	};
+
+	const matchesWhere = (row: Record<string, any>, where: Where[]) => {
+		const ands = where.filter(
+			(clause) => (clause.connector ?? "AND") === "AND",
+		);
+		const ors = where.filter((clause) => clause.connector === "OR");
+		return (
+			ands.every((clause) => matchesClause(row, clause)) &&
+			(ors.length === 0 || ors.some((clause) => matchesClause(row, clause)))
+		);
 	};
 
 	const adapter: VerifyApiKeyAdapter = {
@@ -584,5 +592,170 @@ describe("standalone verifyApiKey (@better-auth/api-key/verify)", () => {
 		expect(result.valid).toBe(true);
 		expect(result.key?.metadata).toEqual({ plan: "legacy" });
 		expect(rows.get("meta-1")?.metadata).toEqual({ plan: "legacy" });
+	});
+	it("rejects a key that expires between the initial check and the atomic claim", async () => {
+		const rawKey = "sk_expires_during_claim";
+		const stored = await makeStoredKey(rawKey, {
+			expiresAt: new Date(Date.now() + 60_000),
+			rateLimitEnabled: false,
+		});
+		const { adapter, rows } = createInMemoryVerifyAdapter([stored]);
+		let reads = 0;
+		const originalFindOne = adapter.findOne.bind(adapter);
+		adapter.findOne = async <T>(
+			args: Parameters<typeof originalFindOne>[0],
+		) => {
+			const row = await originalFindOne<T>(args);
+			reads++;
+			// The lookup sees a valid key. Expire the stored row before the claim write.
+			if (reads === 2 && row) {
+				const current = rows.get(stored.id);
+				if (current) {
+					rows.set(stored.id, {
+						...current,
+						expiresAt: new Date(Date.now() - 1_000),
+					});
+				}
+			}
+			return row;
+		};
+
+		const result = await verifyApiKey({
+			key: rawKey,
+			adapter,
+			logger: { error: vi.fn(), warn: vi.fn() },
+		});
+
+		expect(result.valid).toBe(false);
+		expect(result.error?.code).toBe(API_KEY_ERROR_CODES.KEY_EXPIRED.code);
+		expect(rows.has(stored.id)).toBe(false);
+	});
+
+	it("finds an unscoped key whose configuration uses different hashing", async () => {
+		const rawKey = "sk_plaintext_billing";
+		const stored = await makeStoredKey(
+			rawKey,
+			{ id: "billing-plain", configId: "billing" },
+			{ hashed: false },
+		);
+		const { adapter } = createInMemoryVerifyAdapter([stored]);
+
+		const result = await verifyApiKey({
+			key: rawKey,
+			adapter,
+			options: [
+				{ configId: "default" },
+				{ configId: "billing", disableKeyHashing: true },
+			],
+		});
+
+		expect(result.valid).toBe(true);
+		expect(result.key?.id).toBe("billing-plain");
+		expect(result.key?.configId).toBe("billing");
+	});
+
+	it("finds an unscoped key stored only in another configuration's secondary storage", async () => {
+		const rawKey = "sk_secondary_billing";
+		const stored = await makeStoredKey(rawKey, {
+			id: "billing-secondary",
+			configId: "billing",
+		});
+		const { storage, store } = createInMemorySecondaryStorage();
+		store.set(
+			`api-key:${stored.key}`,
+			JSON.stringify({
+				...stored,
+				createdAt: stored.createdAt.toISOString(),
+				updatedAt: stored.updatedAt.toISOString(),
+				expiresAt: null,
+				lastRefillAt: null,
+				lastRequest: null,
+			}),
+		);
+		const { adapter } = createInMemoryVerifyAdapter();
+
+		const result = await verifyApiKey({
+			key: rawKey,
+			adapter,
+			secondaryStorage: storage,
+			options: [
+				{ configId: "default" },
+				{ configId: "billing", storage: "secondary-storage" },
+			],
+		});
+
+		expect(result.valid).toBe(true);
+		expect(result.key?.id).toBe("billing-secondary");
+	});
+
+	it("forwards a caller-supplied context to customAPIKeyValidator", async () => {
+		const rawKey = "sk_validator_ctx";
+		const stored = await makeStoredKey(rawKey);
+		const { adapter } = createInMemoryVerifyAdapter([stored]);
+		const marker = { source: "caller" };
+		const validator = vi.fn(
+			({ ctx }: { ctx: { context: { internalAdapter?: unknown } } }) => {
+				if (!ctx.context.internalAdapter) {
+					throw new TypeError("missing internalAdapter");
+				}
+				return ctx.context.internalAdapter === marker;
+			},
+		);
+
+		const withoutCtx = await verifyApiKey({
+			key: rawKey,
+			adapter,
+			options: { customAPIKeyValidator: validator as any },
+		}).catch((error) => error);
+		expect(withoutCtx).toBeInstanceOf(TypeError);
+
+		const withCtx = await verifyApiKey({
+			key: rawKey,
+			adapter,
+			options: { customAPIKeyValidator: validator as any },
+			ctx: { context: { internalAdapter: marker } } as any,
+		});
+		expect(withCtx.valid).toBe(true);
+		expect(validator).toHaveBeenCalled();
+	});
+
+	it("does not let one adapter's expired-key cleanup throttle another adapter", async () => {
+		const rawA = "sk_cleanup_a";
+		const rawB = "sk_cleanup_b";
+		const liveA = await makeStoredKey(rawA, { id: "live-a" });
+		const liveB = await makeStoredKey(rawB, { id: "live-b" });
+		const expiredA = await makeStoredKey("sk_old_a", {
+			id: "expired-a",
+			expiresAt: new Date(Date.now() - 5_000),
+		});
+		const expiredB = await makeStoredKey("sk_old_b", {
+			id: "expired-b",
+			expiresAt: new Date(Date.now() - 5_000),
+		});
+		const a = createInMemoryVerifyAdapter([liveA, expiredA]);
+		const b = createInMemoryVerifyAdapter([liveB, expiredB]);
+		const background: Promise<unknown>[] = [];
+		const runInBackground = (promise: Promise<unknown>) => {
+			background.push(promise);
+		};
+
+		const first = await verifyApiKey({
+			key: rawA,
+			adapter: a.adapter,
+			options: { deferUpdates: true },
+			runInBackground,
+		});
+		const second = await verifyApiKey({
+			key: rawB,
+			adapter: b.adapter,
+			options: { deferUpdates: true },
+			runInBackground,
+		});
+		await Promise.all(background);
+
+		expect(first.valid).toBe(true);
+		expect(second.valid).toBe(true);
+		expect(a.rows.has("expired-a")).toBe(false);
+		expect(b.rows.has("expired-b")).toBe(false);
 	});
 });

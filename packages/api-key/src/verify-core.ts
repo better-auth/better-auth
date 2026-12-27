@@ -62,6 +62,16 @@ export interface VerifyApiKeyContext {
 
 export interface VerifyApiKeyEndpointContext {
 	context: VerifyApiKeyContext;
+	/**
+	 * Full endpoint context forwarded to `customAPIKeyValidator`.
+	 * The server endpoint supplies its own context. Standalone callers can pass
+	 * one through `verifyApiKey({ ctx })` when a validator reads request fields.
+	 */
+	validatorContext?: GenericEndpointContext | undefined;
+	/**
+	 * True when verification runs through the standalone helper.
+	 */
+	standalone?: boolean | undefined;
 }
 
 /**
@@ -108,6 +118,14 @@ export interface VerifyApiKeyParams {
 	 * used when `deferUpdates` is enabled.
 	 */
 	runInBackground?: ((promise: Promise<unknown>) => void) | undefined;
+	/**
+	 * Optional Better Auth endpoint context forwarded to `customAPIKeyValidator`.
+	 *
+	 * Standalone verification only has the adapter, logger, secondary storage and
+	 * background runner. Pass the real endpoint context when a validator reads
+	 * fields such as `ctx.context.internalAdapter` or `ctx.context.options`.
+	 */
+	ctx?: GenericEndpointContext | undefined;
 }
 
 export interface VerifyApiKeyError {
@@ -141,6 +159,142 @@ function requireAdapter(ctx: VerifyApiKeyContext): VerifyApiKeyAdapter {
 	return ctx.adapter;
 }
 
+function lookupNeedsAdapter(opts: PredefinedApiKeyOptions): boolean {
+	return (
+		opts.storage === "database" ||
+		(opts.storage === "secondary-storage" && opts.fallbackToDatabase)
+	);
+}
+
+async function lookupApiKeyWithConfig(
+	ctx: VerifyApiKeyEndpointContext,
+	key: string,
+	opts: PredefinedApiKeyOptions,
+): Promise<ApiKey | null> {
+	if (lookupNeedsAdapter(opts) && !ctx.context.adapter) {
+		return null;
+	}
+	const hashedKey = opts.disableKeyHashing ? key : await defaultKeyHasher(key);
+	return getApiKey(ctx, hashedKey, opts);
+}
+
+/**
+ * Look up a key for verification.
+ *
+ * Scoped calls use the requested configuration. Unscoped calls try the default
+ * configuration first, then the other configurations, so a key stored with a
+ * different hash or storage backend can still be found and then validated
+ * against its own configuration.
+ */
+async function findApiKeyForVerification({
+	key,
+	ctx,
+	lookupOpts,
+	configurations,
+	expectedConfigId,
+}: {
+	key: string;
+	ctx: VerifyApiKeyEndpointContext;
+	lookupOpts: PredefinedApiKeyOptions;
+	configurations: PredefinedApiKeyOptions[];
+	expectedConfigId?: string | undefined;
+}): Promise<ApiKey | null> {
+	if (expectedConfigId !== undefined || configurations.length <= 1) {
+		return lookupApiKeyWithConfig(ctx, key, lookupOpts);
+	}
+
+	const ordered = [
+		lookupOpts,
+		...configurations.filter((candidate) => candidate !== lookupOpts),
+	];
+	const seen = new Set<string>();
+	for (const candidate of ordered) {
+		const id = candidate.configId || "default";
+		if (seen.has(id)) continue;
+		seen.add(id);
+		const found = await lookupApiKeyWithConfig(ctx, key, candidate);
+		if (found) return found;
+	}
+	return null;
+}
+
+class StandaloneValidatorError extends Error {
+	readonly causeError: unknown;
+	constructor(causeError: unknown) {
+		super("customAPIKeyValidator failed during standalone verification");
+		this.name = "StandaloneValidatorError";
+		this.causeError = causeError;
+	}
+}
+
+async function runCustomAPIKeyValidator(
+	validator: NonNullable<PredefinedApiKeyOptions["customAPIKeyValidator"]>,
+	ctx: VerifyApiKeyEndpointContext,
+	key: string,
+): Promise<boolean> {
+	const validatorCtx = ctx.validatorContext ?? (ctx as GenericEndpointContext);
+	try {
+		return await validator({ ctx: validatorCtx, key });
+	} catch (error) {
+		if (
+			ctx.standalone &&
+			!ctx.validatorContext &&
+			!isAPIError(error) &&
+			!(error instanceof BetterAuthError)
+		) {
+			throw new StandaloneValidatorError(error);
+		}
+		throw error;
+	}
+}
+
+function isExpired(apiKey: ApiKey, now = Date.now()): boolean {
+	if (!apiKey.expiresAt) return false;
+	return now > new Date(apiKey.expiresAt).getTime();
+}
+
+async function deleteExpiredApiKey(
+	ctx: VerifyApiKeyEndpointContext,
+	apiKey: ApiKey,
+	opts: PredefinedApiKeyOptions,
+): Promise<void> {
+	const deleteExpiredKey = async () => {
+		if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
+			await deleteApiKey(ctx, apiKey, opts);
+			await requireAdapter(ctx.context).delete({
+				model: API_KEY_TABLE_NAME,
+				where: [{ field: "id", value: apiKey.id }],
+			});
+		} else if (opts.storage === "secondary-storage") {
+			await deleteApiKey(ctx, apiKey, opts);
+		} else {
+			await requireAdapter(ctx.context).delete({
+				model: API_KEY_TABLE_NAME,
+				where: [{ field: "id", value: apiKey.id }],
+			});
+		}
+	};
+
+	if (opts.deferUpdates) {
+		ctx.context.runInBackground(
+			deleteExpiredKey().catch((error) => {
+				ctx.context.logger.error("Deferred update failed:", error);
+			}),
+		);
+	} else {
+		await deleteExpiredKey();
+	}
+}
+
+function expirationGuard(now: Date): Where[] {
+	// A key is expired only when now > expiresAt, so expiresAt === now is valid.
+	// OR clauses combine as: (all AND clauses) AND (expiresAt is null OR expiresAt >= now).
+	return [
+		{ field: "expiresAt", value: null, connector: "OR" },
+		{ field: "expiresAt", operator: "gte", value: now, connector: "OR" },
+	];
+}
+
 export async function validateApiKey({
 	key,
 	ctx,
@@ -162,10 +316,13 @@ export async function validateApiKey({
 	 */
 	runCustomValidator?: boolean | undefined;
 }) {
-	const hashedKey = lookupOpts.disableKeyHashing
-		? key
-		: await defaultKeyHasher(key);
-	const apiKey = await getApiKey(ctx, hashedKey, lookupOpts);
+	const apiKey = await findApiKeyForVerification({
+		key,
+		ctx,
+		lookupOpts,
+		configurations,
+		expectedConfigId,
+	});
 
 	if (!apiKey) {
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
@@ -188,10 +345,11 @@ export async function validateApiKey({
 	);
 
 	if (runCustomValidator && opts.customAPIKeyValidator) {
-		const isValid = await opts.customAPIKeyValidator({
-			ctx: ctx as GenericEndpointContext,
+		const isValid = await runCustomAPIKeyValidator(
+			opts.customAPIKeyValidator,
+			ctx,
 			key,
-		});
+		);
 		if (!isValid) {
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
 		}
@@ -201,39 +359,9 @@ export async function validateApiKey({
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_DISABLED);
 	}
 
-	if (apiKey.expiresAt) {
-		const now = Date.now();
-		const expiresAt = new Date(apiKey.expiresAt).getTime();
-		if (now > expiresAt) {
-			const deleteExpiredKey = async () => {
-				if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
-					await deleteApiKey(ctx, apiKey, opts);
-					await requireAdapter(ctx.context).delete({
-						model: API_KEY_TABLE_NAME,
-						where: [{ field: "id", value: apiKey.id }],
-					});
-				} else if (opts.storage === "secondary-storage") {
-					await deleteApiKey(ctx, apiKey, opts);
-				} else {
-					await requireAdapter(ctx.context).delete({
-						model: API_KEY_TABLE_NAME,
-						where: [{ field: "id", value: apiKey.id }],
-					});
-				}
-			};
-
-			if (opts.deferUpdates) {
-				ctx.context.runInBackground(
-					deleteExpiredKey().catch((error) => {
-						ctx.context.logger.error("Deferred update failed:", error);
-					}),
-				);
-			} else {
-				await deleteExpiredKey();
-			}
-
-			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
-		}
+	if (isExpired(apiKey)) {
+		await deleteExpiredApiKey(ctx, apiKey, opts);
+		throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
 	}
 
 	if (permissions) {
@@ -323,6 +451,11 @@ async function claimUsageInDatabase(
 		throw APIError.from("UNAUTHORIZED", ERROR_CODES.INVALID_API_KEY);
 	}
 
+	if (isExpired(row)) {
+		await deleteExpiredApiKey(ctx, row, opts);
+		throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
+	}
+
 	const quota = claimRemaining(row);
 	const rateLimit = claimRateLimit(row, opts);
 
@@ -332,6 +465,7 @@ async function claimUsageInDatabase(
 			{ field: "id", value: apiKey.id },
 			...quota.where,
 			...rateLimit.where,
+			...expirationGuard(new Date()),
 		],
 		increment: { ...quota.increment, ...rateLimit.increment },
 		set: { ...quota.set, ...rateLimit.set, updatedAt: new Date() },
@@ -459,6 +593,11 @@ async function claimUsageInSecondaryStorage(
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey> {
+	if (isExpired(apiKey)) {
+		await deleteExpiredApiKey(ctx, apiKey, opts);
+		throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
+	}
+
 	let remaining = apiKey.remaining;
 	let lastRefillAt = apiKey.lastRefillAt;
 
@@ -489,6 +628,10 @@ async function claimUsageInSecondaryStorage(
 		const fresh = await getApiKey(ctx, apiKey.key, opts);
 		if (!fresh) {
 			return null;
+		}
+		if (isExpired(fresh)) {
+			await deleteExpiredApiKey(ctx, fresh, opts);
+			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_EXPIRED);
 		}
 		const merged: ApiKey = { ...fresh, ...mutations };
 		await setApiKey(ctx, merged, opts);
@@ -574,21 +717,22 @@ export async function verifyApiKeyCore({
 		configId,
 	);
 
-	const lookupUsesDatabase =
-		lookupOpts.storage === "database" ||
-		(lookupOpts.storage === "secondary-storage" &&
-			lookupOpts.fallbackToDatabase);
-	if (lookupUsesDatabase) {
+	const lookupUsesDatabase = lookupNeedsAdapter(lookupOpts);
+	const unscopedCanSearchWithoutAdapter =
+		configId === undefined &&
+		configurations.some((candidate) => !lookupNeedsAdapter(candidate));
+	if (lookupUsesDatabase && !unscopedCanSearchWithoutAdapter) {
 		requireAdapter(ctx.context);
 	}
 
 	// Scoped: lookup config is the key's config, so run the validator now.
 	// Unscoped runs it inside validateApiKey once the key's config is known.
 	if (configId !== undefined && lookupOpts.customAPIKeyValidator) {
-		const isValid = await lookupOpts.customAPIKeyValidator({
-			ctx: ctx as GenericEndpointContext,
+		const isValid = await runCustomAPIKeyValidator(
+			lookupOpts.customAPIKeyValidator,
+			ctx,
 			key,
-		});
+		);
 		if (!isValid) {
 			return {
 				valid: false,
@@ -629,8 +773,13 @@ export async function verifyApiKeyCore({
 			);
 		}
 	} catch (error) {
-		if (error instanceof BetterAuthError) {
-			throw error;
+		if (
+			error instanceof BetterAuthError ||
+			error instanceof StandaloneValidatorError
+		) {
+			throw error instanceof StandaloneValidatorError
+				? error.causeError
+				: error;
 		}
 		ctx.context.logger.error("Failed to validate API key:", error);
 		if (isAPIError(error)) {
@@ -698,6 +847,8 @@ export async function verifyApiKey(
 			logger: params.logger ?? defaultLogger,
 			runInBackground: params.runInBackground ?? defaultRunInBackground,
 		},
+		validatorContext: params.ctx,
+		standalone: true,
 	};
 
 	return verifyApiKeyCore({

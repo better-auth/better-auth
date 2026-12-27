@@ -8,12 +8,13 @@ export interface ExpiredApiKeyCleanupContext {
 	logger: Pick<InternalLogger, "error">;
 }
 
-let lastChecked: Date | null = null;
+const lastCheckedByAdapter = new WeakMap<object, Date>();
 
 export async function deleteAllExpiredApiKeys(
 	ctx: ExpiredApiKeyCleanupContext,
 	byPassLastCheckTime = false,
 ): Promise<void> {
+	const lastChecked = lastCheckedByAdapter.get(ctx.adapter);
 	if (lastChecked && !byPassLastCheckTime) {
 		const now = new Date();
 		const diff = now.getTime() - lastChecked.getTime();
@@ -21,7 +22,7 @@ export async function deleteAllExpiredApiKeys(
 			return;
 		}
 	}
-	lastChecked = new Date();
+	lastCheckedByAdapter.set(ctx.adapter, new Date());
 	await ctx.adapter
 		.deleteMany({
 			model: API_KEY_TABLE_NAME,
