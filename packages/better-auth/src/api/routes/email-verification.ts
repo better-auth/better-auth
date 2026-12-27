@@ -545,6 +545,17 @@ export const verifyEmail = createAuthEndpoint(
 					},
 				});
 			}
+		} else {
+			const currentSession = await getSessionFromCtx(ctx);
+			if (currentSession?.user.id === user.user.id) {
+				await setSessionCookie(ctx, {
+					session: currentSession.session,
+					user: {
+						...currentSession.user,
+						emailVerified: true,
+					},
+				});
+			}
 		}
 
 		if (ctx.query.callbackURL) {
