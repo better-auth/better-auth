@@ -992,4 +992,58 @@ describe("API key owner permissions", () => {
 		});
 		expect(cleared.permissions).toBeNull();
 	});
+
+	it("should read the owner once when verifyApiKey checks permissions on an owner-permission key", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				admin({
+					ac,
+					roles: {
+						viewer: viewerRole,
+						publisher: publisherRole,
+					},
+					defaultRole: "publisher",
+				}),
+				apiKey({
+					rateLimit: { enabled: false },
+				}),
+			],
+		});
+
+		const { user } = await signInWithTestUser();
+		const created = await auth.api.createApiKey({
+			body: {
+				userId: user.id,
+				permissions: "owner",
+			},
+		});
+
+		const ctx = await auth.$context;
+		const findUserSpy = vi.spyOn(ctx.internalAdapter, "findUserById");
+
+		const allowed = await auth.api.verifyApiKey({
+			body: {
+				key: created.key,
+				permissions: { report: ["publish"] },
+			},
+		});
+		expect(allowed.valid).toBe(true);
+		expect(
+			findUserSpy.mock.calls.filter(([userId]) => userId === user.id),
+		).toHaveLength(1);
+
+		findUserSpy.mockClear();
+		const denied = await auth.api.verifyApiKey({
+			body: {
+				key: created.key,
+				permissions: { report: ["delete"] },
+			},
+		});
+		expect(denied.valid).toBe(false);
+		expect(
+			findUserSpy.mock.calls.filter(([userId]) => userId === user.id),
+		).toHaveLength(1);
+
+		findUserSpy.mockRestore();
+	});
 });

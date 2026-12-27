@@ -119,6 +119,7 @@ export async function validateApiKey({
 
 	const apiKeyPermissions = parseApiKeyPermissions(apiKey.permissions);
 
+	let owner: Awaited<ReturnType<typeof assertOwnerApiKeyActive>> | undefined;
 	// Owner-following keys must reject a missing or banned owner even when the
 	// caller omits `permissions`. The session hook validates keys this way
 	// before mocking a session, and a rejected check must not spend quota.
@@ -129,7 +130,7 @@ export async function validateApiKey({
 				ERROR_CODES.OWNER_PERMISSIONS_USER_ONLY,
 			);
 		}
-		await assertOwnerApiKeyActive(ctx, apiKey.referenceId);
+		owner = await assertOwnerApiKeyActive(ctx, apiKey.referenceId);
 	}
 
 	if (permissions) {
@@ -143,6 +144,7 @@ export async function validateApiKey({
 				apiKey.referenceId,
 				permissions,
 				opts,
+				owner,
 			);
 			if (!allowed) {
 				throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);

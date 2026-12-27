@@ -61,12 +61,6 @@ export function assertOwnerPermissionsSupported(
 }
 
 /**
- * Checks whether a user-owned API key's owner currently holds the requested
- * application permissions, without requiring a user session.
- *
- * Rejects keys whose owner no longer exists or is currently banned.
- */
-/**
  * Rejects a `permissions: "owner"` key whose owner no longer exists or is
  * currently banned. Runs even when verification does not request permissions.
  */
@@ -103,8 +97,13 @@ export async function checkOwnerApiKeyPermissions(
 	userId: string,
 	requestedPermissions: Record<string, string[]>,
 	opts: PredefinedApiKeyOptions,
+	/**
+	 * Owner record already loaded by `assertOwnerApiKeyActive` for this request.
+	 * When provided, the owner is not read from the database again.
+	 */
+	owner?: OwnerUserRecord,
 ): Promise<boolean> {
-	const user = await assertOwnerApiKeyActive(ctx, userId);
+	const user = owner ?? (await assertOwnerApiKeyActive(ctx, userId));
 
 	if (opts.permissions?.resolveOwnerPermissions) {
 		const resolved = await opts.permissions.resolveOwnerPermissions({
