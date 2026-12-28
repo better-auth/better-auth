@@ -376,8 +376,28 @@ describe("two-factor challenge token", async () => {
  * @see https://github.com/better-auth/better-auth/issues/12104
  */
 describe("two-factor challenge token disabled", async () => {
-	const { auth, totp, startSignIn, userId } = await setup({
+	const {
+		auth,
+		client,
+		onTwoFactorRedirect,
+		testUser,
+		totp,
+		startSignIn,
+		userId,
+	} = await setup({
 		returnChallengeToken: undefined,
+	});
+
+	it("passes no challengeToken property to onTwoFactorRedirect", async () => {
+		onTwoFactorRedirect.mockClear();
+		await client.signIn.email({
+			email: testUser.email,
+			password: testUser.password,
+		});
+		expect(onTwoFactorRedirect).toHaveBeenCalledOnce();
+		const context = onTwoFactorRedirect.mock.calls[0]![0];
+		expect(context.twoFactorMethods).toEqual(["totp", "otp"]);
+		expect(context).not.toHaveProperty("challengeToken");
 	});
 
 	it("does not return a token by default", async () => {

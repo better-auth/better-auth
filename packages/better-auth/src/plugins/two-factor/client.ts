@@ -68,9 +68,10 @@ export const twoFactorClient = (
 					async onSuccess(context) {
 						if (context.data?.twoFactorRedirect) {
 							if (options?.onTwoFactorRedirect) {
+								const { twoFactorMethods, challengeToken } = context.data;
 								await options.onTwoFactorRedirect({
-									twoFactorMethods: context.data.twoFactorMethods,
-									challengeToken: context.data.challengeToken,
+									twoFactorMethods,
+									...(challengeToken !== undefined && { challengeToken }),
 								});
 								return;
 							}
