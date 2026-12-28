@@ -196,6 +196,73 @@ describe("session.exposeTokenInResponse", () => {
 		expect(current.json).toEqual({ nested: { id: expect.any(String) } });
 	});
 
+	it("omits tokens from device sessions that customSession reshapes", async () => {
+		const { auth, client, cookieSetter, testUser } = await getTestInstance(
+			{
+				session,
+				plugins: [
+					multiSession(),
+					customSession(
+						async ({ session, user }) => ({
+							id: session.id,
+							token: session.token,
+							email: user.email,
+						}),
+						undefined,
+						{ shouldMutateListDeviceSessionsEndpoint: true },
+					),
+				],
+			},
+			{ clientOptions: { plugins: [multiSessionClient()] } },
+		);
+		const headers = new Headers();
+		await client.signIn.email(testUser, { onSuccess: cookieSetter(headers) });
+		await client.signUp.email(
+			{ email: "second@test.com", password: "password1234", name: "Second" },
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		const listed = await send(auth, "/multi-session/list-device-sessions", {
+			cookies: headers,
+		});
+		expect(listed.json).toHaveLength(2);
+		expect(listed.json).toEqual(
+			expect.arrayContaining([
+				{ id: expect.any(String), email: testUser.email },
+				{ id: expect.any(String), email: "second@test.com" },
+			]),
+		);
+	});
+
+	it("omits tokens that toJSON or a class instance would serialize", async () => {
+		const { auth, testUser } = await getTestInstance({
+			session,
+			hooks: {
+				after: createAuthMiddleware(async (ctx) => {
+					if (ctx.path !== "/get-session") return;
+					const current = ctx.context.session?.session;
+					if (!current) return;
+					const SessionView = function (this: Record<string, unknown>) {
+						this.id = current.id;
+						this.token = current.token;
+					} as unknown as new () => Record<string, unknown>;
+					return ctx.json({
+						viaToJSON: {
+							toJSON: () => ({ id: current.id, token: current.token }),
+						},
+						instance: new SessionView(),
+					});
+				}),
+			},
+		});
+		const { cookies, token } = await signIn(auth, testUser);
+		const current = await send(auth, "/get-session", { cookies });
+		expect(current.json).toEqual({
+			viaToJSON: { id: expect.any(String) },
+			instance: { id: expect.any(String) },
+		});
+		expect(current.text).not.toContain(token);
+	});
+
 	it("omits the token when a before hook answers the request", async () => {
 		const { auth } = await getTestInstance({
 			session,
@@ -271,7 +338,10 @@ describe("session.exposeTokenInResponse", () => {
 		}) as typeof value;
 
 		expect(result.token).toBe("unrelated");
-		expect(result.sessions).toEqual([{ id: "1", userId: "u", expiresAt }]);
+		expect(result.self).toBe(result);
+		expect(result.sessions).toEqual([
+			{ id: "1", userId: "u", expiresAt: expiresAt.toISOString() },
+		]);
 		expect(value.sessions).toEqual([
 			{ id: "1", userId: "u", token: "secret", expiresAt },
 		]);

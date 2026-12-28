@@ -230,7 +230,7 @@ export const auth = betterAuth({
 })
 ```
 
-This removes the `token` property from session objects, and any `token` property that holds the token of the current or newly created session. It applies to core and plugin routes. To act on a specific session, use its ID with [`revokeSession`](#revoke-session), or with the matching [admin](/docs/plugins/admin#revoke-user-session) and [multi-session](/docs/plugins/multi-session#set-active-session) methods.
+This removes the `token` property from session objects, and any `token` property that holds the token of the current or newly created session, or of a session the endpoint returned before an after hook (such as the [custom session](/docs/concepts/session-management#customizing-session-response) callback) reshaped it. It applies to core and plugin routes. To act on a specific session, use its ID with [`revokeSession`](#revoke-session), or with the matching [admin](/docs/plugins/admin#revoke-user-session) and [multi-session](/docs/plugins/multi-session#set-active-session) methods.
 
 Some places still return the token:
 

@@ -1206,7 +1206,8 @@ export type BetterAuthOptions = {
 				 *
 				 * Direct `auth.api` calls still return the token, unless they return a
 				 * `Response`. The `set-auth-token` header of the bearer plugin is not
-				 * affected.
+				 * affected. A `Response` that a custom endpoint or hook builds itself
+				 * is sent as it is, so it can still contain a token.
 				 *
 				 * @default true
 				 */
