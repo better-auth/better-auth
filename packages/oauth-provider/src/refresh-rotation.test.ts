@@ -12,6 +12,20 @@ import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import type { OAuthOptions, Scope } from "./types";
 
+/** Lets a test fail the next replay record encryption. */
+const encryption = vi.hoisted(() => ({ failNext: false }));
+vi.mock("better-auth/crypto", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("better-auth/crypto")>();
+	return {
+		...actual,
+		symmetricEncrypt: (...args: Parameters<typeof actual.symmetricEncrypt>) => {
+			if (!encryption.failNext) return actual.symmetricEncrypt(...args);
+			encryption.failNext = false;
+			return Promise.reject(new Error("encryption failed"));
+		},
+	};
+});
+
 const baseURL = "http://localhost:3000";
 const redirectURI = "http://localhost:5000/api/auth/callback/test";
 const resource = "https://api.example.com";
@@ -394,6 +408,72 @@ describe("refresh token rotation write", () => {
 			expect(ids).toContain(accessToken.refreshId);
 		}
 		expect((await refresh(won.data!.refresh_token!)).error).toBeNull();
+	});
+
+	it("removes the replacement when the rotation write fails before it applies", async () => {
+		const { context, database, authorize, refresh, refreshRows } =
+			await setup();
+		const token = await authorize();
+		const accessTokens = database.oauthAccessToken!.length;
+		const spy = vi.spyOn(context.adapter, "incrementOne");
+		spy.mockImplementationOnce((async () => {
+			throw new Error("connection lost");
+		}) as never);
+		onTestFinished(() => spy.mockRestore());
+
+		expect((await refresh(token)).error).toMatchObject({ status: 500 });
+		expect(spy).toHaveBeenCalled();
+		expect(refreshRows()).toHaveLength(1);
+		expect(database.oauthAccessToken).toHaveLength(accessTokens);
+
+		expect((await refresh(token)).error).toBeNull();
+	});
+
+	it("removes the tokens of a race loser whose replay record could not be encrypted", async () => {
+		const { context, database, authorize, refresh, refreshRows } = await setup({
+			refreshTokenReuseInterval: 30,
+		});
+		const token = await authorize();
+		encryption.failNext = true;
+		const incrementOne = context.adapter.incrementOne.bind(context.adapter);
+		const reached = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const spy = vi.spyOn(context.adapter, "incrementOne");
+		spy.mockImplementationOnce((async (
+			...args: Parameters<typeof incrementOne>
+		) => {
+			reached.resolve();
+			await released.promise;
+			return incrementOne(...args);
+		}) as never);
+		const error = vi
+			.spyOn(context.logger, "error")
+			.mockImplementation(() => undefined);
+		onTestFinished(() => {
+			released.resolve();
+			spy.mockRestore();
+			error.mockRestore();
+			encryption.failNext = false;
+		});
+
+		const losing = refresh(token);
+		await reached.promise;
+		expect(encryption.failNext).toBe(false);
+		expect(error).toHaveBeenCalledWith(
+			"failed to encrypt refresh token rotation replay",
+			expect.anything(),
+		);
+		const won = await refresh(token);
+		expect(won.error).toBeNull();
+		expect(refreshRows()).toHaveLength(3);
+		released.resolve();
+
+		expect((await losing).error).toMatchObject({ error: "invalid_grant" });
+		expect(refreshRows()).toHaveLength(2);
+		const ids = refreshRows().map((row) => row.id);
+		for (const accessToken of database.oauthAccessToken!) {
+			expect(ids).toContain(accessToken.refreshId);
+		}
 	});
 
 	it("keeps a replayable replacement when the rotation write fails after it applied", async () => {

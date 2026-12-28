@@ -1842,13 +1842,13 @@ describe("oauth token - refresh_token", async () => {
 		 * @see https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2
 		 */
 		it("fails an in-flight rotation with invalid_grant when reuse revokes its family", async () => {
-			const rotatedToken = await issueParentRefreshToken();
-			const parentToken = (await refresh(rotatedToken)).data!.refresh_token!;
+			const parentToken = await issueParentRefreshToken();
+			const rotatedToken = (await refresh(parentToken)).data!.refresh_token!;
 			const insert = await holdNextAccessTokenInsert();
 			try {
-				const rotating = refresh(parentToken);
+				const rotating = refresh(rotatedToken);
 				await insert.reached;
-				const reused = await refresh(rotatedToken);
+				const reused = await refresh(parentToken);
 				insert.release();
 				const rotated = await rotating;
 
@@ -6422,13 +6422,13 @@ describe("oauth token - in-flight issuance without foreign keys", async () => {
 	it("fails an in-flight rotation and keeps no access token when reuse revokes its family", async () => {
 		const { code, codeVerifier } = await authorize();
 		const issued = await redeem(code, codeVerifier);
-		const rotatedToken = issued.data!.refresh_token!;
-		const parentToken = (await refresh(rotatedToken)).data!.refresh_token!;
+		const parentToken = issued.data!.refresh_token!;
+		const rotatedToken = (await refresh(parentToken)).data!.refresh_token!;
 		const insert = await holdNext("create", (m) => m === "oauthAccessToken");
 		try {
-			const rotating = refresh(parentToken);
+			const rotating = refresh(rotatedToken);
 			await insert.reached;
-			const reused = await refresh(rotatedToken);
+			const reused = await refresh(parentToken);
 			insert.release();
 			const rotated = await rotating;
 
@@ -6488,19 +6488,19 @@ describe("oauth token - in-flight issuance without foreign keys", async () => {
 	it("removes an access token stored between the revocation's deletes", async () => {
 		const { code, codeVerifier } = await authorize();
 		const issued = await redeem(code, codeVerifier);
-		const rotatedToken = issued.data!.refresh_token!;
-		const parentToken = (await refresh(rotatedToken)).data!.refresh_token!;
+		const parentToken = issued.data!.refresh_token!;
+		const rotatedToken = (await refresh(parentToken)).data!.refresh_token!;
 		const insert = await holdNext("create", (m) => m === "oauthAccessToken");
 		const familyDelete = await holdNext(
 			"deleteMany",
 			(m) => m === "oauthRefreshToken",
 		);
 		try {
-			const rotating = refresh(parentToken);
+			const rotating = refresh(rotatedToken);
 			await insert.reached;
 			// Reuse deletes the family's access tokens, then waits before
 			// deleting its refresh tokens.
-			const reusing = refresh(rotatedToken);
+			const reusing = refresh(parentToken);
 			await familyDelete.reached;
 			insert.release();
 			const rotated = await rotating;

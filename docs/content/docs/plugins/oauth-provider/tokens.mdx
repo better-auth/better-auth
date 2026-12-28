@@ -185,7 +185,7 @@ By default, a replay revokes every refresh token the user holds for that client.
 
 Return `true` only after you have revoked the compromised grant. The provider then skips its own revocation. If the callback returns `false` or throws, the provider revokes as usual. The refresh fails with `invalid_grant` in every case.
 
-This example revokes only the grant the reused token came from. Every token issued from the same authorization code shares its `authorizationCodeId`:
+This example revokes the stored refresh tokens and opaque access tokens of the grant the reused token came from. Every token issued from the same authorization code shares its `authorizationCodeId`. JWT access tokens are not stored, so they stay valid until they expire. This is also true of the provider's own revocation. A token with no `authorizationCodeId`, such as one from a device authorization grant, falls back to the provider's revocation of every refresh token the user holds for the client:
 
 ```ts title="auth.ts"
 oauthProvider({
@@ -198,6 +198,8 @@ oauthProvider({
     // Access tokens reference refresh tokens, so delete them first
     await ctx.context.adapter.deleteMany({ model: "oauthAccessToken", where });
     await ctx.context.adapter.deleteMany({ model: "oauthRefreshToken", where });
+    // A refresh in flight can store an access token between the two deletes
+    await ctx.context.adapter.deleteMany({ model: "oauthAccessToken", where });
     return true;
   },
 })

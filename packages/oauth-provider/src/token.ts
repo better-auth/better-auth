@@ -765,37 +765,57 @@ async function rotateRefreshToken(
 		});
 
 	const reuseInterval = opts.refreshTokenReuseInterval ?? 0;
-	let won: { id: string } | null;
-	let outcomeUnknown = false;
+	let replayResponse: string | undefined;
 	if (reuseInterval > 0) {
 		rotation.rotationReplayExpiresAt = new Date(
 			(params.iat + reuseInterval) * 1000,
 		);
 		try {
-			won = await consumeOriginal({
-				...rotation,
-				rotationReplayResponse: await encryptRefreshTokenRotationReplay(
-					ctx,
-					params.replay,
-				),
-			});
+			replayResponse = await encryptRefreshTokenRotationReplay(
+				ctx,
+				params.replay,
+			);
 		} catch (error) {
 			// The replay record is best effort: rotate without it.
 			ctx.context.logger.error(
-				"failed to store refresh token rotation replay",
+				"failed to encrypt refresh token rotation replay",
 				error,
 			);
-			outcomeUnknown = true;
-			won = await consumeOriginal(rotation);
 		}
-	} else {
-		won = await consumeOriginal(rotation);
+	}
+
+	// Only a write that carried the replay record can hand this replacement to a
+	// retry. If that write threw, it may still have been applied, so the
+	// replacement must stay. In every other case nobody can receive it.
+	let replayMayBeStored = false;
+	let won: { id: string } | null;
+	try {
+		if (replayResponse === undefined) {
+			won = await consumeOriginal(rotation);
+		} else {
+			try {
+				won = await consumeOriginal({
+					...rotation,
+					rotationReplayResponse: replayResponse,
+				});
+			} catch (error) {
+				ctx.context.logger.error(
+					"failed to store refresh token rotation replay",
+					error,
+				);
+				replayMayBeStored = true;
+				won = await consumeOriginal(rotation);
+			}
+		}
+	} catch (error) {
+		if (!replayMayBeStored) {
+			await discardReplacementTokens(ctx, params.replacementId);
+		}
+		throw error;
 	}
 	if (won) return;
 
-	// A write that threw may still have been applied, and its replay record would
-	// then hand out this replacement. Remove it only after a definite loss.
-	if (!outcomeUnknown) {
+	if (!replayMayBeStored) {
 		await discardReplacementTokens(ctx, params.replacementId);
 	}
 	throw new APIError("BAD_REQUEST", {
