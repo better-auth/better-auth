@@ -2800,4 +2800,19 @@ describe("phone-number options set to undefined", async () => {
 		expect(verified.error).toBe(null);
 		expect(verified.data?.status).toBe(true);
 	});
+
+	it("expires the code after the default 300 seconds", async () => {
+		vi.useFakeTimers();
+		try {
+			await client.phoneNumber.sendOtp({ phoneNumber: "+251911121316" });
+			vi.advanceTimersByTime(300 * 1000 + 1);
+			const res = await client.phoneNumber.verify({
+				phoneNumber: "+251911121316",
+				code: otp,
+			});
+			expect(res.error?.status).toBe(400);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

@@ -31,8 +31,8 @@ export const phoneNumber = (options?: PhoneNumberOptions | undefined) => {
 		...options,
 		// Set after the spread, so `expiresIn: undefined` or `otpLength: undefined`
 		// in `options` doesn't replace the defaults.
-		expiresIn: options?.expiresIn || 300,
-		otpLength: options?.otpLength || 6,
+		expiresIn: options?.expiresIn ?? 300,
+		otpLength: options?.otpLength ?? 6,
 		phoneNumber: "phoneNumber",
 		phoneNumberVerified: "phoneNumberVerified",
 		code: "code",
