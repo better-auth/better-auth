@@ -41,7 +41,7 @@ if (!result.success) {
 }
 ```
 
-These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the message was sent.
+These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the message was sent. On failure, use `result.error` and `result.code` — see [Results](#results).
 
 To reuse credentials across calls:
 
@@ -221,10 +221,60 @@ interface SendSMSResult {
   success: boolean;
   messageId?: string;
   error?: string;
+  code?: string;
 }
 ```
 
-Treat `error` as an opaque string.
+| Field       | Meaning                                                              |
+| ----------- | -------------------------------------------------------------------- |
+| `success`   | Whether the SMS was accepted for delivery                            |
+| `messageId` | Provider message id when the send succeeded                          |
+| `error`     | Human-readable failure message. Treat as opaque — do not parse it    |
+| `code`      | Stable machine-readable failure code. Always set when the send fails |
+
+`sendSMS` and `createSMSSender().send` do not throw on delivery failure. When `success` is `false`, both `error` and `code` are set. Prefer `code` over matching substrings in `error`.
+
+### Error codes
+
+**Auth, plan, and request**
+
+| Code                          | Meaning                                                             |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `MISSING_API_KEY`             | API key is missing                                                  |
+| `INVALID_API_KEY`             | API key is invalid or does not match a project                      |
+| `API_KEY_LOOKUP_UNAVAILABLE`  | Temporary failure validating the API key — retry later              |
+| `SMS_DISABLED`                | SMS is not enabled for the project                                  |
+| `SMS_PROVIDER_NOT_CONFIGURED` | No SMS provider is configured for the project                       |
+| `PLAN_UPGRADE_REQUIRED`       | Plan does not include transactional SMS                             |
+| `VALIDATION_ERROR`            | Request body failed validation (invalid phone number or OTP format) |
+
+**Limits and quota**
+
+| Code                          | Meaning                                                         |
+| ----------------------------- | --------------------------------------------------------------- |
+| `SMS_RECIPIENT_RATE_LIMITED`  | Too many SMS messages to the same number in the cooldown window |
+| `SMS_IP_RATE_LIMITED`         | Too many SMS messages attributed to the same client IP          |
+| `SMS_PROJECT_QUOTA_EXCEEDED`  | Project hourly SMS cap reached                                  |
+| `SMS_PLATFORM_QUOTA_EXCEEDED` | Hosted SMS platform quota for the project reached               |
+| `SMS_PLATFORM_UNAVAILABLE`    | Hosted SMS is temporarily unavailable                           |
+| `SMS_PLATFORM_BLOCKED`        | Hosted SMS is blocked for the project                           |
+| `RATE_LIMIT_UNAVAILABLE`      | Rate-limit storage is temporarily unavailable — retry later     |
+
+**Provider and delivery**
+
+| Code                        | Meaning                                                                   |
+| --------------------------- | ------------------------------------------------------------------------- |
+| `SMS_INVALID_TO`            | Destination phone number is invalid — use E.164 (`+14155551234`)          |
+| `SMS_INVALID_FROM`          | Sender phone number is invalid or not allowed                             |
+| `SMS_RECIPIENT_OPTED_OUT`   | Recipient has opted out of SMS                                            |
+| `SMS_GEO_NOT_ENABLED`       | Destination country or region is not enabled for SMS                      |
+| `SMS_MESSAGE_FILTERED`      | Provider filtered the message                                             |
+| `SMS_PROVIDER_UNAUTHORIZED` | Connected SMS provider credentials failed authentication                  |
+| `SMS_PROVIDER_RATE_LIMITED` | Upstream SMS provider rate-limited the send                               |
+| `SMS_PROVIDER_REJECTED`     | Provider rejected the request (client error not mapped more specifically) |
+| `SMS_SEND_FAILED`           | Send failed for another reason                                            |
+
+New codes may be added over time. Treat an unrecognized `code` as a generic failure.
 
 ## Plan Requirements
 
