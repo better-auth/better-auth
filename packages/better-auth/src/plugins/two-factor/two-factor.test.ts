@@ -3592,3 +3592,140 @@ describe("trusted device on a custom-gated sign-in path", async () => {
 		).toMatchObject({ value: expect.any(String) });
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13684
+ */
+describe("disabling two-factor revokes every trusted device", () => {
+	const setup = async (secondaryStorage?: SecondaryStorage) => {
+		let OTP = "";
+		const { auth, testUser } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			...(secondaryStorage ? { secondaryStorage } : {}),
+			plugins: [
+				twoFactor({
+					otpOptions: {
+						sendOTP({ otp }) {
+							OTP = otp;
+						},
+					},
+				}),
+			],
+		});
+		return { auth, testUser, getOTP: () => OTP };
+	};
+
+	const run = async ({
+		auth,
+		testUser,
+		getOTP,
+	}: Awaited<ReturnType<typeof setup>>) => {
+		const signIn = (headers?: Headers) =>
+			auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				headers,
+				asResponse: true,
+			});
+		const passTwoFactor = async (trustDevice: boolean) => {
+			const challenge = convertSetCookieToCookie((await signIn()).headers);
+			await auth.api.sendTwoFactorOTP({ headers: challenge, body: {} });
+			const res = await auth.api.verifyTwoFactorOTP({
+				headers: challenge,
+				body: { code: getOTP(), trustDevice },
+				asResponse: true,
+			});
+			expect(res.status).toBe(200);
+			return res;
+		};
+
+		const enable = async () => {
+			const session = convertSetCookieToCookie((await signIn()).headers);
+			await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "otp" },
+				headers: session,
+			});
+		};
+		await enable();
+
+		// Browser A passes 2FA and trusts itself.
+		const trusted = await passTwoFactor(true);
+		const trustCookie = parseSetCookieHeader(
+			trusted.headers.get("Set-Cookie") || "",
+		).get("better-auth.trust_device")?.value;
+		expect(trustCookie).toBeDefined();
+		// A trusted sign-in rotates the trust cookie, so keep the newest one.
+		const trustedRes = await signIn(
+			new Headers({ cookie: `better-auth.trust_device=${trustCookie}` }),
+		);
+		const trustedSignIn = (await trustedRes.json()) as {
+			twoFactorRedirect?: boolean;
+		};
+		expect(trustedSignIn.twoFactorRedirect).toBeUndefined();
+		const rotatedCookie = parseSetCookieHeader(
+			trustedRes.headers.get("Set-Cookie") || "",
+		).get("better-auth.trust_device")?.value;
+		expect(rotatedCookie).toBeTruthy();
+		const browserA = new Headers({
+			cookie: `better-auth.trust_device=${rotatedCookie}`,
+		});
+
+		// Browser B, which has no trust cookie, disables and re-enables 2FA.
+		const browserB = convertSetCookieToCookie(
+			(await passTwoFactor(false)).headers,
+		);
+		await auth.api.disableTwoFactor({
+			body: { password: testUser.password },
+			headers: browserB,
+		});
+		await enable();
+
+		// Browser A has to pass the new second factor again.
+		const afterReEnrol = (await (await signIn(browserA)).json()) as {
+			twoFactorRedirect?: boolean;
+		};
+		expect(afterReEnrol.twoFactorRedirect).toBe(true);
+
+		// Once it passes and trusts itself again, it stays trusted.
+		const reTrusted = await passTwoFactor(true);
+		const newTrustCookie = parseSetCookieHeader(
+			reTrusted.headers.get("Set-Cookie") || "",
+		).get("better-auth.trust_device")?.value;
+		const reTrustedSignIn = (await (
+			await signIn(
+				new Headers({
+					cookie: `better-auth.trust_device=${newTrustCookie}`,
+				}),
+			)
+		).json()) as { twoFactorRedirect?: boolean };
+		expect(reTrustedSignIn.twoFactorRedirect).toBeUndefined();
+	};
+
+	it("with the database", async () => {
+		await run(await setup());
+	});
+
+	it("with secondary storage", async () => {
+		const store = new Map<string, string>();
+		await run(
+			await setup({
+				get: (key) => store.get(key) ?? null,
+				set: (key, value) => {
+					store.set(key, value);
+				},
+				delete: (key) => {
+					store.delete(key);
+				},
+				getAndDelete: (key) => {
+					const value = store.get(key) ?? null;
+					store.delete(key);
+					return value;
+				},
+				increment: (key) => {
+					const count = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(count));
+					return count;
+				},
+			}),
+		);
+	});
+});

@@ -60,6 +60,48 @@ const signInTwoFactorStates = new WeakMap<
 	ReturnType<typeof readSignInTwoFactorState>
 >();
 
+/**
+ * Identifier of the record that marks when two-factor was last disabled for a
+ * user. A trusted device whose trust record is older than this was trusted
+ * under a factor that has since been removed, so it has to pass 2FA again.
+ *
+ * A marker is used instead of deleting every trust record of the user,
+ * because trust records may live in secondary storage or have hashed
+ * identifiers, where they can't be listed by user.
+ */
+const trustRevokedIdentifier = (userId: string) =>
+	`trust-device-revoked-${userId}`;
+
+async function revokeTrustedDevices(
+	ctx: GenericEndpointContext,
+	userId: string,
+	trustDeviceMaxAge: number,
+) {
+	const identifier = trustRevokedIdentifier(userId);
+	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
+	// Every trust record created before now expires within trustDeviceMaxAge,
+	// so the marker can expire then too.
+	await ctx.context.internalAdapter.createVerificationValue({
+		identifier,
+		value: String(Date.now()),
+		expiresAt: new Date(Date.now() + trustDeviceMaxAge * 1000),
+	});
+}
+
+async function isTrustRevoked(
+	ctx: GenericEndpointContext,
+	userId: string,
+	trustCreatedAt: Date | string,
+) {
+	const marker = await ctx.context.internalAdapter.findVerificationValue(
+		trustRevokedIdentifier(userId),
+	);
+	if (!marker || !(new Date(marker.expiresAt) > new Date())) {
+		return false;
+	}
+	return new Date(trustCreatedAt).getTime() <= Number(marker.value);
+}
+
 async function readSignInTwoFactorState(
 	ctx: GenericEndpointContext,
 	trustDeviceMaxAge: number,
@@ -109,7 +151,8 @@ async function readSignInTwoFactorState(
 		requiresTwoFactor:
 			!verificationRecord ||
 			verificationRecord.value !== data.user.id ||
-			!(verificationRecord.expiresAt > new Date()),
+			!(verificationRecord.expiresAt > new Date()) ||
+			(await isTrustRevoked(ctx, data.user.id, verificationRecord.createdAt)),
 		trustDeviceCookie,
 	};
 }
@@ -485,6 +528,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						disableTrustCookie.name,
 						ctx.context.secret,
 					);
+					// Revoke the trust of every device, not only this one, so each
+					// device has to pass the next factor once before it is trusted.
+					await revokeTrustedDevices(ctx, updatedUser.id, trustDeviceMaxAge);
 					if (disableTrustValue) {
 						const [, trustId] = disableTrustValue.split("!");
 						if (trustId) {
