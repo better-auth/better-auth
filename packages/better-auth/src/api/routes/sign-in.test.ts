@@ -211,6 +211,18 @@ describe("url checks", async () => {
 		expect(newUserCallbackRes.error?.message).toBe(
 			"Invalid newUserCallbackURL",
 		);
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12788
+		 */
+		const verificationCallbackRes = await client.signIn.social({
+			provider: "google",
+			verificationCallbackURL: "http://malicious.com",
+		});
+		expect(verificationCallbackRes.error?.status).toBe(403);
+		expect(verificationCallbackRes.error?.message).toBe(
+			"Invalid verificationCallbackURL",
+		);
 	});
 });
 

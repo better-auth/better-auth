@@ -5,6 +5,7 @@ type OAuthState = {
 	codeVerifier: string;
 	errorURL?: string;
 	newUserURL?: string;
+	verificationCallbackURL?: string;
 	link?: {
 		email: string;
 		userId: string;

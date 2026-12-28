@@ -1792,6 +1792,7 @@ describe("signin", async () => {
 				callbackURL: "test-callback-url",
 				errorURL: "test-error-url",
 				newUserURL: "test-new-user-url",
+				verificationCallbackURL: "test-verification-callback-url",
 				link: {
 					email: "test-email",
 					userId: "test-user-id",
@@ -1825,6 +1826,9 @@ describe("signin", async () => {
 		expect(additionalData!.callbackURL).not.toBe("test-callback-url");
 		expect(additionalData!.errorURL).not.toBe("test-error-url");
 		expect(additionalData!.newUserURL).not.toBe("test-new-user-url");
+		expect(additionalData!.verificationCallbackURL).not.toBe(
+			"test-verification-callback-url",
+		);
 		expect(additionalData!.link).not.toBe({
 			email: "test-email",
 			userId: "test-user-id",

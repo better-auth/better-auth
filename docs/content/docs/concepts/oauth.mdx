@@ -726,6 +726,16 @@ export const auth = betterAuth({
 
 This is opt-in per provider and is independent of `emailAndPassword.requireEmailVerification`: enabling email and password verification does not gate social sign-in.
 
+To send users to a different page after email verification than after a normal sign-in, pass `verificationCallbackURL` to `signIn.social()`. It is validated against `trustedOrigins` just like `callbackURL`, and falls back to `callbackURL` when omitted:
+
+```ts title="sign-in.ts"
+await authClient.signIn.social({
+  provider: "google",
+  callbackURL: "/dashboard",
+  verificationCallbackURL: "/email-verified",
+});
+```
+
 <Callout type="warn">
   Only enable this for providers that report a trustworthy `email_verified` signal. Several providers always report the email as unverified (or never return one), so enabling it there blocks every sign-in. See [Handling Providers Without Email](/docs/concepts/oauth#handling-providers-without-email).
 </Callout>

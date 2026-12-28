@@ -131,6 +131,7 @@ export const callbackOAuth = createAuthEndpoint(
 			link,
 			errorURL,
 			newUserURL,
+			verificationCallbackURL,
 			requestSignUp,
 			idTokenNonce,
 		} = await parseState(c);
@@ -238,6 +239,7 @@ export const callbackOAuth = createAuthEndpoint(
 				account: accountData,
 				accountFields,
 				callbackURL,
+				verificationCallbackURL,
 				disableSignUp:
 					(provider.disableImplicitSignUp && !requestSignUp) ||
 					provider.options?.disableSignUp,

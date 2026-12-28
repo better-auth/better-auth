@@ -59,6 +59,7 @@ export async function generateState(
 		codeVerifier,
 		errorURL: c.body?.errorCallbackURL,
 		newUserURL: c.body?.newUserCallbackURL,
+		verificationCallbackURL: c.body?.verificationCallbackURL,
 		link: options?.link,
 		// Assigned after the client-controlled `additionalData` spread so a client
 		// cannot smuggle a `serverContext` of its own through the request body.

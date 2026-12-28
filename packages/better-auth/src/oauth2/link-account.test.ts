@@ -2489,11 +2489,17 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 		);
 		const ctx = await auth.$context;
 
-		async function signInViaCallback(profile: {
-			email: string;
-			email_verified: boolean;
-			sub: string;
-		}) {
+		async function signInViaCallback(
+			profile: {
+				email: string;
+				email_verified: boolean;
+				sub: string;
+			},
+			options?: {
+				verificationCallbackURL?: string;
+				newUserCallbackURL?: string | null;
+			},
+		) {
 			server.use(
 				http.post("https://oauth2.googleapis.com/token", async () => {
 					const idToken = await signJWT(
@@ -2520,7 +2526,12 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 			const signInRes = await client.signIn.social({
 				provider: "google",
 				callbackURL: "/dashboard",
-				newUserCallbackURL: "/welcome",
+				...(options?.newUserCallbackURL === null
+					? {}
+					: { newUserCallbackURL: options?.newUserCallbackURL ?? "/welcome" }),
+				...(options?.verificationCallbackURL !== undefined
+					? { verificationCallbackURL: options.verificationCallbackURL }
+					: {}),
 				fetchOptions: { onSuccess: cookieSetter(headers) },
 			});
 			const state =
@@ -2688,6 +2699,88 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 
 		expect(redirectLocation).toContain("error=email_not_verified");
 		expect(sessionToken(setCookie)).toBeUndefined();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12788
+	 */
+	it("uses verificationCallbackURL in the verification email when set", async () => {
+		const { signInViaCallback, sendVerificationEmail } = await setup({
+			requireEmailVerification: true,
+			sendOnSignIn: true,
+		});
+		const profile = {
+			email: "verify-callback-url@example.com",
+			email_verified: false,
+			sub: "verify_callback_url",
+		};
+
+		// New user sign-up requiring verification
+		await signInViaCallback(profile, {
+			verificationCallbackURL: "/email-verified",
+		});
+		expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
+		const signUpCall = (sendVerificationEmail.mock.calls[0] as any)?.[0];
+		expect(new URL(signUpCall.url).searchParams.get("callbackURL")).toBe(
+			"/email-verified",
+		);
+
+		// Returning unverified user sign-in requiring verification
+		sendVerificationEmail.mockClear();
+		await signInViaCallback(profile, {
+			verificationCallbackURL: "/email-verified",
+		});
+		expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
+		const signInCall = (sendVerificationEmail.mock.calls[0] as any)?.[0];
+		expect(new URL(signInCall.url).searchParams.get("callbackURL")).toBe(
+			"/email-verified",
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12788
+	 */
+	it("falls back to callbackURL in the verification email when verificationCallbackURL is omitted", async () => {
+		const { signInViaCallback, sendVerificationEmail } = await setup({
+			requireEmailVerification: true,
+		});
+
+		await signInViaCallback({
+			email: "verify-callback-fallback@example.com",
+			email_verified: false,
+			sub: "verify_callback_fallback",
+		});
+
+		expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
+		const call = (sendVerificationEmail.mock.calls[0] as any)?.[0];
+		expect(new URL(call.url).searchParams.get("callbackURL")).toBe(
+			"/dashboard",
+		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12788
+	 */
+	it("still redirects to callbackURL on successful sign-in when verificationCallbackURL is set", async () => {
+		const { signInViaCallback, sendVerificationEmail } = await setup({
+			requireEmailVerification: true,
+		});
+
+		const { redirectLocation, setCookie } = await signInViaCallback(
+			{
+				email: "verify-callback-success@example.com",
+				email_verified: true,
+				sub: "verify_callback_success",
+			},
+			{
+				newUserCallbackURL: null,
+				verificationCallbackURL: "/email-verified",
+			},
+		);
+
+		expect(redirectLocation).toBe("/dashboard");
+		expect(sessionToken(setCookie)).toBeDefined();
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
 	});
 });
 
