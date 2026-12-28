@@ -1533,6 +1533,50 @@ describe("base context creation", () => {
 		});
 	});
 
+	describe("verification identifier storage", () => {
+		it.each([
+			["a string", "hash", "verification.storeIdentifier"],
+			[
+				"a default",
+				{ default: "sha256" },
+				"verification.storeIdentifier.default",
+			],
+			[
+				"an override",
+				{ default: "hashed", overrides: { "email-otp": "Plain" } },
+				'verification.storeIdentifier.overrides["email-otp"]',
+			],
+			[
+				"a non-function hash",
+				{ hash: "sha256" },
+				"verification.storeIdentifier",
+			],
+		])(
+			"refuses to start with %s it does not recognize",
+			async (_label, value, path) => {
+				await expect(
+					initBase({
+						verification: { storeIdentifier: value },
+					} as unknown as BetterAuthOptions),
+				).rejects.toThrow(`Unrecognized value for ${path}.`);
+			},
+		);
+
+		it.each([
+			["nothing", undefined],
+			["plain", "plain"],
+			["hashed", "hashed"],
+			["a custom hasher", { hash: async (value: string) => value }],
+			["overrides", { default: "hashed", overrides: { "email-otp": "plain" } }],
+		])("starts with %s", async (_label, value) => {
+			const ctx = await initBase({
+				verification: { storeIdentifier: value },
+			} as BetterAuthOptions);
+
+			expect(ctx.options.verification?.storeIdentifier).toEqual(value);
+		});
+	});
+
 	describe("secret validation", () => {
 		it("should allow default secret in test environment", async () => {
 			vi.stubEnv("BETTER_AUTH_SECRET", "");

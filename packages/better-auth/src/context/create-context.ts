@@ -26,6 +26,7 @@ import { matchesOriginPattern } from "../auth/trusted-origins";
 import { createCookieGetter, getCookies } from "../cookies";
 import { hashPassword, verifyPassword } from "../crypto/password";
 import { createInternalAdapter } from "../db/internal-adapter";
+import { findInvalidStorageOptions } from "../db/verification-token-storage";
 import { DEFAULT_SECRET } from "../utils/constants";
 import { isPromise } from "../utils/is-promise";
 import { checkPassword } from "../utils/password";
@@ -156,6 +157,15 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 	if (!baseURL && !isDynamicConfig) {
 		logger.warn(
 			`[better-auth] Base URL is not set. Set the baseURL option or BETTER_AUTH_URL env, or use a dynamic baseURL with allowedHosts for multi-host setups. Without it the origin is derived from the incoming request, and callbacks and redirects may not work correctly.`,
+		);
+	}
+
+	const invalidStorageOptions = findInvalidStorageOptions(
+		options.verification?.storeIdentifier,
+	);
+	if (invalidStorageOptions.length) {
+		throw new BetterAuthError(
+			`Unrecognized value for ${invalidStorageOptions.join(", ")}. Use "plain", "hashed", or an object with a \`hash\` function.`,
 		);
 	}
 
