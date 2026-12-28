@@ -29,7 +29,7 @@ import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
 
 /**
  * Expires the session cookies of a request whose session is gone, unless that
- * session is one its own browser ended, as `/sign-out` and
+ * session is one that its own browser ended, as `/sign-out` and
  * `/admin/stop-impersonating` do. Such a request is late: the browser holds a
  * different session by now, and a `Set-Cookie` expiry cannot tell the two apart
  * because it names the cookie, not the token it held.
@@ -133,13 +133,26 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					return null;
 				}
 
+				// A late request whose session its own browser ended must not
+				// expire the cookie cache either: the browser holds a newer cache.
+				let endedSession: boolean | undefined;
+				const isEndedSessionToken = async () => {
+					endedSession ??= await isEndedSession(ctx, sessionCookieToken);
+					return endedSession;
+				};
+
 				const shouldUseCookieCache =
 					cookieCacheEnabled && !ctx.query?.disableCookieCache;
 				const sessionDataPayload =
 					shouldUseCookieCache && sessionDataCookie
 						? await decodeCookieCache(ctx, sessionDataCookie)
 						: null;
-				if (shouldUseCookieCache && sessionDataCookie && !sessionDataPayload) {
+				if (
+					shouldUseCookieCache &&
+					sessionDataCookie &&
+					!sessionDataPayload &&
+					!(await isEndedSessionToken())
+				) {
 					expireCookie(ctx, ctx.context.authCookies.sessionData);
 				}
 
@@ -187,7 +200,9 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					}
 
 					if (shouldExpireCookieCache) {
-						expireCookie(ctx, ctx.context.authCookies.sessionData);
+						if (!(await isEndedSessionToken())) {
+							expireCookie(ctx, ctx.context.authCookies.sessionData);
+						}
 					} else {
 						// Check if the cookie cache needs to be refreshed based on refreshCache
 						const cookieRefreshCache =

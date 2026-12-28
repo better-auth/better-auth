@@ -36,11 +36,14 @@ export async function recordEndedSession(
 		return;
 	}
 	try {
-		await createOrFindVerification(ctx, {
+		const record = await createOrFindVerification(ctx, {
 			identifier: await getEndedSessionIdentifier(session.token),
 			value: "ended",
 			expiresAt,
 		});
+		if (!record) {
+			ctx.context.logger.error("Failed to record the ended session");
+		}
 	} catch (error) {
 		ctx.context.logger.error("Failed to record the ended session", error);
 	}

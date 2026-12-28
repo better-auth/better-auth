@@ -349,3 +349,57 @@ describe("late request that carries an ended session across instances", () => {
 		expect(await browser.whoami()).toBe(testUser.email);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11622
+ */
+describe("late request that carries an ended session with cookie cache enabled", async () => {
+	const sessionDataCookie = "better-auth.session_data";
+	const { auth, testUser } = await getTestInstance(
+		{
+			...adminOptions,
+			session: {
+				cookieCache: {
+					enabled: true,
+					strategy: "compact" as const,
+					refreshCache: false,
+					maxAge: 60,
+				},
+			},
+		},
+		{ testUser: { name: "Admin" } },
+	);
+	const { user: memberUser } = await auth.api.signUpEmail({ body: member });
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("keeps the session data cookie of the session the browser holds", async () => {
+		const browser = createBrowser(auth.handler);
+		await browser.signIn(testUser);
+		expect(browser.jar.has(sessionDataCookie)).toBe(true);
+		await browser.post("/admin/impersonate-user", { userId: memberUser.id });
+		expect(await browser.whoami()).toBe(member.email);
+		const inFlight = browser.cookieHeader();
+
+		await browser.post("/admin/stop-impersonating");
+		const adminCache = browser.jar.get(sessionDataCookie);
+		expect(adminCache).toBeDefined();
+		expect(await browser.whoami()).toBe(testUser.email);
+
+		// The late request's cached session has expired when it arrives.
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.now() + 61_000);
+
+		const late = await browser.send("/get-session", { cookie: inFlight });
+
+		expect(await late.json()).toBeNull();
+		expect(expiredCookies(late)).not.toContain(sessionTokenCookie);
+		expect(expiredCookies(late)).not.toContain(sessionDataCookie);
+		vi.useRealTimers();
+		expect(browser.jar.get(sessionDataCookie)).toBe(adminCache);
+		expect(await browser.whoami()).toBe(testUser.email);
+	});
+});

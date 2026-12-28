@@ -561,7 +561,7 @@ export const verificationTableFields = [
 
 <DatabaseTable name="verification" fields={verificationTableFields} />
 
-`/sign-out` and `/admin/stop-impersonating` also write one row per session they end, with an `ended-session:` identifier followed by a hash of the session token. It expires when the session would have. A request sent before the session ended can arrive after the browser holds a newer session, such as the admin session that stopping an impersonation restores. The response to that request would expire the cookies of the newer session, because a cookie expiry cannot name the token it held. The row tells the session lookup to leave the cookies alone. Sessions that end in other ways, such as expiry, revocation, or a ban, are not recorded and still clear their cookies.
+`/sign-out` and `/admin/stop-impersonating` also write one verification record per session they end, in the verification store (the database table, or secondary storage when configured). Its logical identifier is `ended-session:` followed by a hash of the session token; the configured `verification.storeIdentifier` may transform that identifier before storage. It expires when the session would have. A request sent before the session ended can arrive after the browser holds a newer session, such as the admin session that stopping an impersonation restores. The response to that request would expire the cookies of the newer session, because a cookie expiry cannot name the token it held. The record tells the session lookup to leave the cookies alone. Sessions that end in other ways, such as expiry, revocation, or a ban, are not recorded and still clear their cookies.
 
 ## Custom Tables
 
