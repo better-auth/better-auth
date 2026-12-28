@@ -28,7 +28,7 @@ currently authenticated user. Better Auth blocks the operation if one of these i
 ### Allow linking for the intended provider
 
 * Make sure `account.accountLinking.enabled` is not `false`. The provider lists below have no effect while linking is disabled.
-* Add the provider id (e.g., `github`, `google`) to `account.accountLinking.explicitLinkingProviders` in your auth config, or set it to `"all"`. This allows linking only for signed-in users. Use `account.accountLinking.trustedProviders` if you also want to link accounts by email on sign-in.
+* Add the provider id (e.g., `github`, `google`) to `account.accountLinking.explicitLinkingProviders` in your auth config, or set it to `"all"`. This allows linking only for signed-in users. Use `account.accountLinking.trustedProviders` if you also want to link accounts with an unverified email on sign-in. That also needs `account.accountLinking.disableImplicitLinking` to not be `true`.
 * Verify you are using the correct provider id/slug that your integration expects.
 
 ### Fix database reliability and constraints
