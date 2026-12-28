@@ -1,5 +1,11 @@
 # @better-auth/sso
 
+## 1.7.32
+
+### Patch Changes
+
+- [#12079](https://github.com/better-auth/better-auth/pull/12079) [`afd7ae1`](https://github.com/better-auth/better-auth/commit/afd7ae1a2286323641f691d1e36422ba573b0bf9) Thanks [@hyperb1iss](https://github.com/hyperb1iss)! - OIDC SSO sign-in now redirects to the error callback URL with an `invalid_provider` error when the UserInfo request fails, such as a dropped connection or an unreachable endpoint, instead of answering with a 500.
+
 ## 1.7.31
 
 ## 1.7.30

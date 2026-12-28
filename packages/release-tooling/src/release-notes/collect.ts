@@ -31,6 +31,17 @@ interface ChangesetSnapshot {
 
 const packageVersionSchema = z.object({ version: z.string() });
 
+/**
+ * AI agents whose commit emails GitHub links to a user account rather than a
+ * bot: Claude (`noreply@anthropic.com`), Codex (`noreply@openai.com`), Copilot
+ * (`<id>+Copilot@users.noreply.github.com`) and Cursor (`cursoragent@cursor.com`).
+ */
+const aiAgents = new Set(["claude", "codex", "copilot", "cursoragent"]);
+
+function isCredited(login: string): boolean {
+	return !login.endsWith("[bot]") && !aiAgents.has(login.toLowerCase());
+}
+
 function gitShow(ref: string, path: string): string {
 	return runGit(["show", `${ref}:${path}`]);
 }
@@ -709,8 +720,11 @@ export async function collectEntries(
 		seenPRs.add(prNumber);
 
 		const prInfo = await fetchPR(github, prNumber);
-		const author = prInfo?.author ?? "unknown";
-		const commitAuthors = github ? await github.getCommitAuthors(hash) : [];
+		const author =
+			prInfo && isCredited(prInfo.author) ? prInfo.author : "unknown";
+		const commitAuthors = github
+			? (await github.getCommitAuthors(hash)).filter(isCredited)
+			: [];
 		const title = prInfo?.title ?? subject;
 		const domain = prInfo
 			? classifyEntry(prInfo, parsed.scope || undefined, prInfo.files)

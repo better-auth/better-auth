@@ -1,5 +1,11 @@
 # @better-auth/drizzle-adapter
 
+## 1.7.32
+
+### Patch Changes
+
+- [#12994](https://github.com/better-auth/better-auth/pull/12994) [`de8ab19`](https://github.com/better-auth/better-auth/commit/de8ab19511caf0571afbfaddf8920705f8ca3c69) Thanks [@emmanuel-log](https://github.com/emmanuel-log)! - The `relations-v2` Drizzle schema generator no longer emits a table-level `uniqueIndex(...)` for fields that are both `unique: true` and `index: true`, such as `organization.slug`. These fields already get a column-level `.unique()`, so the extra index created a second, identical unique index in the database.
+
 ## 1.7.31
 
 ### Patch Changes

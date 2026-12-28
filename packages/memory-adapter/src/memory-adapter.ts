@@ -243,6 +243,7 @@ export const memoryAdapter = (
 					modelKey: string,
 					join?: JoinConfig,
 					select?: string[],
+					sortBy?: { field: string; direction: "asc" | "desc" },
 				): any[] {
 					const baseRecords = (() => {
 						const table = activeDb[model];
@@ -336,7 +337,7 @@ export const memoryAdapter = (
 						);
 						const orGroup = where.filter((clause) => clause.connector === "OR");
 
-						let records = table.filter((record: any) => {
+						const records = table.filter((record: any) => {
 							if (!where.length) {
 								return true;
 							}
@@ -350,24 +351,22 @@ export const memoryAdapter = (
 
 							return andMatches && orMatches;
 						});
-						if (select?.length && select.length > 0) {
-							records = records.map((record: any) =>
-								Object.fromEntries(
-									Object.entries(record).filter(([key]) =>
-										select.includes(
-											getDefaultFieldName({
-												model: modelKey,
-												field: key,
-											}),
-										),
-									),
-								),
-							);
-						}
-						return records;
+						return applySortToRecords(records, sortBy, modelKey);
 					})();
 
-					if (!join) return baseRecords;
+					// Sorting and joins read the full record, so only the output is narrowed.
+					const pickSelected = (record: Record<string, unknown>) => {
+						if (!select?.length) return record;
+						return Object.fromEntries(
+							Object.entries(record).filter(([key]) =>
+								select.includes(
+									getDefaultFieldName({ model: modelKey, field: key }),
+								),
+							),
+						);
+					};
+
+					if (!join) return baseRecords.map(pickSelected);
 
 					// Group results by base model and nest joined data as arrays
 					const grouped = new Map<string, any>();
@@ -378,7 +377,7 @@ export const memoryAdapter = (
 						const baseId = String(baseRecord.id);
 
 						if (!grouped.has(baseId)) {
-							const nested: Record<string, any> = { ...baseRecord };
+							const nested = { ...pickSelected(baseRecord) };
 
 							// Initialize joined data structures based on isUnique
 							for (const [joinModel, joinAttr] of Object.entries(join)) {
@@ -488,6 +487,7 @@ export const memoryAdapter = (
 							modelKey,
 							join,
 							select,
+							sortBy,
 						);
 
 						if (join) {
@@ -496,9 +496,6 @@ export const memoryAdapter = (
 							if (!resArray.length) {
 								return [];
 							}
-
-							// Apply sorting to nested objects
-							applySortToRecords(resArray, sortBy, modelKey);
 
 							// Apply offset and limit
 							let paginatedRecords = resArray;
@@ -514,7 +511,7 @@ export const memoryAdapter = (
 
 						// Without join - original logic
 						const resArray = res as any[];
-						let table = applySortToRecords(resArray, sortBy, modelKey);
+						let table = resArray;
 						if (offset !== undefined) {
 							table = table.slice(offset);
 						}

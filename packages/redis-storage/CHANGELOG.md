@@ -1,5 +1,11 @@
 # @better-auth/redis-storage
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13547](https://github.com/better-auth/better-auth/pull/13547) [`2a7150c`](https://github.com/better-auth/better-auth/commit/2a7150c1b14b0f0a1aa6ac69d8433a132a69a89c) Thanks [@bytaesu](https://github.com/bytaesu)! - `@better-auth/redis-storage` now accepts both ioredis v5 and v6 as a peer dependency.
+
 ## 1.7.31
 
 ## 1.7.30
