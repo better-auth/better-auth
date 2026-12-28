@@ -464,6 +464,7 @@ export { generateGenericState, parseGenericState } from "../state";
 export { isAPIError } from "../utils/is-api-error";
 export { type DispatchContext, dispatchAuthEndpoint } from "./dispatch";
 export * from "./middlewares";
+export * from "./reauthentication";
 export * from "./routes";
 export { addOAuthServerContext, getOAuthState } from "./state/oauth";
 export { markSessionOutsideStore } from "./state/session-source";

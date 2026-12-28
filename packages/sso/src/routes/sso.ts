@@ -23,7 +23,10 @@ import {
 	addOAuthServerContext,
 	createAuthEndpoint,
 	getSessionFromCtx,
+	REAUTHENTICATION_ERROR_CODES,
+	requireReauthenticationSession,
 	sessionMiddleware,
+	startReauthentication,
 } from "better-auth/api";
 import {
 	deleteSessionCookie,
@@ -59,6 +62,13 @@ import {
 	parseSSOProviderReference,
 	SSO_PROVIDER_STATE_KEY,
 } from "../provider-reference";
+import {
+	assertReauthenticatedAccount,
+	assertRecentAuthentication,
+	parseReauthenticationRecord,
+	parseSAMLReauthentication,
+	SSO_REAUTHENTICATION_STATE_KEY,
+} from "../reauthentication";
 import { validateCertSources, validateConfigAlgorithms } from "../saml";
 import { SAML_ERROR_CODES } from "../saml/error-codes";
 import { generateRelayState } from "../saml-state";
@@ -1161,6 +1171,11 @@ export const signInSSO = (options?: SSOOptions) => {
 				});
 			}
 
+			const reauthentication = await startReauthentication(
+				ctx,
+				options?.reauthentication,
+			);
+
 			if (provider.oidcConfig && body.providerType !== "saml") {
 				let config = provider.oidcConfig;
 				try {
@@ -1182,8 +1197,14 @@ export const signInSSO = (options?: SSOOptions) => {
 				}
 				await addOAuthServerContext({
 					[SSO_PROVIDER_STATE_KEY]: await computeSSOProviderReference(provider),
+					...(reauthentication
+						? { [SSO_REAUTHENTICATION_STATE_KEY]: reauthentication.record }
+						: {}),
 				});
-				const state = await generateState(ctx);
+				const nonce = reauthentication ? generateRandomString(32) : undefined;
+				const state = await generateState(ctx, { idTokenNonce: nonce });
+				const scopes = ctx.body.scopes ||
+					config.scopes || ["openid", "email", "profile", "offline_access"];
 				const redirectURI = getOIDCRedirectURI(
 					ctx.context.baseURL,
 					provider.providerId,
@@ -1198,11 +1219,18 @@ export const signInSSO = (options?: SSOOptions) => {
 					redirectURI,
 					state: state.state,
 					codeVerifier: config.pkce ? state.codeVerifier : undefined,
-					scopes: ctx.body.scopes ||
-						config.scopes || ["openid", "email", "profile", "offline_access"],
-					loginHint: ctx.body.loginHint || email,
+					// Only an ID token can prove when the user authenticated.
+					scopes:
+						reauthentication && !scopes.includes("openid")
+							? ["openid", ...scopes]
+							: scopes,
+					loginHint:
+						ctx.body.loginHint || email || reauthentication?.user.email,
 					authorizationEndpoint: config.authorizationEndpoint,
-					additionalParams: ctx.body.additionalParams,
+					nonce,
+					additionalParams: reauthentication
+						? { ...ctx.body.additionalParams, prompt: "login", max_age: "0" }
+						: ctx.body.additionalParams,
 				});
 				return ctx.json({
 					url: authorizationURL.toString(),
@@ -1253,9 +1281,27 @@ export const signInSSO = (options?: SSOOptions) => {
 					{ relayState },
 				);
 				const idp = createIdP(parsedSamlConfig);
+				// The user's browser carries the request. Without a signature it could
+				// drop ForceAuthn, and without a stored request ID nothing ties the
+				// response to this reauthentication.
+				if (
+					reauthentication &&
+					(!sp.entityMeta.isAuthnRequestSigned() ||
+						options?.saml?.enableInResponseToValidation === false)
+				) {
+					ctx.context.logger.error(
+						"SAML reauthentication needs authnRequestsSigned and InResponseTo validation",
+						{ providerId: provider.providerId },
+					);
+					throw APIError.from(
+						"BAD_REQUEST",
+						REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_NOT_SUPPORTED,
+					);
+				}
 				const loginRequest = sp.createLoginRequest(
 					idp,
 					"redirect",
+					reauthentication ? { forceAuthn: true } : undefined,
 				) as BindingContext & {
 					entityEndpoint: string;
 					type: string;
@@ -1277,6 +1323,7 @@ export const signInSSO = (options?: SSOOptions) => {
 						id: loginRequest.id,
 						providerId: provider.providerId,
 						providerReference,
+						reauthentication: reauthentication?.record,
 						createdAt: Date.now(),
 						expiresAt: Date.now() + ttl,
 					};
@@ -1595,7 +1642,11 @@ async function handleOIDCCallback(
 		const verified = await validateOIDCIdToken(
 			tokenResponse.idToken,
 			jwksEndpoint,
-			{ audience: config.clientId, issuer: provider.issuer },
+			{
+				audience: config.clientId,
+				issuer: provider.issuer,
+				nonce: stateData.idTokenNonce,
+			},
 			(url) => ctx.context.isTrustedOrigin(url),
 		).catch((error) => {
 			if (error instanceof DiscoveryError) {
@@ -1611,6 +1662,54 @@ async function handleOIDCCallback(
 			return redirectOIDCError("invalid_provider", "id_token_subject_missing");
 		}
 		verifiedIdToken = verified;
+	}
+	// A state that started a reauthentication must never continue as a sign-in.
+	if (stateData.serverContext?.[SSO_REAUTHENTICATION_STATE_KEY] !== undefined) {
+		try {
+			const record = parseReauthenticationRecord(
+				stateData.serverContext[SSO_REAUTHENTICATION_STATE_KEY],
+			);
+			const claims = verifiedIdToken?.payload;
+			if (
+				!options?.reauthentication ||
+				!record ||
+				!stateData.idTokenNonce ||
+				!claims?.sub
+			) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_INVALID,
+				);
+			}
+			const authenticatedAt = assertRecentAuthentication(
+				record,
+				typeof claims.auth_time === "number"
+					? claims.auth_time * 1000
+					: Number.NaN,
+			);
+			const account = await assertReauthenticatedAccount(ctx, record, {
+				providerId: provider.providerId,
+				accountId: claims.sub,
+			});
+			const current = await requireReauthenticationSession(ctx, record);
+			await options.reauthentication.onVerified(
+				{
+					method: "oidc",
+					session: current.session,
+					user: current.user,
+					authenticatedAt,
+					account,
+					data: record.data,
+				},
+				ctx,
+			);
+		} catch (error) {
+			if (isAPIError(error) && error.body?.code) {
+				return redirectOIDCError(error.body.code, error.body.message);
+			}
+			throw error;
+		}
+		throw ctx.redirect(callbackURL);
 	}
 	if (options?.resolveUser && !verifiedIdToken) {
 		return redirectOIDCError(
@@ -2226,6 +2325,93 @@ export const acsEndpoint = (options?: SSOOptions) => {
 				}
 				throw error;
 			}
+		},
+	);
+};
+
+/**
+ * Finishes a SAML reauthentication.
+ *
+ * The IdP posts its response across sites, so the browser leaves the session
+ * cookie out of that request. The ACS endpoint redirects here, where the cookie
+ * shows whether this browser holds the session being confirmed.
+ */
+export const completeSAMLReauthentication = (options?: SSOOptions) => {
+	return createAuthEndpoint(
+		"/sso/saml2/reauthenticate",
+		{
+			method: "GET",
+			query: z.object({ token: z.string() }),
+			metadata: {
+				...HIDE_METADATA,
+				openapi: {
+					operationId: "completeSAMLReauthentication",
+					summary: "Finish a SAML reauthentication",
+					description:
+						"Confirms the current session after the identity provider authenticated the user again, then redirects to the callback URL",
+					responses: {
+						"302": {
+							description: "Redirects to the callback URL or the error URL",
+						},
+					},
+				},
+			},
+		},
+		async (ctx) => {
+			const identifier = `${constants.SAML_REAUTHENTICATION_KEY_PREFIX}${ctx.query.token}`;
+			const pending =
+				await ctx.context.internalAdapter.findVerificationValue(identifier);
+			const verified = pending && parseSAMLReauthentication(pending.value);
+			let redirectURL =
+				ctx.context.options.onAPIError?.errorURL ||
+				`${ctx.context.baseURL}/error`;
+			try {
+				if (!options?.reauthentication || !verified) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_INVALID,
+					);
+				}
+				redirectURL = verified.errorURL;
+				const current = await requireReauthenticationSession(
+					ctx,
+					verified.record,
+				);
+				if (
+					!(await ctx.context.internalAdapter.consumeVerificationValue(
+						identifier,
+					))
+				) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_INVALID,
+					);
+				}
+				await options.reauthentication.onVerified(
+					{
+						method: "saml",
+						session: current.session,
+						user: current.user,
+						authenticatedAt: new Date(verified.authenticatedAt),
+						account: verified.account,
+						data: verified.record.data,
+					},
+					ctx,
+				);
+			} catch (error) {
+				if (isAPIError(error) && error.body?.code) {
+					throw ctx.redirect(
+						buildSAMLRedirectUrl(redirectURL, {
+							error: error.body.code,
+							...(error.body.message
+								? { error_description: error.body.message }
+								: {}),
+						}),
+					);
+				}
+				throw error;
+			}
+			throw ctx.redirect(verified.callbackURL);
 		},
 	);
 };

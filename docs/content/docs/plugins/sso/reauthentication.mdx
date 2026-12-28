@@ -1,0 +1,89 @@
+---
+icon: pluginsSSOSAMLSecurity
+sidebarTitle: "Reauthentication"
+title: SSO reauthentication
+description: Ask a signed-in user to confirm their identity with their identity provider, without starting a new session.
+---
+
+Before a sensitive action, you can send a signed-in user back to their identity provider (IdP) to authenticate again. The result confirms the session they already have. It does not create a session, sign anyone in, or update the user or account.
+
+## Set up
+
+Set `reauthentication`. `getContext` decides which SSO sign-in requests are reauthentications, and `onVerified` records the proof:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { sso } from "@better-auth/sso";
+
+export const auth = betterAuth({
+    session: {
+        additionalFields: {
+            confirmedAt: { type: "date", required: false, input: false },
+        },
+    },
+    plugins: [
+        sso({
+            reauthentication: {
+                getContext: (ctx) =>
+                    ctx.headers?.get("x-reauthenticate") ? {} : null,
+                onVerified: async ({ session, authenticatedAt }, ctx) => {
+                    await ctx.context.internalAdapter.updateSession(session.token, {
+                        confirmedAt: authenticatedAt,
+                    });
+                },
+            },
+        }),
+    ],
+});
+```
+
+Start it from the page that needs the confirmation:
+
+```ts
+await authClient.signIn.sso({
+    providerId: "acme",
+    callbackURL: "/settings",
+    errorCallbackURL: "/settings/confirm-failed",
+    fetchOptions: { headers: { "x-reauthenticate": "true" } },
+});
+```
+
+In the route that performs the action, read the session with `disableCookieCache: true` and check that `confirmedAt` is recent. Do not rely on the redirect to `callbackURL`, because anyone can open that URL.
+
+`getContext` can also return:
+
+* `expiresAt`: when the user can no longer finish. The OAuth state or SAML request can expire earlier.
+* `data`: JSON data for `onVerified`, such as the action being confirmed. It is not sent to the IdP.
+
+`onVerified` receives the `method` (`"oidc"` or `"saml"`), `session`, `user`, `authenticatedAt`, the SSO `account`, and your `data`. If it throws an `APIError` with a `code`, the user is redirected with that code as `error`.
+
+## What is checked
+
+For both protocols, the user must finish in the browser that started, with the same session still active. The SSO account must already be linked to that user, and the provider configuration must not have changed since the start.
+
+The IdP must also report an authentication that happened after the request, with 1 minute allowed for clock differences:
+
+* **OIDC**: the request carries `prompt=login`, `max_age=0`, and a `nonce`. The provider must return an ID token with that `nonce` and an [`auth_time`](https://openid.net/specs/openid-connect-core-1_0.html#IDToken) claim.
+* **SAML**: the AuthnRequest carries `ForceAuthn="true"`. The assertion must be signed itself, answer that request, and have one `AuthnStatement` with a recent `AuthnInstant` ([SAML Core §2.7.2](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)). The provider needs [`authnRequestsSigned`](/docs/plugins/sso/saml#signed-authnrequests), and [InResponseTo validation](/docs/plugins/sso/saml-security#inresponseto-validation) must be on, as it is by default.
+
+<Callout type="warn">
+  A confirmation is only as trustworthy as the IdP. If users can register their own providers, use [domain verification](/docs/plugins/sso/domain-verification#enable-domain-verification).
+</Callout>
+
+A confirmation does not change the session's `createdAt`, so [`freshAge`](/docs/concepts/session-management#session-freshness) checks still apply.
+
+## Errors
+
+Starting without a session returns `REAUTHENTICATION_SESSION_REQUIRED`, and starting with a SAML provider that does not meet the requirements above returns `REAUTHENTICATION_NOT_SUPPORTED`. Later errors redirect to `errorCallbackURL` with one of these codes as `error`:
+
+| Code                                | Meaning                                                                       |
+| ----------------------------------- | ----------------------------------------------------------------------------- |
+| `REAUTHENTICATION_SESSION_MISMATCH` | This browser does not hold the session that started, or the session ended.    |
+| `REAUTHENTICATION_ACCOUNT_MISMATCH` | The SSO account is not linked to the signed-in user.                          |
+| `REAUTHENTICATION_NOT_FRESH`        | The IdP reused an earlier authentication, or did not report when it happened. |
+| `REAUTHENTICATION_EXPIRED`          | The `expiresAt` you set has passed.                                           |
+| `REAUTHENTICATION_INVALID`          | The response does not answer this request, or was already used.               |
+
+Other SSO errors, such as `invalid_provider`, `invalid_state`, and `SAML_ASSERTION_SIGNATURE_REQUIRED`, can also occur.
+
+Magic links have the same option. See [Confirm the current session](/docs/plugins/magic-link#confirm-the-current-session).

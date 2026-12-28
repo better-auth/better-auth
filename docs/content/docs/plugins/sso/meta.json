@@ -7,6 +7,7 @@
     "saml",
     "saml-security",
     "provisioning",
+    "reauthentication",
     "domain-verification",
     "reference",
     "..."

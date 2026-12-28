@@ -15,6 +15,10 @@ Pass these options to `sso()`. All of them are optional.
 
 Maps a verified provider identity to a user on every SSO sign-in. Return `continue`, `link`, or `reject`. Runs in a database transaction, so the adapter needs native transaction support. See [Resolve SSO users](/docs/plugins/sso/provisioning#resolve-sso-users).
 
+`reauthentication` <span className="opacity-70">`{ getContext, onVerified }`</span>
+
+Lets a signed-in user confirm their identity with their SSO provider without starting a new session. See [Reauthentication](/docs/plugins/sso/reauthentication).
+
 `provisionUser` <span className="opacity-70">`({ user, userInfo, token, provider }) => Awaitable<void>`</span>
 
 Runs after a new user and account are saved, before organization assignment. A thrown error fails the response, but the user stays created and the callback is not retried unless `provisionUserOnEveryLogin` is on. See [User provisioning](/docs/plugins/sso/provisioning#user-provisioning).
@@ -489,22 +493,23 @@ Attribute names to read. See [Attribute mapping](/docs/plugins/sso/saml#attribut
 
 Paths are relative to your auth base path, `/api/auth` by default.
 
-| Method       | Path                                 | Auth                 | Purpose                                                      |
-| ------------ | ------------------------------------ | -------------------- | ------------------------------------------------------------ |
-| `POST`       | `/sso/register`                      | Session              | Register a provider.                                         |
-| `POST`       | `/sign-in/sso`                       | None                 | Start an SSO sign-in.                                        |
-| `GET`        | `/sso/callback/:providerId`          | None                 | OIDC callback.                                               |
-| `GET`        | `/sso/callback`                      | None                 | Shared OIDC callback, used with `redirectURI`.               |
-| `GET` `POST` | `/sso/saml2/sp/acs/:providerId`      | IdP, no origin check | SAML Assertion Consumer Service.                             |
-| `GET`        | `/sso/saml2/sp/metadata?providerId=` | None                 | SP metadata as XML.                                          |
-| `GET` `POST` | `/sso/saml2/sp/slo/:providerId`      | IdP, no origin check | SAML Single Logout, with `enableSingleLogout`.               |
-| `POST`       | `/sso/saml2/logout/:providerId`      | Session              | Start SP-initiated Single Logout, with `enableSingleLogout`. |
-| `GET`        | `/sso/providers`                     | Session              | List the providers you can manage.                           |
-| `GET`        | `/sso/get-provider`                  | Session              | Get one provider by `providerId`.                            |
-| `POST`       | `/sso/update-provider`               | Session              | Update a provider.                                           |
-| `POST`       | `/sso/delete-provider`               | Session              | Delete a provider and its linked accounts.                   |
-| `POST`       | `/sso/request-domain-verification`   | Session              | Get a DNS verification token, with domain verification.      |
-| `POST`       | `/sso/verify-domain`                 | Session              | Check the DNS record, with domain verification.              |
+| Method       | Path                                 | Auth                 | Purpose                                                               |
+| ------------ | ------------------------------------ | -------------------- | --------------------------------------------------------------------- |
+| `POST`       | `/sso/register`                      | Session              | Register a provider.                                                  |
+| `POST`       | `/sign-in/sso`                       | None                 | Start an SSO sign-in.                                                 |
+| `GET`        | `/sso/callback/:providerId`          | None                 | OIDC callback.                                                        |
+| `GET`        | `/sso/callback`                      | None                 | Shared OIDC callback, used with `redirectURI`.                        |
+| `GET` `POST` | `/sso/saml2/sp/acs/:providerId`      | IdP, no origin check | SAML Assertion Consumer Service.                                      |
+| `GET`        | `/sso/saml2/reauthenticate`          | Session              | Finish a SAML [reauthentication](/docs/plugins/sso/reauthentication). |
+| `GET`        | `/sso/saml2/sp/metadata?providerId=` | None                 | SP metadata as XML.                                                   |
+| `GET` `POST` | `/sso/saml2/sp/slo/:providerId`      | IdP, no origin check | SAML Single Logout, with `enableSingleLogout`.                        |
+| `POST`       | `/sso/saml2/logout/:providerId`      | Session              | Start SP-initiated Single Logout, with `enableSingleLogout`.          |
+| `GET`        | `/sso/providers`                     | Session              | List the providers you can manage.                                    |
+| `GET`        | `/sso/get-provider`                  | Session              | Get one provider by `providerId`.                                     |
+| `POST`       | `/sso/update-provider`               | Session              | Update a provider.                                                    |
+| `POST`       | `/sso/delete-provider`               | Session              | Delete a provider and its linked accounts.                            |
+| `POST`       | `/sso/request-domain-verification`   | Session              | Get a DNS verification token, with domain verification.               |
+| `POST`       | `/sso/verify-domain`                 | Session              | Check the DNS record, with domain verification.                       |
 
 For error codes, see [Discovery errors](/docs/plugins/sso/oidc#discovery-errors) and [SAML security](/docs/plugins/sso/saml-security).
 
@@ -552,14 +557,15 @@ export const ssoProviderTableFields = [
 
 The plugin also writes short-lived records to the verification table, or to secondary storage when one is configured. `saml-used-assertion:` records always need the database; see [Assertion replay protection](/docs/plugins/sso/saml-security#assertion-replay-protection).
 
-| Identifier prefix             | Stores                                                |
-| ----------------------------- | ----------------------------------------------------- |
-| `saml-authn-request:`         | AuthnRequest IDs for InResponseTo validation          |
-| `saml-used-assertion:`        | Assertion IDs already consumed, for replay protection |
-| `saml-session:`               | NameID and SessionIndex for Single Logout             |
-| `saml-session-by-id:`         | Lookup from a session ID to its SAML session record   |
-| `saml-logout-request:`        | LogoutRequest IDs for SP-initiated Single Logout      |
-| `_{tokenPrefix}-{providerId}` | Domain verification tokens                            |
+| Identifier prefix             | Stores                                                    |
+| ----------------------------- | --------------------------------------------------------- |
+| `saml-authn-request:`         | AuthnRequest IDs for InResponseTo validation              |
+| `saml-used-assertion:`        | Assertion IDs already consumed, for replay protection     |
+| `saml-reauthentication:`      | Verified reauthentications waiting for the user's browser |
+| `saml-session:`               | NameID and SessionIndex for Single Logout                 |
+| `saml-session-by-id:`         | Lookup from a session ID to its SAML session record       |
+| `saml-logout-request:`        | LogoutRequest IDs for SP-initiated Single Logout          |
+| `_{tokenPrefix}-{providerId}` | Domain verification tokens                                |
 
 Expired rows can be deleted.
 

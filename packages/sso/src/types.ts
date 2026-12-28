@@ -4,6 +4,7 @@ import type {
 	OAuth2Tokens,
 	User,
 } from "better-auth";
+import type { ReauthenticationOptions } from "better-auth/api";
 import type {
 	DBFieldAttribute,
 	FieldAttributeToObject,
@@ -178,6 +179,8 @@ export interface AuthnRequestRecord {
 	id: string;
 	providerId: string;
 	providerReference: SSOProviderReference;
+	/** Set when the request confirms an existing session instead of signing in. */
+	reauthentication?: unknown;
 	createdAt: number;
 	expiresAt: number;
 }
@@ -412,6 +415,16 @@ export interface SSOOptions {
 				context: SSOUserResolutionContext,
 		  ) => Awaitable<SSOUserResolution>)
 		| undefined;
+	/**
+	 * Lets an SSO sign-in confirm the identity of a signed-in user instead of
+	 * starting a new session. The identity provider is asked to authenticate the
+	 * user again, and must report a new authentication by an SSO account that is
+	 * already linked to that user.
+	 *
+	 * OIDC providers must return an ID token with `auth_time`. SAML providers
+	 * need `authnRequestsSigned`, InResponseTo validation, and signed assertions.
+	 */
+	reauthentication?: ReauthenticationOptions | undefined;
 	/**
 	 * Guards updates and deletion of an exact persisted SSO provider.
 	 *
