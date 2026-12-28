@@ -48,6 +48,18 @@ const socialSignInBodySchema = z.object({
 	 */
 	newUserCallbackURL: z.string().optional(),
 	/**
+	 * Callback URL to redirect to after the user verifies their email.
+	 *
+	 * Falls back to `callbackURL` when omitted.
+	 */
+	verificationCallbackURL: z
+		.string()
+		.meta({
+			description:
+				"Callback URL to redirect to after the user verifies their email. Falls back to callbackURL when omitted",
+		})
+		.optional(),
+	/**
 	 * Callback url to redirect to if an error happens
 	 *
 	 * If it's initiated from the client sdk this defaults to
@@ -352,6 +364,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					},
 					accountFields,
 					callbackURL: c.body.callbackURL,
+					verificationCallbackURL: c.body.verificationCallbackURL,
 					disableSignUp:
 						(provider.disableImplicitSignUp && !c.body.requestSignUp) ||
 						provider.options?.disableSignUp ||

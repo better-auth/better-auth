@@ -4499,6 +4499,10 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
                     },
                     "type": "array",
                   },
+                  "verificationCallbackURL": {
+                    "description": "Callback URL to redirect to after the user verifies their email. Falls back to callbackURL when omitted",
+                    "type": "string",
+                  },
                 },
                 "required": [
                   "provider",

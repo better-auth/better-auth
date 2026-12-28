@@ -121,6 +121,7 @@ const passthroughPayloadSchema = z.looseObject({
 	state: z.string().min(1),
 	callbackURL: z.string().min(1),
 	newUserURL: z.string().optional(),
+	verificationCallbackURL: z.string().optional(),
 	errorURL: z.string().optional(),
 	disableSignUp: z.boolean().optional(),
 	timestamp: z.number(),
@@ -265,6 +266,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 					userInfo: payload.userInfo,
 					account: payload.account,
 					callbackURL: payload.callbackURL,
+					verificationCallbackURL: payload.verificationCallbackURL,
 					disableSignUp: payload.disableSignUp,
 					source: {
 						method: "oauth",
@@ -557,6 +559,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							state: statePackage.state,
 							callbackURL: finalCallbackURL,
 							newUserURL: stateData.newUserURL,
+							verificationCallbackURL: stateData.verificationCallbackURL,
 							errorURL: stateData.errorURL,
 							disableSignUp:
 								(provider.disableImplicitSignUp && !stateData.requestSignUp) ||

@@ -161,6 +161,11 @@ await authClient.signIn.social({
      */
     newUserCallbackURL: "/welcome",
     /**
+     * A URL to redirect after email verification for social sign-ins.
+     * Falls back to `callbackURL` if omitted.
+     */
+    verificationCallbackURL: "/email-verified",
+    /**
      * disable the automatic redirect to the provider. 
      * @default false
      */

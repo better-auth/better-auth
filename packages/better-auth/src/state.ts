@@ -15,6 +15,7 @@ const stateDataSchema = z.looseObject({
 	codeVerifier: z.string(),
 	errorURL: z.string().optional(),
 	newUserURL: z.string().optional(),
+	verificationCallbackURL: z.string().optional(),
 	expiresAt: z.number(),
 	/**
 	 * CSRF nonce returned to the OAuth provider. When using cookie state storage,

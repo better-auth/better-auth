@@ -85,6 +85,7 @@ export const originCheckMiddleware = createAuthMiddleware(async (ctx) => {
 	const redirectURL = body?.redirectTo;
 	const errorCallbackURL = body?.errorCallbackURL;
 	const newUserCallbackURL = body?.newUserCallbackURL;
+	const verificationCallbackURL = body?.verificationCallbackURL;
 
 	const validateURL = (
 		url: unknown,
@@ -93,7 +94,8 @@ export const originCheckMiddleware = createAuthMiddleware(async (ctx) => {
 			| "callbackURL"
 			| "redirectURL"
 			| "errorCallbackURL"
-			| "newUserCallbackURL",
+			| "newUserCallbackURL"
+			| "verificationCallbackURL",
 	) => {
 		if (!url) {
 			return;
@@ -138,6 +140,12 @@ export const originCheckMiddleware = createAuthMiddleware(async (ctx) => {
 					BASE_ERROR_CODES.INVALID_NEW_USER_CALLBACK_URL,
 				);
 			}
+			if (label === "verificationCallbackURL") {
+				throw APIError.from(
+					"FORBIDDEN",
+					BASE_ERROR_CODES.INVALID_VERIFICATION_CALLBACK_URL,
+				);
+			}
 			throw APIError.fromStatus("FORBIDDEN", {
 				message: `Invalid ${label}`,
 			});
@@ -148,6 +156,8 @@ export const originCheckMiddleware = createAuthMiddleware(async (ctx) => {
 	redirectURL && validateURL(redirectURL, "redirectURL");
 	errorCallbackURL && validateURL(errorCallbackURL, "errorCallbackURL");
 	newUserCallbackURL && validateURL(newUserCallbackURL, "newUserCallbackURL");
+	verificationCallbackURL &&
+		validateURL(verificationCallbackURL, "verificationCallbackURL");
 });
 
 export const originCheck = (

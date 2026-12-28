@@ -209,6 +209,7 @@ export async function handleOAuthUserInfo(
 		userInfo: Omit<User, "createdAt" | "updatedAt">;
 		account: OAuthAccountData;
 		callbackURL?: string | undefined;
+		verificationCallbackURL?: string | undefined;
 		disableSignUp?: boolean | undefined;
 		overrideUserInfo?: boolean | undefined;
 		isTrustedProvider?: boolean | undefined;
@@ -233,6 +234,7 @@ export async function handleOAuthUserInfo(
 	const {
 		account,
 		callbackURL,
+		verificationCallbackURL,
 		disableSignUp,
 		overrideUserInfo,
 		accountFields,
@@ -675,12 +677,20 @@ export async function handleOAuthUserInfo(
 		(c.context.options.emailVerification?.sendOnSignUp ??
 			requireEmailVerification)
 	) {
-		await dispatchVerificationEmail(c, user, callbackURL);
+		await dispatchVerificationEmail(
+			c,
+			user,
+			verificationCallbackURL || callbackURL,
+		);
 	}
 
 	if (requireEmailVerification && !user.emailVerified) {
 		if (!isRegister && c.context.options.emailVerification?.sendOnSignIn) {
-			await dispatchVerificationEmail(c, user, callbackURL);
+			await dispatchVerificationEmail(
+				c,
+				user,
+				verificationCallbackURL || callbackURL,
+			);
 		}
 		return {
 			error: OAUTH_CALLBACK_ERROR_CODES.EMAIL_NOT_VERIFIED,
