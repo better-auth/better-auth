@@ -88,6 +88,23 @@ async function getRegistrationSource(
 	};
 }
 
+/**
+ * Applies `session.freshAge` to a registration that uses a session it does not
+ * require. `freshSessionMiddleware` covers required sessions, but it also
+ * rejects requests without a session, which passkey-first registration allows.
+ */
+function assertFreshSession(
+	ctx: GenericEndpointContext,
+	session: { createdAt: Date | string },
+) {
+	const { freshAge } = ctx.context.sessionConfig;
+	if (freshAge === 0) return;
+	const age = Date.now() - new Date(session.createdAt).getTime();
+	if (age >= freshAge * 1000) {
+		throw APIError.from("FORBIDDEN", BASE_ERROR_CODES.SESSION_NOT_FRESH);
+	}
+}
+
 type WithRequired<T, K extends keyof T> = T & { [P in K]-?: T[P] };
 
 type RequiredPassKeyOptions = WithRequired<PasskeyOptions, "advanced"> & {
@@ -135,6 +152,7 @@ const resolveRegistrationUser = async (
 
 	const session = await getAuthoritativeSessionFromCtx(ctx);
 	if (session?.user?.id) {
+		assertFreshSession(ctx, session.session);
 		const sessionName = session.user.email || session.user.id;
 		return {
 			id: session.user.id,
@@ -729,6 +747,14 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					"UNAUTHORIZED",
 					PASSKEY_ERROR_CODES.SESSION_REQUIRED,
 				);
+			}
+			// `resolveUser` authorized a registration that started without a session.
+			if (
+				!requireSession &&
+				session &&
+				registrationSource?.type !== "resolver"
+			) {
+				assertFreshSession(ctx, session.session);
 			}
 			if (session?.user?.id && userData.id !== session.user.id) {
 				throw APIError.from(

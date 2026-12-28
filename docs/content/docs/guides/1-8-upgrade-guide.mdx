@@ -737,6 +737,12 @@ The passkey plugin now applies `authenticatorSelection.userVerification` to auth
 
 **What to do:** if you set `userVerification: "required"`, make sure your users' authenticators support user verification, such as a PIN or biometric. Otherwise set it to `"preferred"`.
 
+### Adding a passkey needs a fresh session when `requireSession` is `false`
+
+With `registration.requireSession: false`, a signed-in user now needs a session younger than `session.freshAge` (1 day by default) to add a passkey, as was already the case with the default `requireSession: true`. An older session gets a 403 `SESSION_NOT_FRESH` error. Registration without a session still uses `resolveUser`.
+
+**What to do:** if you set `requireSession: false` and let signed-in users add passkeys, handle `SESSION_NOT_FRESH` by asking the user to sign in again.
+
 ### Passkeys use SimpleWebAuthn 14
 
 The passkey plugin now depends on SimpleWebAuthn 14, which requires Node.js 22 or newer, or Deno 2.4 or newer. On runtimes that support ML-DSA, the default registration options list ML-DSA-44 as the preferred algorithm, ahead of the algorithms offered before. Registration verification accepts the same algorithms that registration offers, so new passkeys that use ES384 or ES512 (`-35`, `-36`), PS256, PS384, or PS512 (`-37`, `-38`, `-39`), RS384 or RS512 (`-258`, `-259`), or RS1 (`-65535`) are now rejected. Passkeys that users already registered keep working.
@@ -745,10 +751,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 

@@ -53,6 +53,9 @@ export interface PasskeyRegistrationOptions {
 	/**
 	 * Require an authenticated session for passkey registration.
 	 *
+	 * When `false`, a signed-in user still needs a session within
+	 * `session.freshAge`. Requests without a session use `resolveUser`.
+	 *
 	 * @default true
 	 */
 	requireSession?: boolean | undefined;
