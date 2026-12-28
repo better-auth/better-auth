@@ -502,6 +502,53 @@ interface SendBulkEmailsResult {
 
 `sendBulkEmails` failures are keyed by recipient address and may include `error` and `code` per entry.
 
+### Rate limits
+
+Sends are rate limited to reduce abuse. Limits are independent: hitting one does not clear another.
+
+For a single send, `result.code` identifies which limit applied. For bulk sends, check each entry in `failures` — codes live on `failures[address][].code`, not on the top-level bulk result.
+
+| Limit          | Default                                           | `code`                         |
+| -------------- | ------------------------------------------------- | ------------------------------ |
+| Same recipient | At most one send per minute, and 5 per 30 minutes | `EMAIL_RECIPIENT_RATE_LIMITED` |
+| Same client IP | 50 per 30 minutes                                 | `EMAIL_IP_RATE_LIMITED`        |
+| Whole project  | 100 per hour                                      | `EMAIL_PROJECT_QUOTA_EXCEEDED` |
+
+Change these defaults in the Infrastructure dashboard (security settings).
+
+The IP limit needs a client IP. In Better Auth email callbacks that is taken from the request when available. If you call `sendEmail` outside a request, pass [`clientIp`](#sendemail) with an address your server determined — never a value from the browser.
+
+On bulk send, a recipient limit fails that address in `failures`. An IP or project limit can fail every address in the request.
+
+With the **managed** email provider, Infrastructure may also return `EMAIL_PLATFORM_QUOTA_EXCEEDED`, `EMAIL_PLATFORM_UNAVAILABLE`, or `EMAIL_PLATFORM_BLOCKED`. With your own connected provider, rate limits from that provider surface as `EMAIL_PROVIDER_RATE_LIMITED`.
+
+#### Handling rate limit errors
+
+Most limit codes mean “try again later.” Show the user a short wait message, log the failure `code`, and avoid immediate retries in a loop. `EMAIL_PLATFORM_BLOCKED` is not a short wait — open the Infrastructure dashboard.
+
+```ts
+const result = await sendEmail({
+  template: "verify-email",
+  to: "user@example.com",
+  variables: {
+    verificationUrl: "https://yourapp.com/verify?token=abc",
+    userEmail: "user@example.com",
+  },
+});
+
+if (!result.success) {
+  if (
+    result.code === "EMAIL_RECIPIENT_RATE_LIMITED" ||
+    result.code === "EMAIL_IP_RATE_LIMITED" ||
+    result.code === "EMAIL_PROJECT_QUOTA_EXCEEDED"
+  ) {
+    // Ask the user to wait, then retry the flow.
+  }
+}
+```
+
+See [Error codes](#error-codes) for the full list, including platform and provider limit codes.
+
 ### Error codes
 
 **Auth, plan, and request**
@@ -518,15 +565,15 @@ interface SendBulkEmailsResult {
 
 **Limits and quota**
 
-| Code                            | Meaning                                                     |
-| ------------------------------- | ----------------------------------------------------------- |
-| `EMAIL_RECIPIENT_RATE_LIMITED`  | Too many emails to the same address in the cooldown window  |
-| `EMAIL_IP_RATE_LIMITED`         | Too many emails attributed to the same client IP            |
-| `EMAIL_PROJECT_QUOTA_EXCEEDED`  | Project hourly email cap reached                            |
-| `EMAIL_PLATFORM_QUOTA_EXCEEDED` | Hosted email platform quota for the project reached         |
-| `EMAIL_PLATFORM_UNAVAILABLE`    | Hosted email is temporarily unavailable                     |
-| `EMAIL_PLATFORM_BLOCKED`        | Hosted email is blocked for the project                     |
-| `RATE_LIMIT_UNAVAILABLE`        | Rate-limit storage is temporarily unavailable — retry later |
+| Code                            | Meaning                                                               |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `EMAIL_RECIPIENT_RATE_LIMITED`  | Too many emails to this address — see [Rate limits](#rate-limits)     |
+| `EMAIL_IP_RATE_LIMITED`         | Too many emails from this client IP — see [Rate limits](#rate-limits) |
+| `EMAIL_PROJECT_QUOTA_EXCEEDED`  | Project hourly email cap reached — see [Rate limits](#rate-limits)    |
+| `EMAIL_PLATFORM_QUOTA_EXCEEDED` | Managed email platform quota reached                                  |
+| `EMAIL_PLATFORM_UNAVAILABLE`    | Managed email is temporarily unavailable                              |
+| `EMAIL_PLATFORM_BLOCKED`        | Managed email is blocked for the project — check the dashboard        |
+| `RATE_LIMIT_UNAVAILABLE`        | Rate limiting temporarily unavailable — retry later                   |
 
 **Provider and delivery**
 
