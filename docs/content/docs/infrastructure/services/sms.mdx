@@ -234,6 +234,48 @@ interface SendSMSResult {
 
 `sendSMS` and `createSMSSender().send` do not throw on delivery failure. When `success` is `false`, both `error` and `code` are set. Prefer `code` over matching substrings in `error`.
 
+### Rate limits
+
+Sends are rate limited to reduce abuse. Limits are independent: hitting one does not clear another. On failure, `result.code` identifies which limit applied.
+
+| Limit          | Default             | `code`                       |
+| -------------- | ------------------- | ---------------------------- |
+| Same recipient | One send per minute | `SMS_RECIPIENT_RATE_LIMITED` |
+| Same client IP | 5 per 5 minutes     | `SMS_IP_RATE_LIMITED`        |
+| Whole project  | 50 per hour         | `SMS_PROJECT_QUOTA_EXCEEDED` |
+
+Change these defaults in the Infrastructure dashboard (security settings).
+
+The IP limit needs a client IP. In Better Auth SMS callbacks that is taken from the request when available. If you call `sendSMS` outside a request, pass [`clientIp`](#sendsms) with an address your server determined — never a value from the device or client.
+
+Use E.164 phone numbers (`+14155551234`) so the same recipient always counts against the same limit.
+
+With the **managed** SMS provider, Infrastructure may also return `SMS_PLATFORM_QUOTA_EXCEEDED`, `SMS_PLATFORM_UNAVAILABLE`, or `SMS_PLATFORM_BLOCKED`. With your own Twilio account, provider rate limits surface as `SMS_PROVIDER_RATE_LIMITED`.
+
+#### Handling rate limit errors
+
+Most limit codes mean “try again later.” Show the user a short wait message, log `result.code`, and avoid immediate retries in a loop. `SMS_PLATFORM_BLOCKED` is not a short wait — open the Infrastructure dashboard.
+
+```ts
+const result = await sendSMS({
+  to: "+14155551234",
+  code: "123456",
+  template: "phone-verification",
+});
+
+if (!result.success) {
+  if (
+    result.code === "SMS_RECIPIENT_RATE_LIMITED" ||
+    result.code === "SMS_IP_RATE_LIMITED" ||
+    result.code === "SMS_PROJECT_QUOTA_EXCEEDED"
+  ) {
+    // Ask the user to wait, then retry the flow.
+  }
+}
+```
+
+See [Error codes](#error-codes) for the full list, including platform and provider limit codes.
+
 ### Error codes
 
 **Auth, plan, and request**
@@ -250,15 +292,15 @@ interface SendSMSResult {
 
 **Limits and quota**
 
-| Code                          | Meaning                                                         |
-| ----------------------------- | --------------------------------------------------------------- |
-| `SMS_RECIPIENT_RATE_LIMITED`  | Too many SMS messages to the same number in the cooldown window |
-| `SMS_IP_RATE_LIMITED`         | Too many SMS messages attributed to the same client IP          |
-| `SMS_PROJECT_QUOTA_EXCEEDED`  | Project hourly SMS cap reached                                  |
-| `SMS_PLATFORM_QUOTA_EXCEEDED` | Hosted SMS platform quota for the project reached               |
-| `SMS_PLATFORM_UNAVAILABLE`    | Hosted SMS is temporarily unavailable                           |
-| `SMS_PLATFORM_BLOCKED`        | Hosted SMS is blocked for the project                           |
-| `RATE_LIMIT_UNAVAILABLE`      | Rate-limit storage is temporarily unavailable — retry later     |
+| Code                          | Meaning                                                                 |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| `SMS_RECIPIENT_RATE_LIMITED`  | Too many messages to this number — see [Rate limits](#rate-limits)      |
+| `SMS_IP_RATE_LIMITED`         | Too many messages from this client IP — see [Rate limits](#rate-limits) |
+| `SMS_PROJECT_QUOTA_EXCEEDED`  | Project hourly SMS cap reached                                          |
+| `SMS_PLATFORM_QUOTA_EXCEEDED` | Managed SMS platform quota reached                                      |
+| `SMS_PLATFORM_UNAVAILABLE`    | Managed SMS is temporarily unavailable                                  |
+| `SMS_PLATFORM_BLOCKED`        | Managed SMS is blocked for the project — check the dashboard            |
+| `RATE_LIMIT_UNAVAILABLE`      | Rate limiting temporarily unavailable — retry later                     |
 
 **Provider and delivery**
 
