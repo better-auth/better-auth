@@ -880,6 +880,12 @@ describe("oauth2 - explicitLinkingProviders", () => {
 						clientSecret: "test",
 						verifyIdToken: async () => true,
 					},
+					// A second provider, to show that `"all"` is not limited to one.
+					apple: {
+						clientId: "test",
+						clientSecret: "test",
+						verifyIdToken: async () => true,
+					},
 				},
 				account: { accountLinking },
 			});
@@ -929,9 +935,9 @@ describe("oauth2 - explicitLinkingProviders", () => {
 				);
 				return finishCallback(res.data!.url!, headers);
 			},
-			linkWithIdToken: () =>
+			linkWithIdToken: (provider: "google" | "apple" = "google") =>
 				client.linkSocial(
-					{ provider: "google", idToken: { token: idToken } },
+					{ provider, idToken: { token: idToken } },
 					{ headers },
 				),
 			async signIn() {
@@ -981,6 +987,22 @@ describe("oauth2 - explicitLinkingProviders", () => {
 			expect(setCookie).not.toContain("session_token");
 			expect(await linkedAccounts()).toHaveLength(0);
 		});
+	});
+
+	it('allows every configured provider with "all"', async () => {
+		const listed = await setup({ explicitLinkingProviders: ["google"] });
+		expect((await listed.linkWithIdToken("apple")).error?.code).toBe(
+			"LINKING_NOT_ALLOWED",
+		);
+
+		const { linkWithIdToken, linkedAccounts } = await setup({
+			explicitLinkingProviders: "all",
+		});
+		expect((await linkWithIdToken("apple")).error).toBeNull();
+		expect((await linkWithIdToken("google")).error).toBeNull();
+		expect(
+			(await linkedAccounts()).map((account) => account.providerId).sort(),
+		).toEqual(["apple", "google"]);
 	});
 
 	it("lets the user sign in with the provider after an explicit link", async () => {
