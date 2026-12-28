@@ -1533,6 +1533,57 @@ describe("base context creation", () => {
 		});
 	});
 
+	describe("verification identifier storage", () => {
+		it.each([
+			["a string", "hash", "verification.storeIdentifier"],
+			[
+				"a default",
+				{ default: "sha256" },
+				"verification.storeIdentifier.default",
+			],
+			[
+				"an override",
+				{ default: "hashed", overrides: { "email-otp": "Plain" } },
+				'verification.storeIdentifier.overrides["email-otp"]',
+			],
+			[
+				"a non-function hash",
+				{ hash: "sha256" },
+				"verification.storeIdentifier",
+			],
+		])("warns about %s it does not recognize", async (_label, value, path) => {
+			const log = vi.fn();
+			await initBase({
+				logger: { level: "warn", log },
+				verification: { storeIdentifier: value },
+			} as unknown as BetterAuthOptions);
+
+			expect(log).toHaveBeenCalledWith(
+				"warn",
+				expect.stringContaining(`Unrecognized value for ${path}.`),
+			);
+		});
+
+		it.each([
+			["nothing", undefined],
+			["plain", "plain"],
+			["hashed", "hashed"],
+			["a custom hasher", { hash: async (value: string) => value }],
+			["overrides", { default: "hashed", overrides: { "email-otp": "plain" } }],
+		])("accepts %s without a warning", async (_label, value) => {
+			const log = vi.fn();
+			await initBase({
+				logger: { level: "warn", log },
+				verification: { storeIdentifier: value },
+			} as BetterAuthOptions);
+
+			expect(log).not.toHaveBeenCalledWith(
+				"warn",
+				expect.stringContaining("verification.storeIdentifier"),
+			);
+		});
+	});
+
 	describe("secret validation", () => {
 		it("should allow default secret in test environment", async () => {
 			vi.stubEnv("BETTER_AUTH_SECRET", "");

@@ -659,6 +659,48 @@ describe("internal adapter test", async () => {
 			expect(plainVerification!.identifier).toBe("magic-link:token-xyz");
 		});
 
+		it.each([
+			["broad prefix first", ["email", "email-verification"]],
+			["specific prefix first", ["email-verification", "email"]],
+		])(
+			"applies the longest matching override with the %s",
+			async (_label, order) => {
+				const strategies: Record<string, "plain" | "hashed"> = {
+					email: "plain",
+					"email-verification": "hashed",
+				};
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: {
+						storeIdentifier: {
+							default: "hashed" as const,
+							overrides: Object.fromEntries(
+								order.map((prefix) => [prefix, strategies[prefix]!]),
+							),
+						},
+					},
+				} satisfies BetterAuthOptions;
+
+				await (await getMigrations(opts)).runMigrations();
+				const { internalAdapter } = await init(opts);
+				const store = (identifier: string) =>
+					internalAdapter.createVerificationValue({
+						identifier,
+						value: "value",
+						expiresAt: new Date(Date.now() + 60000),
+					});
+
+				const specific = await store("email-verification-user@example.com");
+				expect(specific!.identifier).not.toContain("user@example.com");
+				const broad = await store("email-otp-user@example.com");
+				expect(broad!.identifier).toBe("email-otp-user@example.com");
+				const found = await internalAdapter.findVerificationValue(
+					"email-verification-user@example.com",
+				);
+				expect(found?.id).toBe(specific!.id);
+			},
+		);
+
 		it("should fallback to plain lookup for old tokens", async () => {
 			const database = new DatabaseSync(":memory:");
 
