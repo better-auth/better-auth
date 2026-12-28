@@ -64,9 +64,12 @@ function toJSONWithoutTokens(
 	if (Array.isArray(json)) {
 		const copy: unknown[] = [];
 		path.set(value, copy).set(json, copy);
-		json.forEach((item, index) => {
-			copy.push(toJSONWithoutTokens(item, String(index), sessionTokens, path));
-		});
+		// Index every slot, so a hole still serializes as `null` in its place.
+		for (let index = 0; index < json.length; index++) {
+			copy.push(
+				toJSONWithoutTokens(json[index], String(index), sessionTokens, path),
+			);
+		}
 		return copy;
 	}
 
@@ -112,18 +115,20 @@ export function collectSessionTokens(
 	const tokens = new Set<unknown>();
 	if (!isEnabled(context)) return tokens;
 
+	// Reads data properties only, so no getter runs before the serializer
+	// reads the value.
 	const seen = new WeakSet<object>();
 	const visit = (item: unknown) => {
 		if (!isObject(item) || seen.has(item)) return;
 		seen.add(item);
-		if (Array.isArray(item)) {
-			item.forEach(visit);
-			return;
+		const values = Object.values(Object.getOwnPropertyDescriptors(item))
+			.filter((descriptor) => descriptor.enumerable && "value" in descriptor)
+			.map((descriptor): unknown => descriptor.value);
+		if (!Array.isArray(item) && isSessionRecord(item)) {
+			const token = Object.getOwnPropertyDescriptor(item, "token");
+			if (token && "value" in token && token.value) tokens.add(token.value);
 		}
-		if (isSessionRecord(item) && "token" in item && item.token) {
-			tokens.add(item.token);
-		}
-		Object.values(item).forEach(visit);
+		values.forEach(visit);
 	};
 	visit(value);
 	return tokens;
@@ -147,13 +152,27 @@ export function omitSessionTokens(
 	knownTokens: Iterable<unknown> = [],
 ): unknown {
 	if (!isEnabled(context) || !isObject(value)) return value;
-	// `toResponse` returns a `Response` as it is and serializes only the body
-	// of an `APIError`, which carries no session.
-	if (value instanceof Response || isAPIError(value)) return value;
+	// `toResponse` returns a `Response` as it is.
+	if (value instanceof Response) return value;
 
 	const sessionTokens = new Set(knownTokens);
 	for (const current of [context.session, context.newSession]) {
 		if (current?.session.token) sessionTokens.add(current.session.token);
+	}
+	// `toResponse` serializes the body of an `APIError`. Clean it on a copy, so
+	// the error object that hooks or logs may hold keeps its body.
+	if (isAPIError(value)) {
+		const copy = Object.create(
+			Object.getPrototypeOf(value),
+			Object.getOwnPropertyDescriptors(value),
+		) as typeof value;
+		copy.body = toJSONWithoutTokens(
+			value.body,
+			"",
+			sessionTokens,
+			new Map(),
+		) as typeof value.body;
+		return copy;
 	}
 	if (isJSONResponse(value)) {
 		return {

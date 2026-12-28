@@ -1,4 +1,5 @@
 import { createAuthMiddleware } from "@better-auth/core/api";
+import { APIError } from "@better-auth/core/error";
 import { describe, expect, it } from "vitest";
 import { parseSetCookieHeader } from "../cookies";
 import { admin } from "../plugins/admin";
@@ -12,7 +13,10 @@ import { multiSessionClient } from "../plugins/multi-session/client";
 import { oneTimeToken } from "../plugins/one-time-token";
 import { phoneNumber } from "../plugins/phone-number";
 import { getTestInstance } from "../test-utils/test-instance";
-import { omitSessionTokens } from "./session-token-response";
+import {
+	collectSessionTokens,
+	omitSessionTokens,
+} from "./session-token-response";
 
 const session = { exposeTokenInResponse: false };
 const base = "http://localhost:3000/api/auth";
@@ -322,6 +326,57 @@ describe("session.exposeTokenInResponse", () => {
 		const json = await response.json();
 		expect(json.user.email).toBe(testUser.email);
 		expect(json).not.toHaveProperty("token");
+	});
+
+	it("omits the token from an APIError body sent over HTTP", async () => {
+		const { auth, testUser } = await getTestInstance({
+			session,
+			hooks: {
+				after: createAuthMiddleware(async (ctx) => {
+					if (ctx.path !== "/get-session") return;
+					const current = ctx.context.session?.session;
+					if (!current) return;
+					throw new APIError("CONFLICT", {
+						message: "conflict",
+						session: { id: current.id, token: current.token },
+					});
+				}),
+			},
+		});
+		const { cookies, token } = await signIn(auth, testUser);
+		const current = await send(auth, "/get-session", { cookies });
+		expect(current.response.status).toBe(409);
+		expect(current.json).toMatchObject({
+			message: "conflict",
+			session: { id: expect.any(String) },
+		});
+		expect(current.text).not.toContain(token);
+	});
+
+	it("keeps the positions of array holes", () => {
+		const result = omitSessionTokens(
+			{ slots: [, "second"] },
+			{ options: { session }, session: null, newSession: null },
+		);
+		expect(JSON.stringify(result)).toBe('{"slots":[null,"second"]}');
+	});
+
+	it("collects tokens without running getters", () => {
+		let reads = 0;
+		const value = {
+			sessions: [{ userId: "u", expiresAt: new Date(), token: "secret" }],
+			get lazy() {
+				reads++;
+				return { userId: "u", expiresAt: new Date(), token: "lazy" };
+			},
+		};
+		const tokens = collectSessionTokens(value, {
+			options: { session },
+			session: null,
+			newSession: null,
+		});
+		expect([...tokens]).toEqual(["secret"]);
+		expect(reads).toBe(0);
 	});
 
 	it("does not change the original value or unrelated tokens", () => {

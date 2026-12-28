@@ -454,10 +454,10 @@ export async function dispatchAuthEndpoint(
 
 				internalContext.context.returned = result.response;
 				// Read before after hooks run, because they can reshape the sessions.
-				const sessionTokens = collectSessionTokens(
-					result.response,
-					internalContext.context,
-				);
+				// Only an HTTP response is cleaned, so `auth.api` calls skip this.
+				const sessionTokens = shouldReturnResponse
+					? collectSessionTokens(result.response, internalContext.context)
+					: undefined;
 				// Merge onto what the before hooks set, so the handler wins on overlap.
 				mergeResponseHeaders(internalContext.context, result.headers);
 
