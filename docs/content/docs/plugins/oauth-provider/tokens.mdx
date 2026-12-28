@@ -237,8 +237,8 @@ oauthProvider({
 With `dpop: false`, the provider:
 
 * Leaves `dpop_signing_alg_values_supported` out of its metadata.
-* Ignores the `DPoP` header on the token request and `dpop_jkt` on the authorization request, and returns `token_type: "Bearer"`.
-* Registers a client that asks for `dpop_bound_access_tokens: true` with `false`, and ignores the stored value of existing clients.
+* For new grants and unbound refresh tokens, ignores the `DPoP` header on the token request and `dpop_jkt` on the authorization request, and returns `token_type: "Bearer"`. A bound refresh token still needs a proof, as described below.
+* Stores `dpop_bound_access_tokens: false` when a client registration or an admin update asks for `true`, and ignores the stored value of existing clients.
 
 A resource cannot require bound tokens in this mode. The provider throws at startup if `resources` contains one with `dpopBoundAccessTokensRequired: true`, and the token endpoint returns `invalid_target` for one stored in the database.
 

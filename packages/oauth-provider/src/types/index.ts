@@ -1656,8 +1656,12 @@ export interface OAuthOptions<
 	 * provider then stops advertising DPoP, ignores DPoP proofs and `dpop_jkt`
 	 * on new grants, and registers clients with
 	 * `dpop_bound_access_tokens: false`. Tokens that are already DPoP-bound stay
-	 * bound, including the tokens a bound refresh token is exchanged for. A
-	 * resource cannot set `dpopBoundAccessTokensRequired` with `false`.
+	 * bound, including the tokens a bound refresh token is exchanged for.
+	 *
+	 * A resource in `resources` cannot set `dpopBoundAccessTokensRequired`
+	 * with `false`: the provider throws at startup. A resource stored in the
+	 * database with that policy makes new grants for it fail with
+	 * `invalid_target`.
 	 */
 	dpop?:
 		| false
