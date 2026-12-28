@@ -46,7 +46,7 @@ if (!result.success) {
 }
 ```
 
-These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the email was sent.
+These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the email was sent. On failure, use `result.error` and `result.code` — see [Results](#results).
 
 To reuse credentials across calls:
 
@@ -479,15 +479,70 @@ interface SendEmailResult {
   success: boolean;
   messageId?: string;
   error?: string;
+  code?: string;
 }
 
 interface SendBulkEmailsResult {
   success: boolean;
-  failures?: Record<string, { error?: string; messageId?: string }[]>;
+  failures?: Record<
+    string,
+    { error?: string; messageId?: string; code?: string }[]
+  >;
 }
 ```
 
-Treat `error` as an opaque string. Bulk `failures` is keyed by recipient address.
+| Field       | Meaning                                                                   |
+| ----------- | ------------------------------------------------------------------------- |
+| `success`   | Whether the email was accepted for delivery                               |
+| `messageId` | Provider message id when the send succeeded                               |
+| `error`     | Human-readable failure message. Treat as opaque — do not parse it         |
+| `code`      | Stable machine-readable failure code. Always set when a single send fails |
+
+`sendEmail` and `createEmailSender().send` do not throw on delivery failure. When `success` is `false`, both `error` and `code` are set. Prefer `code` over matching substrings in `error`.
+
+`sendBulkEmails` failures are keyed by recipient address and may include `error` and `code` per entry.
+
+### Error codes
+
+**Auth, plan, and request**
+
+| Code                         | Meaning                                                |
+| ---------------------------- | ------------------------------------------------------ |
+| `MISSING_API_KEY`            | API key is missing                                     |
+| `INVALID_API_KEY`            | API key is invalid or does not match a project         |
+| `API_KEY_LOOKUP_UNAVAILABLE` | Temporary failure validating the API key — retry later |
+| `EMAIL_DISABLED`             | Email is not enabled for the project                   |
+| `PLAN_UPGRADE_REQUIRED`      | Plan does not include transactional email              |
+| `VALIDATION_ERROR`           | Request body failed validation                         |
+| `TEMPLATE_NOT_FOUND`         | Unknown template id                                    |
+
+**Limits and quota**
+
+| Code                            | Meaning                                                     |
+| ------------------------------- | ----------------------------------------------------------- |
+| `EMAIL_RECIPIENT_RATE_LIMITED`  | Too many emails to the same address in the cooldown window  |
+| `EMAIL_IP_RATE_LIMITED`         | Too many emails attributed to the same client IP            |
+| `EMAIL_PROJECT_QUOTA_EXCEEDED`  | Project hourly email cap reached                            |
+| `EMAIL_PLATFORM_QUOTA_EXCEEDED` | Hosted email platform quota for the project reached         |
+| `EMAIL_PLATFORM_UNAVAILABLE`    | Hosted email is temporarily unavailable                     |
+| `EMAIL_PLATFORM_BLOCKED`        | Hosted email is blocked for the project                     |
+| `RATE_LIMIT_UNAVAILABLE`        | Rate-limit storage is temporarily unavailable — retry later |
+
+**Provider and delivery**
+
+| Code                          | Meaning                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `EMAIL_INVALID_TO`            | Recipient address is invalid                                              |
+| `EMAIL_INVALID_FROM`          | Sender address is invalid or rejected                                     |
+| `EMAIL_DOMAIN_NOT_VERIFIED`   | Sender domain or from-address is not verified with the provider           |
+| `EMAIL_RECIPIENT_SUPPRESSED`  | Recipient cannot receive mail (suppressed, bounced, or opted out)         |
+| `EMAIL_MESSAGE_FILTERED`      | Provider filtered the message                                             |
+| `EMAIL_PROVIDER_UNAUTHORIZED` | Connected email provider credentials failed authentication                |
+| `EMAIL_PROVIDER_RATE_LIMITED` | Upstream email provider rate-limited the send                             |
+| `EMAIL_PROVIDER_REJECTED`     | Provider rejected the request (client error not mapped more specifically) |
+| `EMAIL_SEND_FAILED`           | Send failed for another reason                                            |
+
+New codes may be added over time. Treat an unrecognized `code` as a generic failure.
 
 ## Plan Requirements
 
