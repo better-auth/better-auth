@@ -901,6 +901,88 @@ describe("stripe subscription", () => {
 		expect(upgradeRes.error?.message).toContain("already subscribed");
 	});
 
+	test.for(["Starter", "starter"])(
+		"should prevent duplicate subscriptions when a plan named Starter is requested as %s",
+		async (requestedPlan, { stripeMock, memory, stripeOptions }) => {
+			const starterPriceId = "price_starter_casing_test";
+			const subscriptionId = "sub_casing_test_123";
+
+			const stripeOptionsWithCapitalizedPlan = {
+				...stripeOptions,
+				subscription: {
+					enabled: true,
+					plans: [{ name: "Starter", priceId: starterPriceId }],
+				},
+			} satisfies StripeOptions;
+
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{
+					database: memory,
+					plugins: [stripe(stripeOptionsWithCapitalizedPlan)],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [stripeClient({ subscription: true })],
+					},
+				},
+			);
+			const ctx = await auth.$context;
+
+			const userRes = await client.signUp.email(testUser, { throw: true });
+
+			const headers = new Headers();
+			await client.signIn.email(testUser, {
+				throw: true,
+				onSuccess: sessionSetter(headers),
+			});
+
+			await client.subscription.upgrade({
+				plan: requestedPlan,
+				fetchOptions: { headers },
+			});
+
+			const subscription = await ctx.adapter.update<Subscription>({
+				model: "subscription",
+				update: {
+					status: "active",
+					seats: 1,
+					stripeSubscriptionId: subscriptionId,
+				},
+				where: [{ field: "referenceId", value: userRes.user.id }],
+			});
+			// Plan names are stored in lowercase, whatever casing the config uses.
+			expect(subscription?.plan).toBe("starter");
+
+			stripeMock.subscriptions.list.mockResolvedValue({
+				data: [
+					{
+						id: subscriptionId,
+						status: "active",
+						items: {
+							data: [
+								{
+									id: "si_casing_item",
+									price: { id: starterPriceId },
+									quantity: 1,
+								},
+							],
+						},
+					},
+				],
+			});
+
+			const upgradeRes = await client.subscription.upgrade({
+				plan: requestedPlan,
+				subscriptionId,
+				fetchOptions: { headers },
+			});
+
+			expect(upgradeRes.error?.code).toBe("ALREADY_SUBSCRIBED_PLAN");
+			expect(stripeMock.billingPortal.sessions.create).not.toHaveBeenCalled();
+		},
+	);
+
 	test("should allow upgrade from monthly to annual billing for the same plan", async ({
 		stripeMock,
 		memory,
