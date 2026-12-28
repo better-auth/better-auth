@@ -230,6 +230,150 @@ describe("passkey registration session authority", () => {
 	});
 });
 
+describe("passkey registration session freshness", () => {
+	afterEach(() => {
+		serverMocks.verifyRegistrationResponse.mockReset();
+	});
+
+	async function setup({
+		requireSession,
+		freshAge,
+	}: {
+		requireSession: boolean;
+		freshAge?: number;
+	}) {
+		const resolved = { id: "", name: "resolved@example.com" };
+		const { auth, client, testUser, cookieSetter } = await getTestInstance({
+			session: { freshAge },
+			plugins: [
+				passkey({
+					registration: { requireSession, resolveUser: async () => resolved },
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const current = await client.getSession({ fetchOptions: { headers } });
+		const { session, user } = current.data!;
+		resolved.id = user.id;
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+
+		return {
+			headers,
+			cookieSetter,
+			ageSession: async () => {
+				const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+				await ctx.adapter.update({
+					model: "session",
+					where: [{ field: "token", value: session.token }],
+					update: { createdAt },
+				});
+				const stored = await ctx.internalAdapter.findSession(session.token);
+				expect(stored?.session.createdAt.getTime()).toBe(createdAt.getTime());
+			},
+			start: (requestHeaders = headers) =>
+				client.$fetch<{ challenge: string }>(
+					"/passkey/generate-register-options",
+					{
+						method: "GET",
+						headers: requestHeaders,
+						onResponse: cookieSetter(requestHeaders),
+					},
+				),
+			verify: (requestHeaders = headers) =>
+				client.$fetch<Passkey>("/passkey/verify-registration", {
+					method: "POST",
+					headers: requestHeaders,
+					body: { response: mockRegistrationResponse },
+				}),
+			storedPasskeys: () =>
+				ctx.adapter.findMany<Passkey>({
+					model: "passkey",
+					where: [{ field: "userId", value: user.id }],
+				}),
+			storedChallenges: async () =>
+				(
+					await ctx.adapter.findMany<Verification>({ model: "verification" })
+				).filter((row) => row.value.includes('"type":"registration"')),
+		};
+	}
+
+	it.each([true, false])(
+		"rejects registration options for a stale session (requireSession: %s)",
+		async (requireSession) => {
+			const t = await setup({ requireSession });
+			await t.ageSession();
+
+			const options = await t.start();
+			expect(options.error).toMatchObject({
+				status: 403,
+				code: "SESSION_NOT_FRESH",
+			});
+			expect(await t.storedChallenges()).toHaveLength(0);
+		},
+	);
+
+	it.each([true, false])(
+		"rejects verification when the session became stale after the options were issued (requireSession: %s)",
+		async (requireSession) => {
+			const t = await setup({ requireSession });
+			expect((await t.start()).error).toBeNull();
+			await t.ageSession();
+
+			const verified = await t.verify();
+			expect(verified.error).toMatchObject({
+				status: 403,
+				code: "SESSION_NOT_FRESH",
+			});
+			expect(serverMocks.verifyRegistrationResponse).not.toHaveBeenCalled();
+			expect(await t.storedPasskeys()).toHaveLength(0);
+		},
+	);
+
+	it("registers a passkey for a fresh session when a session is optional", async () => {
+		const t = await setup({ requireSession: false });
+		expect((await t.start()).error).toBeNull();
+		expect((await t.verify()).error).toBeNull();
+		expect(await t.storedPasskeys()).toHaveLength(1);
+	});
+
+	it("skips the freshness check when freshAge is 0", async () => {
+		const t = await setup({ requireSession: false, freshAge: 0 });
+		await t.ageSession();
+		expect((await t.start()).error).toBeNull();
+		expect((await t.verify()).error).toBeNull();
+		expect(await t.storedPasskeys()).toHaveLength(1);
+	});
+
+	it("registers a passkey without a session through resolveUser", async () => {
+		const t = await setup({ requireSession: false });
+		const signedOut = new Headers({ origin: "http://localhost:3000" });
+		expect((await t.start(signedOut)).error).toBeNull();
+		expect((await t.verify(signedOut)).error).toBeNull();
+		expect(await t.storedPasskeys()).toHaveLength(1);
+	});
+
+	it("does not require a fresh session to verify a registration that resolveUser started", async () => {
+		const t = await setup({ requireSession: false });
+		const signedOut = new Headers({ origin: "http://localhost:3000" });
+		expect((await t.start(signedOut)).error).toBeNull();
+		await t.ageSession();
+
+		const signedIn = new Headers({
+			origin: "http://localhost:3000",
+			cookie: `${t.headers.get("cookie")}; ${signedOut.get("cookie")}`,
+		});
+		expect((await t.verify(signedIn)).error).toBeNull();
+		expect(await t.storedPasskeys()).toHaveLength(1);
+	});
+});
+
 describe("passkey", async () => {
 	const {
 		auth,

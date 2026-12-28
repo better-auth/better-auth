@@ -129,6 +129,8 @@ When `createSession` is `true`, successful verification sets the session cookie 
 
 With `registration.requireSession: false`, a registration started with a session must be verified with that same live session. One started without a session uses `resolveUser`.
 
+A signed-in user needs a [fresh session](/docs/concepts/session-management#session-freshness) to add a passkey, whether or not `requireSession` is set. If the session is older than `session.freshAge`, the request fails with a 403 `SESSION_NOT_FRESH` error, even when it includes a `context`. Ask the user to sign in again, then retry.
+
 ## Usage
 
 ### Add/Register a passkey
