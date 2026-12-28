@@ -381,6 +381,16 @@ export type BetterAuthAdvancedOptions = {
 	 */
 	disableOriginCheck?: boolean | undefined;
 	/**
+	 * Ignore the `BETTER_AUTH_TRUSTED_ORIGINS` environment variable.
+	 *
+	 * By default, origins listed in `BETTER_AUTH_TRUSTED_ORIGINS` are
+	 * added to `trustedOrigins`. Enable this to trust only the origins
+	 * you configure, so a variable set on the host can't add more.
+	 *
+	 * @default false
+	 */
+	disableEnvTrustedOrigins?: boolean | undefined;
+	/**
 	 * Configure cookies to be cross subdomains
 	 */
 	crossSubDomainCookies?:

@@ -1032,6 +1032,26 @@ describe("base context creation", () => {
 			vi.unstubAllEnvs();
 		});
 
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/13674
+		 */
+		it("should ignore BETTER_AUTH_TRUSTED_ORIGINS when disableEnvTrustedOrigins is set", async () => {
+			vi.stubEnv("BETTER_AUTH_TRUSTED_ORIGINS", "http://app1.com");
+			try {
+				const res = await initBase({
+					baseURL: "http://localhost:3000",
+					trustedOrigins: ["http://valid.com"],
+					advanced: { disableEnvTrustedOrigins: true },
+				});
+				expect(res.trustedOrigins).toEqual([
+					"http://localhost:3000",
+					"http://valid.com",
+				]);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
 		it("should filter out empty origin from trusted origin", async () => {
 			const ctx = await initBase({
 				baseURL: "http://localhost:3000",

@@ -166,7 +166,9 @@ export async function getTrustedOrigins(
 			trustedOrigins.push(...validOrigins);
 		}
 	}
-	const envTrustedOrigins = env.BETTER_AUTH_TRUSTED_ORIGINS;
+	const envTrustedOrigins = options.advanced?.disableEnvTrustedOrigins
+		? undefined
+		: env.BETTER_AUTH_TRUSTED_ORIGINS;
 	if (envTrustedOrigins) {
 		trustedOrigins.push(...envTrustedOrigins.split(","));
 	}
