@@ -333,13 +333,13 @@ describe("refresh token rotation write", () => {
 		const { context, database, authorize, refresh, refreshRows } =
 			await setup();
 		const token = await authorize();
-		const accessTokens = database.oauthAccessToken!.length;
+		const accessTokenCount = database.oauthAccessToken!.length;
 		const insert = failNextInsert(context.adapter, "oauthAccessToken");
 
 		expect((await refresh(token)).error).toMatchObject({ status: 500 });
 		expect(insert.hasFailed()).toBe(true);
 		expect(refreshRows()).toHaveLength(1);
-		expect(database.oauthAccessToken).toHaveLength(accessTokens);
+		expect(database.oauthAccessToken).toHaveLength(accessTokenCount);
 
 		expect((await refresh(token)).error).toBeNull();
 	});
@@ -414,7 +414,7 @@ describe("refresh token rotation write", () => {
 		const { context, database, authorize, refresh, refreshRows } =
 			await setup();
 		const token = await authorize();
-		const accessTokens = database.oauthAccessToken!.length;
+		const accessTokenCount = database.oauthAccessToken!.length;
 		const spy = vi.spyOn(context.adapter, "incrementOne");
 		spy.mockImplementationOnce((async () => {
 			throw new Error("connection lost");
@@ -424,7 +424,7 @@ describe("refresh token rotation write", () => {
 		expect((await refresh(token)).error).toMatchObject({ status: 500 });
 		expect(spy).toHaveBeenCalled();
 		expect(refreshRows()).toHaveLength(1);
-		expect(database.oauthAccessToken).toHaveLength(accessTokens);
+		expect(database.oauthAccessToken).toHaveLength(accessTokenCount);
 
 		expect((await refresh(token)).error).toBeNull();
 	});
