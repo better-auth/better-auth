@@ -384,8 +384,10 @@ export type BetterAuthAdvancedOptions = {
 	 * Ignore the `BETTER_AUTH_TRUSTED_ORIGINS` environment variable.
 	 *
 	 * By default, origins listed in `BETTER_AUTH_TRUSTED_ORIGINS` are
-	 * added to `trustedOrigins`. Enable this to trust only the origins
-	 * you configure, so a variable set on the host can't add more.
+	 * added to `trustedOrigins`. Enable this so a variable set on the
+	 * host can't add more. Your base URL (or the dynamic `allowedHosts`
+	 * and `fallback` origins) and the configured `trustedOrigins` are
+	 * still trusted.
 	 *
 	 * @default false
 	 */
