@@ -1903,6 +1903,58 @@ describe("stripe subscription", () => {
 		expect(stripeMock.checkout.sessions.create).not.toHaveBeenCalled();
 	});
 
+	test("should not start a new checkout when Stripe reports past_due but the local row is stale", async ({
+		stripeMock,
+		memory,
+		stripeOptions,
+	}) => {
+		const { client, auth, sessionSetter } = await getTestInstance(
+			{
+				database: memory,
+				plugins: [stripe(stripeOptions)],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [stripeClient({ subscription: true })],
+				},
+			},
+		);
+		const ctx = await auth.$context;
+		const email = "past-due-stale@email.com";
+		const userRes = await client.signUp.email(
+			{ ...testUser, email },
+			{ throw: true },
+		);
+		const headers = new Headers();
+		await client.signIn.email(
+			{ ...testUser, email },
+			{ throw: true, onSuccess: sessionSetter(headers) },
+		);
+
+		await client.subscription.upgrade({
+			plan: "starter",
+			fetchOptions: { headers },
+		});
+		// The local row still says active: the past_due webhook was missed.
+		await ctx.adapter.update({
+			model: "subscription",
+			update: { status: "active", stripeSubscriptionId: "sub_stale" },
+			where: [{ field: "referenceId", value: userRes.user.id }],
+		});
+		stripeMock.subscriptions.list.mockResolvedValue({
+			data: [{ id: "sub_stale", status: "past_due", items: { data: [] } }],
+		});
+		stripeMock.checkout.sessions.create.mockClear();
+
+		const res = await client.subscription.upgrade({
+			plan: "starter",
+			fetchOptions: { headers },
+		});
+		expect(res.error?.code).toBe("SUBSCRIPTION_PAST_DUE");
+		expect(stripeMock.checkout.sessions.create).not.toHaveBeenCalled();
+	});
+
 	describe("trial abuse prevention", () => {
 		test("should check all subscriptions for trial history even when processing a specific incomplete subscription", async ({
 			stripeMock,
