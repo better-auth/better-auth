@@ -353,6 +353,32 @@ describe("session.exposeTokenInResponse", () => {
 		expect(current.text).not.toContain(token);
 	});
 
+	it("omits the token from an APIError with a read-only body", async () => {
+		let error: APIError | undefined;
+		const { auth, testUser } = await getTestInstance({
+			session,
+			hooks: {
+				after: createAuthMiddleware(async (ctx) => {
+					if (ctx.path !== "/sign-in/email") return;
+					error = new APIError("CONFLICT", {
+						message: "conflict",
+						session: ctx.context.newSession?.session,
+					});
+					Object.defineProperty(error, "body", { writable: false });
+					throw error;
+				}),
+			},
+		});
+		const { response, json } = await send(auth, "/sign-in/email", {
+			body: testUser,
+		});
+		expect(response.status).toBe(409);
+		expect(json.message).toBe("conflict");
+		expect(json.session.userId).toEqual(expect.any(String));
+		expect(json.session).not.toHaveProperty("token");
+		expect(error?.body?.session).toHaveProperty("token", expect.any(String));
+	});
+
 	it("keeps the positions of array holes", () => {
 		const result = omitSessionTokens(
 			{ slots: [, "second"] },

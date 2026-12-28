@@ -162,17 +162,17 @@ export function omitSessionTokens(
 	// `toResponse` serializes the body of an `APIError`. Clean it on a copy, so
 	// the error object that hooks or logs may hold keeps its body.
 	if (isAPIError(value)) {
-		const copy = Object.create(
-			Object.getPrototypeOf(value),
-			Object.getOwnPropertyDescriptors(value),
-		) as typeof value;
-		copy.body = toJSONWithoutTokens(
-			value.body,
-			"",
-			sessionTokens,
-			new Map(),
-		) as typeof value.body;
-		return copy;
+		// Replace the `body` descriptor instead of assigning to it, because the
+		// error can be frozen or have a read-only body.
+		return Object.create(Object.getPrototypeOf(value), {
+			...Object.getOwnPropertyDescriptors(value),
+			body: {
+				value: toJSONWithoutTokens(value.body, "", sessionTokens, new Map()),
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			},
+		});
 	}
 	if (isJSONResponse(value)) {
 		return {
