@@ -663,6 +663,89 @@ describe("revoke sessions on password reset", async () => {
 	});
 });
 
+describe("reset token format", () => {
+	async function setup() {
+		let sentToken = "";
+		const instance = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				async sendResetPassword({ token }) {
+					sentToken = token;
+				},
+			},
+		});
+		const ctx = await instance.auth.$context;
+		const openLink = async (token: string) => {
+			const res = await instance.auth.api.requestPasswordResetCallback({
+				params: { token },
+				query: { callbackURL: "/reset" },
+				asResponse: true,
+			});
+			return res.headers.get("location");
+		};
+		return {
+			...instance,
+			ctx,
+			openLink,
+			requestToken: async () => {
+				await instance.client.requestPasswordReset({
+					email: instance.testUser.email,
+				});
+				return sentToken;
+			},
+		};
+	}
+
+	it.each([
+		["shorter than an issued token", "a".repeat(23)],
+		["longer than an issued token", "a".repeat(25)],
+		["oversized", "a".repeat(10_000)],
+		["outside the token alphabet", `${"a".repeat(23)}-`],
+		["followed by a line break", `${"a".repeat(24)}\n`],
+	])("rejects a token that is %s without a lookup", async (_label, token) => {
+		const { client, ctx, openLink } = await setup();
+		const lookup = vi.spyOn(ctx.internalAdapter, "findVerificationValue");
+
+		const res = await client.resetPassword({
+			newPassword: "new-password-1",
+			token,
+		});
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("INVALID_TOKEN");
+		expect(await openLink(token)).toContain("error=INVALID_TOKEN");
+		expect(lookup).not.toHaveBeenCalled();
+	});
+
+	it("looks up a well-formed token that was never issued", async () => {
+		const { client, ctx } = await setup();
+		const lookup = vi.spyOn(ctx.internalAdapter, "findVerificationValue");
+
+		const res = await client.resetPassword({
+			newPassword: "new-password-1",
+			token: "a".repeat(24),
+		});
+		expect(res.error?.code).toBe("INVALID_TOKEN");
+		expect(lookup).toHaveBeenCalledTimes(1);
+	});
+
+	it("accepts an issued token on both endpoints", async () => {
+		const { client, testUser, openLink, requestToken } = await setup();
+		const token = await requestToken();
+
+		expect(await openLink(token)).toContain(`token=${token}`);
+		const res = await client.resetPassword({
+			newPassword: "new-password-1",
+			token,
+		});
+		expect(res.data?.status).toBe(true);
+		const signIn = await client.signIn.email({
+			email: testUser.email,
+			password: "new-password-1",
+		});
+		expect(signIn.data?.user).toBeDefined();
+	});
+});
+
 describe("verify password", async () => {
 	const { testUser, auth } = await getTestInstance({
 		emailAndPassword: {
