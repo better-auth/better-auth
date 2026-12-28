@@ -7,6 +7,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { createHash } from "@better-auth/utils/hash";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
@@ -69,23 +70,47 @@ const signInTwoFactorStates = new WeakMap<
  * because trust records may live in secondary storage or have hashed
  * identifiers, where they can't be listed by user.
  */
-const trustRevokedIdentifier = (userId: string) =>
-	`trust-device-revoked-${userId}`;
+const trustRevokedIdentifier = async (userId: string) =>
+	// Hash the user id so the identifier stays short for long custom ids.
+	`trust-device-revoked-${await createHash("SHA-256", "base64urlnopad").digest(userId)}`;
+
+/**
+ * How long a revocation marker lives at least. Trust records keep the expiry
+ * they were issued with, so after `trustDeviceMaxAge` is lowered, records from
+ * the old setting can outlive a marker that uses only the new one.
+ */
+const TRUST_REVOCATION_MIN_AGE = 365 * 24 * 60 * 60;
 
 async function revokeTrustedDevices(
 	ctx: GenericEndpointContext,
 	userId: string,
 	trustDeviceMaxAge: number,
 ) {
-	const identifier = trustRevokedIdentifier(userId);
-	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
-	// Every trust record created before now expires within trustDeviceMaxAge,
-	// so the marker can expire then too.
-	await ctx.context.internalAdapter.createVerificationValue({
-		identifier,
+	const identifier = await trustRevokedIdentifier(userId);
+	const data = {
 		value: String(Date.now()),
-		expiresAt: new Date(Date.now() + trustDeviceMaxAge * 1000),
-	});
+		expiresAt: new Date(
+			Date.now() + Math.max(trustDeviceMaxAge, TRUST_REVOCATION_MIN_AGE) * 1000,
+		),
+	};
+	// Update an existing marker in place, so a vetoed write leaves it as it was.
+	const existing =
+		await ctx.context.internalAdapter.findVerificationValue(identifier);
+	const marker = existing
+		? await ctx.context.internalAdapter.updateVerificationByIdentifier(
+				identifier,
+				data,
+			)
+		: await ctx.context.internalAdapter.createVerificationValue({
+				identifier,
+				...data,
+			});
+	if (!marker) {
+		throw APIError.from(
+			"INTERNAL_SERVER_ERROR",
+			BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+		);
+	}
 }
 
 async function isTrustRevoked(
@@ -94,7 +119,7 @@ async function isTrustRevoked(
 	trustCreatedAt: Date | string,
 ) {
 	const marker = await ctx.context.internalAdapter.findVerificationValue(
-		trustRevokedIdentifier(userId),
+		await trustRevokedIdentifier(userId),
 	);
 	if (!marker || !(new Date(marker.expiresAt) > new Date())) {
 		return false;
@@ -154,6 +179,9 @@ async function readSignInTwoFactorState(
 			!(verificationRecord.expiresAt > new Date()) ||
 			(await isTrustRevoked(ctx, data.user.id, verificationRecord.createdAt)),
 		trustDeviceCookie,
+		// When the device was first trusted. A renewed record keeps this time,
+		// so a renewal that overlaps a disable can't carry old trust past it.
+		trustedSince: verificationRecord?.createdAt,
 	};
 }
 
@@ -502,6 +530,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							);
 						}
 					}
+					// Revoke the trust of every device, not only this one, so each
+					// device has to pass the next factor once before it is trusted.
+					// This runs first, so 2FA stays on if the revocation can't be stored.
+					await revokeTrustedDevices(ctx, user.id, trustDeviceMaxAge);
 					const updatedUser = await ctx.context.internalAdapter.updateUser(
 						user.id,
 						{
@@ -528,9 +560,6 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						disableTrustCookie.name,
 						ctx.context.secret,
 					);
-					// Revoke the trust of every device, not only this one, so each
-					// device has to pass the next factor once before it is trusted.
-					await revokeTrustedDevices(ctx, updatedUser.id, trustDeviceMaxAge);
 					if (disableTrustValue) {
 						const [, trustId] = disableTrustValue.split("!");
 						if (trustId) {
@@ -556,7 +585,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						if (!data?.user.twoFactorEnabled) {
 							return;
 						}
-						const { requiresTwoFactor, trustDeviceCookie } =
+						const { requiresTwoFactor, trustDeviceCookie, trustedSince } =
 							await getSignInTwoFactorState(ctx);
 						const trustDeviceCookieAttrs = ctx.context.createAuthCookie(
 							TRUST_DEVICE_COOKIE_NAME,
@@ -582,6 +611,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 									value: data.user.id,
 									identifier: newTrustIdentifier,
 									expiresAt: new Date(Date.now() + trustDeviceMaxAge * 1000),
+									...(trustedSince
+										? { createdAt: new Date(trustedSince) }
+										: {}),
 								});
 							// A vetoed record leaves the device untrusted from now on.
 							if (!trustRecord) {

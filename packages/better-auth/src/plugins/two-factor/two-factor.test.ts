@@ -3729,3 +3729,245 @@ describe("disabling two-factor revokes every trusted device", () => {
 		);
 	});
 });
+
+/**
+ * Review follow-ups for https://github.com/better-auth/better-auth/issues/13684
+ */
+describe("revoking trusted devices on disable, edge cases", () => {
+	const TRUST_COOKIE = "better-auth.trust_device";
+	const DAY = 24 * 60 * 60;
+
+	const setup = async (
+		options: Omit<
+			Parameters<typeof getTestInstance>[0] & object,
+			"plugins"
+		> = {},
+		trustDeviceMaxAge?: number,
+	) => {
+		let OTP = "";
+		const instance = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			...options,
+			plugins: [
+				twoFactor({
+					trustDeviceMaxAge,
+					otpOptions: {
+						sendOTP({ otp }) {
+							OTP = otp;
+						},
+					},
+				}),
+			],
+		});
+		const { auth, testUser } = instance;
+		const signIn = (headers?: Headers) =>
+			auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				headers,
+				asResponse: true,
+			});
+		const passTwoFactor = async (trustDevice: boolean) => {
+			const challenge = convertSetCookieToCookie((await signIn()).headers);
+			await auth.api.sendTwoFactorOTP({ headers: challenge, body: {} });
+			const res = await auth.api.verifyTwoFactorOTP({
+				headers: challenge,
+				body: { code: OTP, trustDevice },
+				asResponse: true,
+			});
+			expect(res.status).toBe(200);
+			return res;
+		};
+		const enable = async () => {
+			const session = convertSetCookieToCookie((await signIn()).headers);
+			await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "otp" },
+				headers: session,
+			});
+		};
+		const trustCookieOf = (res: Response) =>
+			parseSetCookieHeader(res.headers.get("Set-Cookie") || "").get(
+				TRUST_COOKIE,
+			)?.value;
+		/** Signs in with a trust cookie; returns whether 2FA was skipped and the rotated cookie. */
+		const signInTrusted = async (cookie: string) => {
+			const res = await signIn(
+				new Headers({ cookie: `${TRUST_COOKIE}=${cookie}` }),
+			);
+			const json = (await res.json()) as { twoFactorRedirect?: boolean };
+			return {
+				trusted: json.twoFactorRedirect === undefined,
+				cookie: trustCookieOf(res) || cookie,
+			};
+		};
+		const trustBrowser = async () => {
+			const cookie = trustCookieOf(await passTwoFactor(true));
+			expect(cookie).toBeTruthy();
+			return cookie!;
+		};
+		const untrustedSession = async () =>
+			convertSetCookieToCookie((await passTwoFactor(false)).headers);
+		return {
+			...instance,
+			signIn,
+			enable,
+			signInTrusted,
+			trustBrowser,
+			untrustedSession,
+		};
+	};
+
+	it("keeps 2FA on when the revocation can't be stored", async () => {
+		const t = await setup({
+			databaseHooks: {
+				verification: {
+					create: {
+						async before(verification) {
+							if (verification.identifier.startsWith("trust-device-revoked-")) {
+								return false;
+							}
+						},
+					},
+				},
+			},
+		});
+		await t.enable();
+		const browserA = await t.trustBrowser();
+		const browserB = await t.untrustedSession();
+
+		await expect(
+			t.auth.api.disableTwoFactor({
+				body: { password: t.testUser.password },
+				headers: browserB,
+			}),
+		).rejects.toThrow();
+
+		const signIn = (await (await t.signIn()).json()) as {
+			twoFactorRedirect?: boolean;
+		};
+		expect(signIn.twoFactorRedirect).toBe(true);
+		expect((await t.signInTrusted(browserA)).trusted).toBe(true);
+	});
+
+	it("updates the revocation when 2FA is disabled again", async () => {
+		const t = await setup();
+		await t.enable();
+		const disable = async () =>
+			t.auth.api.disableTwoFactor({
+				body: { password: t.testUser.password },
+				headers: await t.untrustedSession(),
+			});
+
+		await disable();
+		await t.enable();
+		const browserA = await t.trustBrowser();
+		const { cookie } = await t.signInTrusted(browserA);
+
+		await expect(disable()).resolves.toEqual({ status: true });
+		await t.enable();
+		expect((await t.signInTrusted(cookie)).trusted).toBe(false);
+	});
+
+	it("revokes a trust record that is renewed while 2FA is being disabled", async () => {
+		let disableDuringRenewal: (() => Promise<void>) | null = null;
+		const t = await setup({
+			databaseHooks: {
+				verification: {
+					delete: {
+						async before(verification) {
+							const run = disableDuringRenewal;
+							if (
+								run &&
+								verification.identifier.startsWith("trust-device-") &&
+								!verification.identifier.startsWith("trust-device-revoked-")
+							) {
+								disableDuringRenewal = null;
+								await run();
+								// Let the clock move past the revocation.
+								await new Promise((resolve) => setTimeout(resolve, 5));
+							}
+						},
+					},
+				},
+			},
+		});
+		await t.enable();
+		const browserA = await t.trustBrowser();
+		const browserB = await t.untrustedSession();
+
+		// Browser A's trusted sign-in passes its check, then 2FA is disabled
+		// from browser B before A's trust record is renewed.
+		disableDuringRenewal = async () => {
+			await t.auth.api.disableTwoFactor({
+				body: { password: t.testUser.password },
+				headers: browserB,
+			});
+		};
+		const renewed = await t.signInTrusted(browserA);
+		expect(disableDuringRenewal).toBeNull();
+
+		await t.enable();
+		expect((await t.signInTrusted(renewed.cookie)).trusted).toBe(false);
+	});
+
+	it("keeps trust revoked for records issued under a longer trustDeviceMaxAge", async () => {
+		const t = await setup({}, 7 * DAY);
+		await t.enable();
+		const browserA = await t.trustBrowser();
+
+		// Make the record look like it was issued when trustDeviceMaxAge was 30 days.
+		const unsigned = browserA.substring(0, browserA.lastIndexOf("."));
+		const identifier = unsigned.split("!")[1]!;
+		await t.db.update({
+			model: "verification",
+			where: [{ field: "identifier", value: identifier }],
+			update: { expiresAt: new Date(Date.now() + 30 * DAY * 1000) },
+		});
+
+		await t.auth.api.disableTwoFactor({
+			body: { password: t.testUser.password },
+			headers: await t.untrustedSession(),
+		});
+		await t.enable();
+
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(Date.now() + 8 * DAY * 1000);
+			expect((await t.signInTrusted(browserA)).trusted).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps the revocation identifier short for long user ids", async () => {
+		const identifiers: string[] = [];
+		const t = await setup({
+			advanced: {
+				database: {
+					generateId: ({ model }) =>
+						model === "user"
+							? `${"u".repeat(300)}${crypto.randomUUID()}`
+							: crypto.randomUUID(),
+				},
+			},
+			databaseHooks: {
+				verification: {
+					create: {
+						async before(verification) {
+							identifiers.push(verification.identifier);
+						},
+					},
+				},
+			},
+		});
+		await t.enable();
+		await t.auth.api.disableTwoFactor({
+			body: { password: t.testUser.password },
+			headers: await t.untrustedSession(),
+		});
+		const marker = identifiers.find((id) =>
+			id.startsWith("trust-device-revoked-"),
+		);
+		expect(marker).toBeDefined();
+		expect(marker!.length).toBeLessThanOrEqual(255);
+	});
+});
