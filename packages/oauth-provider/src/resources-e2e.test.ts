@@ -568,6 +568,9 @@ describe("refresh tokens preserve original resource", () => {
 		expect(refreshError?.error).toBe("invalid_target");
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13682
+	 */
 	it("keeps an unrestricted grant unrestricted across rotations when authorize omits resource", async () => {
 		const resourceA = "https://api.example.com/unrestricted-a";
 		const resourceB = "https://api.example.com/unrestricted-b";
