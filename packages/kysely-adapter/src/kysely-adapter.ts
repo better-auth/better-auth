@@ -143,8 +143,10 @@ export const kyselyAdapter = (
 
 			// node-postgres encodes JS arrays as Postgres array literals, which
 			// `json`/`jsonb` columns reject, so top-level JSON arrays are written
-			// as JSON text. Only written values are encoded: `in` and `not_in`
-			// filters also pass arrays and must keep their list shape.
+			// as JSON text. Casting through `text` keeps Postgres.js from applying
+			// its `json` serializer to that text a second time. Only written values
+			// are encoded: `in` and `not_in` filters also pass arrays and must keep
+			// their list shape.
 			const encodeJSONArrays = (
 				modelKey: string,
 				values: Record<string, unknown>,
@@ -158,7 +160,8 @@ export const kyselyAdapter = (
 					const column = getFieldName({ model: modelKey, field });
 					if (!Array.isArray(values[column])) continue;
 					encoded ??= { ...values };
-					encoded[column] = JSON.stringify(values[column]);
+					encoded[column] =
+						sql`cast(cast(${JSON.stringify(values[column])} as text) as json)`;
 				}
 				return encoded ?? values;
 			};
