@@ -13,6 +13,16 @@ import {
 import { originCheck } from "../middlewares";
 import { sensitiveSessionMiddleware } from "./session";
 
+const RESET_PASSWORD_TOKEN_LENGTH = 24;
+/**
+ * Every reset token is `generateId(RESET_PASSWORD_TOKEN_LENGTH)`. A value of
+ * any other shape cannot be one this server issued, so it is rejected before
+ * it reaches the verification lookup.
+ */
+const RESET_PASSWORD_TOKEN_PATTERN = new RegExp(
+	`^[a-zA-Z0-9]{${RESET_PASSWORD_TOKEN_LENGTH}}$`,
+);
+
 function redirectError(
 	ctx: AuthContext,
 	callbackURL: string | undefined,
@@ -111,7 +121,7 @@ export const requestPasswordReset = createAuthEndpoint(
 			 * We simulate the verification token generation and the database lookup
 			 * to mitigate timing attacks.
 			 */
-			generateId(24);
+			generateId(RESET_PASSWORD_TOKEN_LENGTH);
 			await ctx.context.internalAdapter.findVerificationValue(
 				"dummy-verification-token",
 			);
@@ -128,7 +138,7 @@ export const requestPasswordReset = createAuthEndpoint(
 				defaultExpiresIn,
 			"sec",
 		);
-		const verificationToken = generateId(24);
+		const verificationToken = generateId(RESET_PASSWORD_TOKEN_LENGTH);
 		const verification =
 			await ctx.context.internalAdapter.createVerificationValue({
 				value: user.user.id,
@@ -225,7 +235,7 @@ export const requestPasswordResetCallback = createAuthEndpoint(
 	async (ctx) => {
 		const { token } = ctx.params;
 		const { callbackURL } = ctx.query;
-		if (!token || !callbackURL) {
+		if (!callbackURL || !RESET_PASSWORD_TOKEN_PATTERN.test(token)) {
 			throw ctx.redirect(
 				redirectError(ctx.context, callbackURL, { error: "INVALID_TOKEN" }),
 			);
@@ -291,7 +301,7 @@ export const resetPassword = createAuthEndpoint(
 	},
 	async (ctx) => {
 		const token = ctx.body.token || ctx.query?.token;
-		if (!token) {
+		if (!token || !RESET_PASSWORD_TOKEN_PATTERN.test(token)) {
 			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
 		}
 
