@@ -709,6 +709,56 @@ describe("two factor", async () => {
 	});
 });
 
+/**
+ * `userId` is indexed, not unique. Disable must not leave a second twoFactor
+ * row that would still satisfy a later sign-in challenge.
+ */
+describe("disable two factor deletes every twoFactor row for the user", async () => {
+	const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
+		secret: DEFAULT_SECRET,
+		plugins: [twoFactor()],
+	});
+	const { headers } = await signInWithTestUser();
+
+	it("removes every twoFactor row for the user", async () => {
+		const session = await auth.api.getSession({ headers });
+		const userId = session!.user.id;
+		await auth.api.enableTwoFactor({
+			body: { password: testUser.password },
+			headers,
+		});
+		await db.create({
+			model: "twoFactor",
+			data: {
+				id: crypto.randomUUID(),
+				secret: "stale-secret",
+				backupCodes: "[]",
+				userId,
+				verified: true,
+			},
+			forceAllowId: true,
+		});
+		expect(
+			await db.findMany({
+				model: "twoFactor",
+				where: [{ field: "userId", value: userId }],
+			}),
+		).toHaveLength(2);
+
+		const res = await auth.api.disableTwoFactor({
+			body: { password: testUser.password },
+			headers,
+		});
+		expect(res.status).toBe(true);
+		expect(
+			await db.findMany({
+				model: "twoFactor",
+				where: [{ field: "userId", value: userId }],
+			}),
+		).toEqual([]);
+	});
+});
+
 describe("OTP-only enablement", async () => {
 	const { auth, signInWithTestUser, testUser } = await getTestInstance({
 		secret: DEFAULT_SECRET,

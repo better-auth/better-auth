@@ -465,7 +465,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							twoFactorEnabled: false,
 						},
 					);
-					await ctx.context.adapter.delete({
+					await ctx.context.adapter.deleteMany({
 						model: opts.twoFactorTable,
 						where: [
 							{
