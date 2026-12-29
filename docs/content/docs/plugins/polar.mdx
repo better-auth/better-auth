@@ -1,468 +1,214 @@
 ---
 icon: pluginsPolar
 title: Polar
-description: Better Auth Plugin for Payment and Checkouts using Polar
+description: Add checkouts, subscriptions, and a customer portal to Better Auth with Polar.
 ---
 
-[Polar](https://polar.sh) is a developer first payment infrastructure. Out of the box it provides a lot of developer first integrations for payments, checkouts and more. This plugin helps you integrate Polar with Better Auth to make your auth + payments flow seamless.
+[Polar](https://polar.sh) is a payment platform for selling subscriptions and digital products. The `@polar-sh/better-auth` plugin links Polar customers to your Better Auth users, so you can start a checkout, open the customer portal, and check what a user has paid for from their session.
 
 <Callout>
-  This plugin is maintained by Polar team. For bugs, issues or feature requests,
-  please visit the [Polar GitHub
-  repo](https://github.com/polarsource/polar-adapters).
+  This plugin is maintained by the Polar team. For the full reference, see the [Polar documentation](https://polar.sh/docs/integrate/sdk/adapters/better-auth). For bugs, issues or feature requests, please visit the [Polar GitHub repo](https://github.com/polarsource/polar).
 </Callout>
-
-## Features
-
-* Checkout Integration
-* Customer Portal
-* Automatic Customer creation on signup
-* Event Ingestion & Customer Meters for flexible Usage Based Billing
-* Handle Polar Webhooks securely with signature verification
-* Reference System to associate purchases with organizations
 
 ## Installation
 
-```bash
-pnpm add better-auth @polar-sh/better-auth @polar-sh/sdk
-```
+The plugin requires Better Auth 1.7 or later and Node.js 24 or later.
 
-## Preparation
+<Steps>
+  <Step>
+    ### Install the plugin
 
-Go to your Polar Organization Settings, and create an Organization Access Token. Add it to your environment.
+    ```package-install
+    @polar-sh/better-auth @polar-sh/sdk zod
+    ```
+  </Step>
 
-```bash
-# .env
-POLAR_ACCESS_TOKEN=...
-```
+  <Step>
+    ### Add environment variables
 
-### Configuring BetterAuth Server
+    In your Polar organization settings, create an [organization access token](https://polar.sh/docs/integrate/oat). You also need the ID of the product you want to sell. The webhook secret comes from the [last step](#set-up-webhooks).
 
-The Polar plugin comes with a handful additional plugins which adds functionality to your stack.
+    ```txt title=".env"
+    POLAR_ACCESS_TOKEN=your_access_token
+    POLAR_WEBHOOK_SECRET=your_webhook_secret
+    POLAR_PRO_PRODUCT_ID=your_product_id
+    ```
+  </Step>
 
-* Checkout - Enables a seamless checkout integration
-* Portal - Makes it possible for your customers to manage their orders, subscriptions & granted benefits
-* Usage - Simple extension for listing customer meters & ingesting events for Usage Based Billing
-* Webhooks - Listen for relevant Polar webhooks
+  <Step>
+    ### Add the plugin to your auth config
 
-```typescript
-import { betterAuth } from "better-auth";
-import { polar, checkout, portal, usage, webhooks } from "@polar-sh/better-auth";
-import { Polar } from "@polar-sh/sdk";
+    Pass a Polar client and the features you want to `polar`. Each feature is its own plugin in `use`.
 
-const polarClient = new Polar({
-    accessToken: process.env.POLAR_ACCESS_TOKEN,
-    // Use 'sandbox' if you're using the Polar Sandbox environment
-    // Remember that access tokens, products, etc. are completely separated between environments.
-    // Access tokens obtained in Production are for instance not usable in the Sandbox environment.
-    server: 'sandbox'
-});
+    ```ts title="auth.ts"
+    import { betterAuth } from "better-auth";
+    import { checkout, polar, portal, webhooks } from "@polar-sh/better-auth";
+    import { createPolarCore } from "@polar-sh/sdk/2026-10";
 
-const auth = betterAuth({
-    // ... Better Auth config
-    plugins: [
-        polar({
-            client: polarClient,
-            createCustomerOnSignUp: true,
-            use: [
-                checkout({
-                    products: [
-                        {
-                            productId: "123-456-789", // ID of Product from Polar Dashboard
-                            slug: "pro" // Custom slug for easy reference in Checkout URL, e.g. /checkout/pro
-                        }
-                    ],
-                    successUrl: "/success?checkout_id={CHECKOUT_ID}",
-                    authenticatedUsersOnly: true
-                }),
-                portal(),
-                usage(),
-                webhooks({
-                    secret: process.env.POLAR_WEBHOOK_SECRET,
-                    onCustomerStateChanged: (payload) => // Triggered when anything regarding a customer changes
-                    onOrderPaid: (payload) => // Triggered when an order was paid (purchase, subscription renewal, etc.)
-                    ...  // Over 25 granular webhook handlers
-                    onPayload: (payload) => // Catch-all for all events
-                })
-            ],
-        })
-    ]
-});
-```
+    const polarClient = createPolarCore({
+        accessToken: process.env.POLAR_ACCESS_TOKEN!,
+        environment: "sandbox", // Use "production" when you go live
+    });
 
-### Configuring BetterAuth Client
+    export const auth = betterAuth({
+        // ... your existing config
+        plugins: [
+            polar({
+                client: polarClient,
+                createCustomerOnSignUp: true,
+                use: [
+                    checkout({
+                        products: [
+                            {
+                                productId: process.env.POLAR_PRO_PRODUCT_ID!,
+                                slug: "pro",
+                            },
+                        ],
+                        successUrl: "/success?checkout_id={CHECKOUT_ID}",
+                        authenticatedUsersOnly: true,
+                    }),
+                    portal(),
+                    webhooks({
+                        secret: process.env.POLAR_WEBHOOK_SECRET!,
+                    }),
+                ],
+            }),
+        ],
+    });
+    ```
 
-You will be using the BetterAuth Client to interact with the Polar functionalities.
+    With `createCustomerOnSignUp`, every new user gets a Polar customer whose external ID is the user's ID.
 
-```typescript
-import { createAuthClient } from "better-auth/react";
-import { polarClient } from "@polar-sh/better-auth/client";
+    <Callout type="warn">
+      The [Polar sandbox](https://polar.sh/docs/integrate/sandbox) is separate from production. Access tokens, products, and webhook secrets from one don't work in the other.
+    </Callout>
+  </Step>
 
-// This is all that is needed
-// All Polar plugins, etc. should be attached to the server-side BetterAuth config
-export const authClient = createAuthClient({
-  plugins: [polarClient()],
-});
-```
+  <Step>
+    ### Add the client plugin
 
-## Configuration Options
+    ```ts title="auth-client.ts"
+    import { createAuthClient } from "better-auth/react";
+    import { polarClient } from "@polar-sh/better-auth/client";
 
-```typescript
-import { betterAuth } from "better-auth";
-import {
-  polar,
-  checkout,
-  portal,
-  usage,
-  webhooks,
-} from "@polar-sh/better-auth";
-import { Polar } from "@polar-sh/sdk";
+    export const authClient = createAuthClient({
+        plugins: [polarClient()],
+    });
+    ```
+  </Step>
 
-const polarClient = new Polar({
-  accessToken: process.env.POLAR_ACCESS_TOKEN,
-  // Use 'sandbox' if you're using the Polar Sandbox environment
-  // Remember that access tokens, products, etc. are completely separated between environments.
-  // Access tokens obtained in Production are for instance not usable in the Sandbox environment.
-  server: "sandbox",
-});
+  <Step>
+    ### Set up webhooks
 
-const auth = betterAuth({
-  // ... Better Auth config
-  plugins: [
-    polar({
-      client: polarClient,
-      createCustomerOnSignUp: true,
-      getCustomerCreateParams: ({ user }, request) => ({
-        metadata: {
-          myCustomProperty: 123,
-        },
-      }),
-      use: [
-        // This is where you add Polar plugins
-      ],
-    }),
-  ],
-});
-```
+    In your Polar organization settings, [create a webhook endpoint](https://polar.sh/docs/integrate/webhooks/endpoints) that points to:
 
-### Required Options
+    ```txt
+    https://your-domain.com/api/auth/polar/webhooks
+    ```
 
-* `client`: Polar SDK client instance
+    `/api/auth` is the default path for the auth server. Select the events you want to handle, then copy the signing secret into `POLAR_WEBHOOK_SECRET`.
+  </Step>
+</Steps>
 
-### Optional Options
+## Usage
 
-* `createCustomerOnSignUp`: Automatically create a Polar customer when a user signs up
-* `getCustomerCreateParams`: Custom function to provide additional customer creation metadata
+### Create a checkout
 
-### Customers
+Pass the slug of a product from your config. The user is redirected to Polar to pay, then back to your `successUrl`.
 
-When `createCustomerOnSignUp` is enabled, a new Polar Customer is automatically created when a new User is added in the Better-Auth Database.
-
-All new customers are created with an associated `externalId`, which is the ID of your User in the Database. This allows us to skip any Polar to User mapping in your Database.
-
-## Checkout Plugin
-
-To support checkouts in your app, simply pass the Checkout plugin to the use-property.
-
-```typescript
-import { polar, checkout } from "@polar-sh/better-auth";
-
-const auth = betterAuth({
-    // ... Better Auth config
-    plugins: [
-        polar({
-            ...
-            use: [
-                checkout({
-                    // Optional field - will make it possible to pass a slug to checkout instead of Product ID
-                    products: [ { productId: "123-456-789", slug: "pro" } ],
-                    // Relative URL to return to when checkout is successfully completed
-                    successUrl: "/success?checkout_id={CHECKOUT_ID}",
-                    // Whether you want to allow unauthenticated checkout sessions or not
-                    authenticatedUsersOnly: true
-                })
-            ],
-        })
-    ]
-});
-```
-
-When checkouts are enabled, you're able to initialize Checkout Sessions using the checkout-method on the BetterAuth Client. This will redirect the user to the Product Checkout.
-
-```typescript
+```ts
 await authClient.checkout({
-  // Any Polar Product ID can be passed here
-  products: ["e651f46d-ac20-4f26-b769-ad088b123df2"],
-  // Or, if you setup "products" in the Checkout Config, you can pass the slug
-  slug: "pro",
+    slug: "pro",
 });
 ```
 
-Checkouts will automatically carry the authenticated User as the customer to the checkout. Email-address will be "locked-in".
+To sell a product that isn't in your config, pass its ID in `products` instead of a slug.
 
-If `authenticatedUsersOnly` is `false` - then it will be possible to trigger checkout sessions without any associated customer.
+### Open the customer portal
 
-### Organization Support
+In the portal, customers can manage their subscriptions and see their orders.
 
-This plugin supports the Organization plugin. If you pass the organization ID to the Checkout referenceId, you will be able to keep track of purchases made from organization members.
-
-```typescript
-const organizationId = (await authClient.organization.list())?.data?.[0]?.id;
-
-await authClient.checkout({
-    // Any Polar Product ID can be passed here
-    products: ["e651f46d-ac20-4f26-b769-ad088b123df2"],
-    // Or, if you setup "products" in the Checkout Config, you can pass the slug
-    slug: 'pro',
-    // Reference ID will be saved as `referenceId` in the metadata of the checkout, order & subscription object
-    referenceId: organizationId
-});
-```
-
-## Portal Plugin
-
-A plugin which enables customer management of their purchases, orders and subscriptions.
-
-```typescript
-import { polar, checkout, portal } from "@polar-sh/better-auth";
-
-const auth = betterAuth({
-    // ... Better Auth config
-    plugins: [
-        polar({
-            ...
-            use: [
-                checkout(...),
-                portal()
-            ],
-        })
-    ]
-});
-```
-
-The portal-plugin gives the BetterAuth Client a set of customer management methods, scoped under `authClient.customer`.
-
-### Customer Portal Management
-
-The following method will redirect the user to the Polar Customer Portal, where they can see orders, purchases, subscriptions, benefits, etc.
-
-```typescript
+```ts
 await authClient.customer.portal();
 ```
 
-### Customer State
+### Check access
 
-The portal plugin also adds a convenient state-method for retrieving the general Customer State.
+Check for an active subscription on the server before you give access to a paid feature. `auth.api.state` returns the signed-in user's Polar customer, including active subscriptions, granted benefits, and usage meters.
 
-```typescript
-const { data: customerState } = await authClient.customer.state();
+```ts
+const state = await auth.api.state({
+    headers: request.headers,
+});
+
+const hasPro = state.active_subscriptions.some(
+    (subscription) => subscription.product_id === process.env.POLAR_PRO_PRODUCT_ID,
+);
 ```
 
-The customer state object contains:
+The call throws an `APIError` if there is no session or the user has no Polar customer. Users who signed up before you enabled `createCustomerOnSignUp` might not have one.
 
-* All the data about the customer.
-* The list of their active subscriptions
-  * Note: This does not include subscriptions done by a parent organization. See the subscription list-method below for more information.
-* The list of their granted benefits.
-* The list of their active meters, with their current balance.
+To show the same data in your UI, call `authClient.customer.state()`.
 
-Thus, with that single object, you have all the required information to check if you should provision access to your service or not.
+### Bill an organization
 
-[You can learn more about the Polar Customer State in the Polar Docs](https://docs.polar.sh/integrate/customer-state).
+With the [organization plugin](/docs/plugins/organization), a member can buy a subscription for their whole organization. Pass the organization's ID as `reference_id` when you create the checkout:
 
-### Benefits, Orders & Subscriptions
-
-The portal plugin adds 3 convenient methods for listing benefits, orders & subscriptions relevant to the authenticated user/customer.
-
-[All of these methods use the Polar CustomerPortal APIs](https://docs.polar.sh/api-reference/customer-portal)
-
-#### Benefits
-
-This method only lists granted benefits for the authenticated user/customer.
-
-```typescript
-const { data: benefits } = await authClient.customer.benefits.list({
-  query: {
-    page: 1,
-    limit: 10,
-  },
+```ts
+await authClient.checkout({
+    slug: "pro",
+    reference_id: "org_123456",
 });
 ```
 
-#### Orders
+The subscription belongs to the member who paid, so it doesn't appear in the state of other members. To check access for any member, list the subscriptions of their active organization:
 
-This method lists orders like purchases and subscription renewals for the authenticated user/customer.
-
-```typescript
-const { data: orders } = await authClient.customer.orders.list({
-  query: {
-    page: 1,
-    limit: 10,
-    productBillingType: "one_time", // or 'recurring'
-  },
+```ts
+const session = await auth.api.getSession({
+    headers: request.headers,
 });
-```
+const organizationId = session?.session.activeOrganizationId;
+if (!organizationId) return false;
 
-#### Subscriptions
-
-This method lists the subscriptions associated with authenticated user/customer.
-
-```typescript
-const { data: subscriptions } = await authClient.customer.subscriptions.list({
-  query: {
-    page: 1,
-    limit: 10,
-    active: true,
-  },
-});
-```
-
-**Important** - Organization Support
-
-This will **not** return subscriptions made by a parent organization to the authenticated user.
-
-However, you can pass a `referenceId` to this method. This will return all subscriptions associated with that referenceId instead of subscriptions associated with the user.
-
-So in order to figure out if a user should have access, pass the user's organization ID to see if there is an active subscription for that organization.
-
-```typescript
-const organizationId = (await authClient.organization.list())?.data?.[0]?.id;
-
-const { data: subscriptions } = await authClient.customer.orders.list({
+const subscriptions = await auth.api.subscriptions({
+    headers: request.headers,
     query: {
-	    page: 1,
-		limit: 10,
-		active: true,
-        referenceId: organizationId
+        reference_id: organizationId,
+        active: true,
     },
 });
 
-const userShouldHaveAccess = subscriptions.some(
-    sub => // Your logic to check subscription product or whatever.
-)
+return subscriptions.items.some(
+    (subscription) => subscription.product_id === process.env.POLAR_PRO_PRODUCT_ID,
+);
 ```
 
-## Usage Plugin
+### Handle webhooks
 
-A simple plugin for Usage Based Billing.
+Add handlers to the `webhooks` plugin to run your own code when something changes in Polar. The plugin verifies the signature before it calls a handler.
 
-```typescript
-import { polar, checkout, portal, usage } from "@polar-sh/better-auth";
-
-const auth = betterAuth({
-    // ... Better Auth config
-    plugins: [
-        polar({
-            ...
-            use: [
-                checkout(...),
-                portal(),
-                usage()
-            ],
-        })
-    ]
-});
+```ts title="auth.ts"
+webhooks({
+    secret: process.env.POLAR_WEBHOOK_SECRET!,
+    onOrderPaid: async ({ data }) => {
+        // Runs for purchases and subscription renewals
+        console.log(`Order ${data.id} was paid`);
+    },
+    onCustomerStateChanged: async ({ data }) => {
+        // Runs when a customer's subscriptions or benefits change
+        console.log(`User ${data.external_id} changed`);
+    },
+})
 ```
 
-### Event Ingestion
+If a handler throws, the request fails and Polar sends the event again, so make sure your handlers can safely run more than once.
 
-Polar's Usage Based Billing builds entirely on event ingestion. Ingest events from your application, create Meters to represent that usage, and add metered prices to Products to charge for it.
+## Resources
 
-[Learn more about Usage Based Billing in the Polar Docs.](https://docs.polar.sh/features/usage-based-billing/introduction)
-
-```typescript
-const { data: ingested } = await authClient.usage.ingest({
-  event: "file-uploads",
-  metadata: {
-    uploadedFiles: 12,
-  },
-});
-```
-
-The authenticated user is automatically associated with the ingested event.
-
-### Customer Meters
-
-A simple method for listing the authenticated user's Usage Meters, or as we call them, Customer Meters.
-
-Customer Meter's contains all information about their consumption on your defined meters.
-
-* Customer Information
-* Meter Information
-* Customer Meter Information
-  * Consumed Units
-  * Credited Units
-  * Balance
-
-```typescript
-const { data: customerMeters } = await authClient.usage.meters.list({
-  query: {
-    page: 1,
-    limit: 10,
-  },
-});
-```
-
-## Webhooks Plugin
-
-The Webhooks plugin can be used to capture incoming events from your Polar organization.
-
-```typescript
-import { polar, webhooks } from "@polar-sh/better-auth";
-
-const auth = betterAuth({
-    // ... Better Auth config
-    plugins: [
-        polar({
-            ...
-            use: [
-                webhooks({
-                    secret: process.env.POLAR_WEBHOOK_SECRET,
-                    onCustomerStateChanged: (payload) => // Triggered when anything regarding a customer changes
-                    onOrderPaid: (payload) => // Triggered when an order was paid (purchase, subscription renewal, etc.)
-                    ...  // Over 25 granular webhook handlers
-                    onPayload: (payload) => // Catch-all for all events
-                })
-            ],
-        })
-    ]
-});
-```
-
-Configure a Webhook endpoint in your Polar Organization Settings page. Webhook endpoint is configured at /polar/webhooks.
-
-Add the secret to your environment.
-
-```bash
-# .env
-POLAR_WEBHOOK_SECRET=...
-```
-
-The plugin supports handlers for all Polar webhook events:
-
-* `onPayload` - Catch-all handler for any incoming Webhook event
-* `onCheckoutCreated` - Triggered when a checkout is created
-* `onCheckoutUpdated` - Triggered when a checkout is updated
-* `onOrderCreated` - Triggered when an order is created
-* `onOrderPaid` - Triggered when an order is paid
-* `onOrderRefunded` - Triggered when an order is refunded
-* `onRefundCreated` - Triggered when a refund is created
-* `onRefundUpdated` - Triggered when a refund is updated
-* `onSubscriptionCreated` - Triggered when a subscription is created
-* `onSubscriptionUpdated` - Triggered when a subscription is updated
-* `onSubscriptionActive` - Triggered when a subscription becomes active
-* `onSubscriptionCanceled` - Triggered when a subscription is canceled
-* `onSubscriptionRevoked` - Triggered when a subscription is revoked
-* `onSubscriptionUncanceled` - Triggered when a subscription cancellation is reversed
-* `onProductCreated` - Triggered when a product is created
-* `onProductUpdated` - Triggered when a product is updated
-* `onOrganizationUpdated` - Triggered when an organization is updated
-* `onBenefitCreated` - Triggered when a benefit is created
-* `onBenefitUpdated` - Triggered when a benefit is updated
-* `onBenefitGrantCreated` - Triggered when a benefit grant is created
-* `onBenefitGrantUpdated` - Triggered when a benefit grant is updated
-* `onBenefitGrantRevoked` - Triggered when a benefit grant is revoked
-* `onCustomerCreated` - Triggered when a customer is created
-* `onCustomerUpdated` - Triggered when a customer is updated
-* `onCustomerDeleted` - Triggered when a customer is deleted
-* `onCustomerStateChanged` - Triggered when a customer is created
+* [Plugin options](https://polar.sh/docs/integrate/sdk/adapters/better-auth#polar-plugin-configuration-options)
+* [Checkout options and embedded checkout](https://polar.sh/docs/integrate/sdk/adapters/better-auth#checkout-plugin)
+* [Webhook events](https://polar.sh/docs/integrate/sdk/adapters/better-auth#webhooks-plugin)
+* [Orders, benefits, and usage meters](https://polar.sh/docs/integrate/sdk/adapters/better-auth#portal-plugin)
+* [Usage-based billing](https://polar.sh/docs/integrate/sdk/adapters/better-auth#usage-based-billing)
+* [Organization billing and access rules](https://polar.sh/docs/integrate/sdk/adapters/better-auth#organization-billing)
+* [Plugin source](https://github.com/polarsource/polar/tree/main/clients/adapters/better-auth)
