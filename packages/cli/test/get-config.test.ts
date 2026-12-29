@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
-import { getConfig } from "../src/utils/get-config";
+import { findProjectFrame, getConfig } from "../src/utils/get-config";
 
 interface TmpDirFixture {
 	tmpdir: string;
@@ -24,6 +24,26 @@ export const tmpdirTest = test.extend<TmpDirFixture>({
 });
 
 let tmpDir = ".";
+
+describe("findProjectFrame", () => {
+	it.each([
+		["C:\\app", "C:/app/src/auth.ts"],
+		["c:\\app", "C:/app/src/auth.ts"],
+		["c:\\app", "c:\\app\\src\\auth.ts"],
+	])(
+		"finds the config line on Windows when cwd is %s and the frame is %s",
+		(cwd, file) => {
+			const error = new Error("DATABASE_URL is not set");
+			error.stack = [
+				"Error: DATABASE_URL is not set",
+				"    at connect (C:/app/node_modules/pg/index.js:1:1)",
+				`    at ${file}:3:9`,
+			].join("\n");
+
+			expect(findProjectFrame(error, cwd)).toBe("at src/auth.ts:3:9");
+		},
+	);
+});
 
 describe("getConfig", async () => {
 	beforeEach(async () => {
