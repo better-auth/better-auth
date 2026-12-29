@@ -1,7 +1,6 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { getSessionFromCtx } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
@@ -11,9 +10,10 @@ import {
 	setApiKey,
 } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
+import { assertOwnerPermissionsSupported } from "../owner-authorization";
 import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
-import { getDate } from "../utils";
+import { getDate, parseApiKeyPermissions } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, resolveConfiguration } from ".";
 
@@ -96,9 +96,10 @@ const updateApiKeyBodySchema = z.object({
 		})
 		.optional(),
 	permissions: z
-		.record(z.string(), z.array(z.string()))
+		.union([z.literal("owner"), z.record(z.string(), z.array(z.string()))])
 		.meta({
-			description: "Update the permissions on the API Key. server-only.",
+			description:
+				'Update the permissions on the API Key, or "owner" to follow the owning user\'s current permissions. server-only.',
 		})
 		.optional()
 		.nullable(),
@@ -429,6 +430,9 @@ export function updateApiKey({
 			}
 
 			if (permissions !== undefined) {
+				if (permissions === "owner") {
+					assertOwnerPermissionsSupported(ctx, opts);
+				}
 				//@ts-expect-error - we need this to be a string to save into DB.
 				newValues.permissions = JSON.stringify(permissions);
 			}
@@ -495,11 +499,7 @@ export function updateApiKey({
 			return ctx.json({
 				...returningApiKey,
 				metadata: migratedMetadata,
-				permissions: returningApiKey.permissions
-					? safeJSONParse<{
-							[key: string]: string[];
-						}>(returningApiKey.permissions)
-					: null,
+				permissions: parseApiKeyPermissions(returningApiKey.permissions),
 			});
 		},
 	);

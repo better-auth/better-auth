@@ -245,7 +245,7 @@ export const auth = betterAuth({
 });
 ```
 
-`permissions` <span className="opacity-70">`{ defaultPermissions?: Statements | ((referenceId: string, ctx: GenericEndpointContext) => Statements | Promise<Statements>) }`</span>
+`permissions` <span className="opacity-70">`{ defaultPermissions?: Statements | ((referenceId: string, ctx: GenericEndpointContext) => Statements | Promise<Statements>); resolveOwnerPermissions?: (options: { userId: string; permissions: Record<string, string[]>; ctx: GenericEndpointContext }) => boolean | Statements | null | undefined | Promise<boolean | Statements | null | undefined> }`</span>
 
 Permissions for the API key.
 
@@ -256,6 +256,10 @@ Read more about permissions [below](#permissions).
     `defaultPermissions` <span className="opacity-70">`Statements | ((referenceId: string, ctx: GenericEndpointContext) => Statements | Promise<Statements>)`</span>
 
     The default permissions for the API key. The `referenceId` is either the user ID or organization ID depending on the `references` setting.
+
+    `resolveOwnerPermissions` <span className="opacity-70">`(options: { userId: string; permissions: Record<string, string[]>; ctx: GenericEndpointContext }) => boolean | Statements | null | undefined | Promise<boolean | Statements | null | undefined>`</span>
+
+    Optional handler to resolve or authorize current permissions for user-owned keys created with `permissions: "owner"`. When omitted, the `admin` plugin's access control configuration is used automatically if installed.
   </Accordion>
 </Accordions>
 
@@ -361,6 +365,28 @@ if (result.valid) {
   // API key is invalid or doesn't have the required permissions
 }
 ```
+
+### Following the Owner's Current Permissions
+
+By default, API keys use fixed scopes evaluated at creation time. To issue a personal (user-owned) API key whose permission checks dynamically follow its owner's current application permissions without enabling sessions for API keys, pass `permissions: "owner"` on the server:
+
+```ts title="create-owner-api-key.ts"
+import { auth } from "@/lib/auth"
+
+const apiKey = await auth.api.createApiKey({
+  body: {
+    name: "CLI Key",
+    userId: user.id,
+    permissions: "owner",
+  },
+});
+```
+
+When `verifyApiKey` checks `permissions` on a key with `permissions: "owner"`, it resolves the owner's current permissions using the `admin` plugin's access control configuration (or your custom `permissions.resolveOwnerPermissions` handler). Keys whose owner is deleted or banned, or keys that are disabled or expired, are rejected.
+
+<Callout>
+  `permissions: "owner"` is server-only and supported only for user-owned API keys (not organization-owned keys). Omitting `permissions` keeps fixed scopes as the default.
+</Callout>
 
 ### Updating API Key Permissions
 

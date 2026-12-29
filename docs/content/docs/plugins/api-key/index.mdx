@@ -153,10 +153,10 @@ You can view the [API Key plugin options](/docs/plugins/api-key/reference#api-ke
        */
       rateLimitEnabled?: boolean = true
       /**
-       * Permissions of the Api Key.
+       * Permissions of the Api Key, or "owner" to follow the owning user's current permissions.
        * @serverOnly
        */
-      permissions?: Record<string, string[]>
+      permissions?: Record<string, string[]> | "owner"
   }
   ```
 </APIMethod>
@@ -303,10 +303,10 @@ type Result = Omit<ApiKey, "key">;
        */
       rateLimitMax?: number = 100
       /**
-       * Update the permissions on the API Key. server-only.
+       * Update the permissions on the API Key, or "owner" to follow the owning user's current permissions. Pass null to clear the key's permissions. server-only.
        * @serverOnly
        */
-      permissions?: Record<string, string[]>
+      permissions?: Record<string, string[]> | "owner" | null
   }
   ```
 </APIMethod>
