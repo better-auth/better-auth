@@ -8,7 +8,6 @@ import { createAdmin } from "./commands/create-admin";
 import { generate } from "./commands/generate";
 import { info } from "./commands/info";
 import { init } from "./commands/init";
-import { login, logout } from "./commands/login";
 import { mcp } from "./commands/mcp";
 import { migrate } from "./commands/migrate";
 import { generateSecret } from "./commands/secret";
@@ -33,8 +32,6 @@ async function main() {
 		.addCommand(generate)
 		.addCommand(generateSecret)
 		.addCommand(info)
-		.addCommand(login)
-		.addCommand(logout)
 		.addCommand(mcp)
 		.addCommand(upgrade)
 		.version(cliVersion)

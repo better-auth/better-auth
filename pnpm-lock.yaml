@@ -1464,9 +1464,6 @@ importers:
       '@better-auth/utils':
         specifier: 'catalog:'
         version: 0.5.3
-      '@clack/prompts':
-        specifier: ^1.6.0
-        version: 1.8.1
       '@mrleebo/prisma-ast':
         specifier: ^0.16.0
         version: 0.16.0
