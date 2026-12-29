@@ -2,12 +2,17 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import { isAPIError } from "better-auth/api";
 import {
+	createDpopReplayStore,
+	getConfirmationJkt,
 	getJwks,
+	isDpopProofError,
 	stripAccessTokenAuthorizationScheme,
+	verifyDpopProof,
 } from "better-auth/oauth2";
 import { APIError } from "better-call";
 import type { JWTPayload } from "jose";
 import { createLocalJWKSet, errors as joseErrors, jwtVerify } from "jose";
+import { getDpopProofJwt, getEndpointUrl } from "./dpop";
 import { isAudienceClaimAllowed } from "./resources";
 import { decodeRefreshTokenForLookup, invalidateRefreshFamily } from "./token";
 import type {
@@ -36,6 +41,43 @@ import {
  * - APIError: Continue catches (returnable to client)
  * - Error: Should immediately stop catches (internal error)
  */
+
+/**
+ * Verifies the request's DPoP proof against a token's bound key (`cnf.jkt`)
+ * for `/oauth2/revoke`.
+ */
+async function verifyRevocationDpopProof(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	expectedJkt: string,
+): Promise<void> {
+	const dpopProofJwt = getDpopProofJwt(ctx);
+	if (!dpopProofJwt) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_dpop_proof",
+			error_description: "DPoP proof header is required",
+		});
+	}
+	try {
+		await verifyDpopProof({
+			proofJwt: dpopProofJwt,
+			method: "POST",
+			url: getEndpointUrl(ctx, ctx.path ?? "/oauth2/revoke"),
+			expectedJkt,
+			proofMaxAgeSeconds: opts.dpop?.proofMaxAgeSeconds,
+			signingAlgorithms: opts.dpop?.signingAlgorithms,
+			replayStore: createDpopReplayStore(ctx.context),
+		});
+	} catch (error) {
+		if (isDpopProofError(error)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_dpop_proof",
+				error_description: error.message,
+			});
+		}
+		throw error;
+	}
+}
 
 /**
  * Revokes a JWT access token against the configured JWKs.
@@ -169,6 +211,11 @@ async function revokeOpaqueAccessToken(
 		return null;
 	}
 
+	const expectedJkt = getConfirmationJkt(accessToken.confirmation);
+	if (expectedJkt && opts.dpop?.requireProofForRevocation) {
+		await verifyRevocationDpopProof(ctx, opts, expectedJkt);
+	}
+
 	accessToken.id
 		? await ctx.context.adapter.delete({
 				model: "oauthAccessToken",
@@ -210,6 +257,10 @@ async function revokeRefreshToken(
 		// Only the owner can replay a token. A token from another client must not
 		// delete the presenting client's own grants.
 		if (refreshToken.clientId === clientId) {
+			const expectedJkt = getConfirmationJkt(refreshToken.confirmation);
+			if (expectedJkt) {
+				await verifyRevocationDpopProof(ctx, opts, expectedJkt);
+			}
 			await invalidateRefreshFamily(ctx, clientId, refreshToken.userId);
 		}
 		throw new APIError("BAD_REQUEST", {
@@ -219,6 +270,13 @@ async function revokeRefreshToken(
 	}
 	if (!refreshToken.clientId || refreshToken.clientId !== clientId) {
 		return null;
+	}
+
+	const expectedJkt = getConfirmationJkt(refreshToken.confirmation);
+	let dpopVerified = false;
+	if (expectedJkt && opts.dpop?.requireProofForRevocation) {
+		await verifyRevocationDpopProof(ctx, opts, expectedJkt);
+		dpopVerified = true;
 	}
 
 	const iat = Math.floor(Date.now() / 1000);
@@ -244,6 +302,9 @@ async function revokeRefreshToken(
 		},
 	});
 	if (!won) {
+		if (expectedJkt && !dpopVerified) {
+			await verifyRevocationDpopProof(ctx, opts, expectedJkt);
+		}
 		await invalidateRefreshFamily(ctx, clientId, refreshToken.userId);
 		throw new APIError("BAD_REQUEST", {
 			error_description: "refresh token revoked",
@@ -286,6 +347,9 @@ async function revokeAccessToken(
 		return await revokeOpaqueAccessToken(ctx, opts, token, clientId);
 	} catch (err) {
 		if (isAPIError(err)) {
+			if (err.body?.error === "invalid_dpop_proof") {
+				throw err;
+			}
 			// nothing
 		} else if (err instanceof Error) {
 			throw err;
@@ -371,7 +435,8 @@ export async function revokeEndpoint(
 				if (isAPIError(error)) {
 					if (
 						token_type_hint === "access_token" ||
-						error.body?.error === "unsupported_token_type"
+						error.body?.error === "unsupported_token_type" ||
+						error.body?.error === "invalid_dpop_proof"
 					) {
 						throw error;
 					} // else continue
@@ -394,7 +459,10 @@ export async function revokeEndpoint(
 				);
 			} catch (error) {
 				if (isAPIError(error)) {
-					if (token_type_hint === "refresh_token") {
+					if (
+						token_type_hint === "refresh_token" ||
+						error.body?.error === "invalid_dpop_proof"
+					) {
 						throw error;
 					} // else continue
 				} else if (error instanceof Error) {
@@ -411,9 +479,13 @@ export async function revokeEndpoint(
 		});
 	} catch (error) {
 		if (isAPIError(error)) {
-			// RFC 7009 §2.2.1: an explicit protocol error (unsupported_token_type)
-			// must surface; an unknown or already-invalid token still succeeds.
-			if (error.body?.error === "unsupported_token_type") {
+			// RFC 7009 §2.2.1: explicit protocol errors (`unsupported_token_type`,
+			// `invalid_dpop_proof`) must surface; an unknown or already-invalid
+			// token still succeeds.
+			if (
+				error.body?.error === "unsupported_token_type" ||
+				error.body?.error === "invalid_dpop_proof"
+			) {
 				throw error;
 			}
 			if (error.name === "BAD_REQUEST") {
