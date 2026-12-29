@@ -73,5 +73,5 @@ export async function runWithEndpointContext<T>(
 	fn: () => T,
 ): Promise<T> {
 	const storage = await getOrCreateEndpointContextStorage();
-	return storage.run(authEndpointContext, fn);
+	return (await storage.run(authEndpointContext, fn)) as T;
 }

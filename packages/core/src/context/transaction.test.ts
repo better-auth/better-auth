@@ -671,4 +671,31 @@ describe("runWithTransaction", () => {
 		).length;
 		expect(transactionAdapterCount).toBe(harnesses.length);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10658
+	 */
+	it("awaits nested transaction callbacks directly so rejections preserve async stack frames", async () => {
+		const transactionAdapter = {} as DBTransactionAdapter;
+		const adapter = {
+			transaction: async <R>(
+				callback: (trx: DBTransactionAdapter) => Promise<R>,
+			) => await callback(transactionAdapter),
+		} as DBAdapter;
+
+		let caught: Error | undefined;
+		try {
+			await runWithTransaction(adapter, async () => {
+				return await runWithTransaction(adapter, async () => {
+					await Promise.resolve();
+					throw new Error("nested-tx-boom");
+				});
+			});
+		} catch (error) {
+			caught = error as Error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught?.message).toBe("nested-tx-boom");
+		expect(caught?.stack).toContain("runWithTransaction");
+	});
 });

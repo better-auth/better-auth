@@ -1581,3 +1581,50 @@ describe("Access-Control-Expose-Headers on APIError", async () => {
 		);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10658
+ */
+describe("async rejection propagation (#10658)", async () => {
+	const endpoints = {
+		failAsync: createAuthEndpoint(
+			"/fail-async",
+			{ method: "GET" },
+			async () => {
+				await Promise.resolve();
+				throw new Error("unexpected-handler-failure");
+			},
+		),
+	};
+	const authContext = init({});
+	const authEndpoints = toAuthEndpoints(endpoints, authContext);
+
+	it("preserves async dispatch frames when starting a new request state", async () => {
+		let caught: Error | undefined;
+		try {
+			await authEndpoints.failAsync();
+		} catch (error) {
+			caught = error as Error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught?.message).toBe("unexpected-handler-failure");
+		expect(caught?.stack).toContain("runWithRequestState");
+		expect(caught?.stack).toContain("runWithEndpointContext");
+	});
+
+	it("preserves async dispatch frames when reusing an active request state", async () => {
+		const { runWithRequestState } = await import("@better-auth/core/context");
+		let caught: Error | undefined;
+		try {
+			await runWithRequestState(new WeakMap(), async () => {
+				return await authEndpoints.failAsync();
+			});
+		} catch (error) {
+			caught = error as Error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught?.message).toBe("unexpected-handler-failure");
+		expect(caught?.stack).toContain("runWithEndpointContext");
+		expect(caught?.stack).toMatch(/\bat (?:async )?run\b/);
+	});
+});

@@ -97,7 +97,7 @@ export function toAuthEndpoints<const E extends Record<string, Endpoint>>(
 					? await resolveDynamicContext(rawContext, context)
 					: rawContext;
 
-				return dispatchAuthEndpoint(endpoint, {
+				return await dispatchAuthEndpoint(endpoint, {
 					...context,
 					context: authContext,
 					operationId,
@@ -106,10 +106,10 @@ export function toAuthEndpoints<const E extends Record<string, Endpoint>>(
 			};
 
 			if (await hasRequestState()) {
-				return run();
+				return await run();
 			}
 			const store: RequestStateWeakMap = new WeakMap();
-			return runWithRequestState(store, run);
+			return await runWithRequestState(store, run);
 		};
 		api[key].path = endpoint.path;
 		api[key].options = endpoint.options;

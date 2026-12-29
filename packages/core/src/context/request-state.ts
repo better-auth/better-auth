@@ -42,7 +42,7 @@ export async function runWithRequestState<T>(
 	fn: () => T,
 ): Promise<T> {
 	const als = await ensureAsyncStorage();
-	return als.run(store, fn);
+	return (await als.run(store, fn)) as T;
 }
 
 export interface RequestState<T> {

@@ -78,42 +78,37 @@ export const runWithAdapter = async <
 	adapter: DBAdapter<Options>,
 	fn: () => R,
 ): Promise<R> => {
-	let called = false;
-	return ensureAsyncStorage()
-		.then(async (als) => {
-			called = true;
-			const pendingHooks: HookContext["pendingHooks"] = [];
-			let result: Awaited<R>;
-			let error: unknown;
-			let hasError = false;
-			try {
-				result = await als.run(
-					{
-						adapter: adapter as unknown as StoredAdapter,
-						pendingHooks,
-						isTransactionActive: false,
-					},
-					fn,
-				);
-			} catch (err) {
-				error = err;
-				hasError = true;
-			}
-			// Execute pending hooks after the function completes (even if it threw)
-			for (const hook of pendingHooks) {
-				await runPendingHook(hook);
-			}
-			if (hasError) {
-				throw error;
-			}
-			return result!;
-		})
-		.catch((err) => {
-			if (!called) {
-				return fn();
-			}
-			throw err;
-		});
+	let als: Awaited<ReturnType<typeof ensureAsyncStorage>>;
+	try {
+		als = await ensureAsyncStorage();
+	} catch {
+		return (await fn()) as R;
+	}
+	const pendingHooks: HookContext["pendingHooks"] = [];
+	let result: Awaited<R>;
+	let error: unknown;
+	let hasError = false;
+	try {
+		result = await als.run(
+			{
+				adapter: adapter as unknown as StoredAdapter,
+				pendingHooks,
+				isTransactionActive: false,
+			},
+			fn,
+		);
+	} catch (err) {
+		error = err;
+		hasError = true;
+	}
+	// Execute pending hooks after the function completes (even if it threw)
+	for (const hook of pendingHooks) {
+		await runPendingHook(hook);
+	}
+	if (hasError) {
+		throw error;
+	}
+	return result! as R;
 };
 
 /**
@@ -140,100 +135,95 @@ export const runWithTransaction = async <
 		onAfterCommitHookError?: (error: unknown) => void | Promise<void>;
 	},
 ): Promise<R> => {
-	let called = false;
-	return ensureAsyncStorage()
-		.then(async (als) => {
-			called = true;
-			const store = als.getStore();
-			if (store?.isTransactionActive) {
-				return fn();
-			}
-			// Settle the schema verdict before this transaction holds the
-			// connection a single-connection store would need for the lookup.
-			const pendingSchemaCheck = runtimeSchemaCheckFor(adapter)?.();
-			if (pendingSchemaCheck) await pendingSchemaCheck;
-			let pendingHooks: HookContext["pendingHooks"] = [];
-			let result: Awaited<R>;
-			let error: unknown;
-			let hasError = false;
-			try {
-				result = await adapter.transaction(async (trx) => {
-					// An adapter may run this callback again after a transient abort.
-					// Only the hooks of the attempt that commits may run.
-					pendingHooks = [];
-					return als.run(
-						{
-							adapter: trx as unknown as StoredAdapter,
-							pendingHooks,
-							isTransactionActive: true,
-						},
-						fn,
-					);
-				});
-			} catch (e) {
-				hasError = true;
-				error = e;
-			}
-			const runPendingHooks = async (unhandledErrors: "throw" | "log") => {
-				const failures: unknown[] = [];
-				let skipUnhandled = false;
-				for (const hook of pendingHooks) {
-					const handled = hook.handled === true;
-					if (skipUnhandled && !handled) continue;
-					try {
-						await runPendingHook(hook);
-					} catch (hookError) {
-						if (!options?.onAfterCommitHookError) {
-							if (unhandledErrors === "throw") {
-								failures.push(hookError);
-								skipUnhandled ||= !handled;
-								continue;
-							}
-							try {
-								logger.error(
-									"Failed to run an after-commit hook for work that could not roll back",
-									hookError,
-								);
-							} catch {
-								// A failing logger must not skip later hooks or replace the original error.
-							}
-							continue;
-						}
-						try {
-							await options.onAfterCommitHookError(hookError);
-						} catch {
-							// Reporting cannot roll back committed work or suppress later hooks.
-						}
-					}
-				}
-				if (!failures.length) return;
-				for (const failure of failures.slice(1)) {
-					try {
-						logger.error("Failed to run an after-commit hook", failure);
-					} catch {
-						// A failing logger must not replace the first hook failure.
-					}
-				}
-				throw failures[0];
-			};
-			if (hasError) {
-				// Without a real transaction (`transaction: false`), each write was
-				// applied directly and nothing rolled back, so the hooks queued for
-				// those writes still have to run. The original error wins over theirs.
-				if (adapter.options?.adapterConfig.transaction === false) {
-					await runPendingHooks("log");
-				}
-				throw error;
-			}
-			await runPendingHooks("throw");
-			return result!;
-		})
-		.catch((err) => {
-			if (!called) {
-				return fn();
-			}
-			throw err;
+	let als: Awaited<ReturnType<typeof ensureAsyncStorage>>;
+	try {
+		als = await ensureAsyncStorage();
+	} catch {
+		return (await fn()) as R;
+	}
+	const store = als.getStore();
+	if (store?.isTransactionActive) {
+		return (await fn()) as R;
+	}
+	// Settle the schema verdict before this transaction holds the
+	// connection a single-connection store would need for the lookup.
+	const pendingSchemaCheck = runtimeSchemaCheckFor(adapter)?.();
+	if (pendingSchemaCheck) await pendingSchemaCheck;
+	let pendingHooks: HookContext["pendingHooks"] = [];
+	let result: Awaited<R>;
+	let error: unknown;
+	let hasError = false;
+	try {
+		result = await adapter.transaction(async (trx) => {
+			// An adapter may run this callback again after a transient abort.
+			// Only the hooks of the attempt that commits may run.
+			pendingHooks = [];
+			return (await als.run(
+				{
+					adapter: trx as unknown as StoredAdapter,
+					pendingHooks,
+					isTransactionActive: true,
+				},
+				fn,
+			)) as R;
 		});
+	} catch (e) {
+		hasError = true;
+		error = e;
+	}
+	const runPendingHooks = async (unhandledErrors: "throw" | "log") => {
+		const failures: unknown[] = [];
+		let skipUnhandled = false;
+		for (const hook of pendingHooks) {
+			const handled = hook.handled === true;
+			if (skipUnhandled && !handled) continue;
+			try {
+				await runPendingHook(hook);
+			} catch (hookError) {
+				if (!options?.onAfterCommitHookError) {
+					if (unhandledErrors === "throw") {
+						failures.push(hookError);
+						skipUnhandled ||= !handled;
+						continue;
+					}
+					try {
+						logger.error(
+							"Failed to run an after-commit hook for work that could not roll back",
+							hookError,
+						);
+					} catch {
+						// A failing logger must not skip later hooks or replace the original error.
+					}
+					continue;
+				}
+				try {
+					await options.onAfterCommitHookError(hookError);
+				} catch {
+					// Reporting cannot roll back committed work or suppress later hooks.
+				}
+			}
+		}
+		if (!failures.length) return;
+		for (const failure of failures.slice(1)) {
+			try {
+				logger.error("Failed to run an after-commit hook", failure);
+			} catch {
+				// A failing logger must not replace the first hook failure.
+			}
+		}
+		throw failures[0];
+	};
+	if (hasError) {
+		// Without a real transaction (`transaction: false`), each write was
+		// applied directly and nothing rolled back, so the hooks queued for
+		// those writes still have to run. The original error wins over theirs.
+		if (adapter.options?.adapterConfig.transaction === false) {
+			await runPendingHooks("log");
+		}
+		throw error;
+	}
+	await runPendingHooks("throw");
+	return result! as R;
 };
 
 /**
@@ -264,11 +254,11 @@ export const queueAfterTransactionHook = async (
 	try {
 		storage = await ensureAsyncStorage();
 	} catch {
-		return executeHook();
+		return await executeHook();
 	}
 
 	const store = storage.getStore();
-	if (!store?.isTransactionActive) return executeHook();
+	if (!store?.isTransactionActive) return await executeHook();
 	// Callable for older copies, with `run` and `handled` for 1.7.28.
 	store.pendingHooks.push(
 		Object.assign(executeHook, {
