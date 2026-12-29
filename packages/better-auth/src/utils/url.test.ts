@@ -492,6 +492,7 @@ describe("getProtocolFromSource", () => {
 			"127.example.com",
 			"127.0.0.1.example.com",
 			"127.999.1.1",
+			"127.000.000.001",
 		]) {
 			expect(
 				getProtocolFromSource(new Headers({ host }), "auto"),
