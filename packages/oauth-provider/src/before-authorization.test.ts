@@ -356,6 +356,21 @@ describe("beforeAuthorization", async () => {
 			expect(location.searchParams.get("iss")).toBe(baseURL);
 		});
 
+		it("rejects an unsupported response_mode before running the policy", async () => {
+			const location = await authorize(
+				await requestParams({ response_mode: "form_post" }),
+			);
+			expect(calls).toHaveLength(0);
+			expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+			expect(location.hash).toBe("");
+			expect(location.searchParams.get("error")).toBe("invalid_request");
+			expect(location.searchParams.get("error_description")).toBe(
+				"response_mode must be one of: query, fragment",
+			);
+			expect(location.searchParams.get("state")).toBe("policy-state");
+			expect(location.searchParams.get("iss")).toBe(baseURL);
+		});
+
 		it("delivers a non-policy authorization error in the fragment when response_mode=fragment", async () => {
 			policy = () => undefined;
 			const location = await authorize(

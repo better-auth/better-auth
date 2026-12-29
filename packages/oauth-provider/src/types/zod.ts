@@ -126,6 +126,7 @@ export const authorizationQuerySchema = z
 		request: z.string().optional(),
 		request_uri: z.string().optional(),
 		redirect_uri: RedirectUriSyntaxSchema.optional(),
+		response_mode: z.enum(["query", "fragment"]).optional(),
 		scope: z.string().optional(),
 		state: z.string().optional(),
 		client_id: z.string().min(1, "client_id is required"),
