@@ -28,9 +28,13 @@ function isLoopbackForDevScheme(host: string): boolean {
 	) {
 		return true;
 	}
-	// Require a complete 127.0.0.0/8 address: a public hostname such as
-	// `127.example.com` merely starts with the same prefix.
-	const ipv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+	// Require a complete, canonical 127.0.0.0/8 address: a public hostname
+	// such as `127.example.com` merely starts with the same prefix, and
+	// leading-zero forms such as `127.000.000.001` are not valid dotted-decimal.
+	const ipv4 =
+		/^127\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(
+			hostname,
+		);
 	return (
 		ipv4 !== null && ipv4.slice(1).every((octet) => Number(octet) <= 255)
 	);
