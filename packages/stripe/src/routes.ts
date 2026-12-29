@@ -970,7 +970,7 @@ export const upgradeSubscription = (options: StripeOptions) => {
 							model: "subscription",
 							update: {
 								plan: plan.name.toLowerCase(),
-								seats: memberCount,
+								seats: isAutoManagedSeats ? memberCount : ctx.body.seats || 1,
 								updatedAt: new Date(),
 							},
 							where: [{ field: "id", value: dbSubscription.id }],
