@@ -34,6 +34,7 @@ import {
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "../date-columns";
+import { assertPromiseDatabase } from "../effect-database";
 import type { RelationKeysByModel } from "../join-relation-key";
 import {
 	buildRelationKeysByModel,
@@ -285,6 +286,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			}
 
 			function getSchema(model: string) {
+				assertPromiseDatabase(db);
 				const schemaModel =
 					config.schema?.[model] ??
 					db._?.relations?.[model]?.table ??
