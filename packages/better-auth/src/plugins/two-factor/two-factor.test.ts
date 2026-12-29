@@ -2754,6 +2754,49 @@ describe("two-factor session rotation", () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13645
+	 */
+	it("returns the replacement session when TOTP enrollment completes", async () => {
+		const { auth, client, db, testUser, cookieSetter, signInWithTestUser } =
+			await getTestInstance({
+				secret: DEFAULT_SECRET,
+				plugins: [twoFactor()],
+			});
+		const { headers } = await signInWithTestUser();
+		const source = await auth.api.getSession({ headers });
+		const enrollment = await client.$fetch("/two-factor/enable", {
+			method: "POST",
+			body: { password: testUser.password },
+			headers,
+		});
+		expect(enrollment.error).toBeNull();
+		const twoFactorRecord = await db.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: source!.user.id }],
+		});
+		const secret = await symmetricDecrypt({
+			key: DEFAULT_SECRET,
+			data: twoFactorRecord!.secret,
+		});
+
+		const res = await client.$fetch<{
+			token: string;
+			user: UserWithTwoFactor;
+		}>("/two-factor/verify-totp", {
+			method: "POST",
+			body: { code: await createOTP(secret).totp() },
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(res.data?.token).toBe(rotated?.session.token);
+		expect(res.data?.user.twoFactorEnabled).toBe(true);
+	});
+
 	it("keeps the session creation time when OTP enrollment completes", async () => {
 		const sent: string[] = [];
 		const { auth, client, db, cookieSetter } = await getTestInstance(
