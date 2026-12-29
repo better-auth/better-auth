@@ -45,4 +45,20 @@ describe("enterprise contact email filters", () => {
 		expect(isNonCompanyEmail("User@Example.COM")).toBe(true);
 		expect(isNonCompanyEmail("User@Gmail.Com")).toBe(true);
 	});
+
+	it("rejects oversized emails and domains without quadratic work", () => {
+		const tooLongEmail = `user@${"a".repeat(250)}.com`;
+		expect(isNonCompanyEmail(tooLongEmail)).toBe(true);
+
+		const manyLabels = `user@${Array.from({ length: 40 }, () => "a").join(".")}.com`;
+		expect(isNonCompanyEmail(manyLabels)).toBe(true);
+		// Helpers stay fail-open for pure classification when unparsable.
+		expect(isDisposableEmail(manyLabels)).toBe(false);
+		expect(isFreeEmail(manyLabels)).toBe(false);
+	});
+
+	it("still matches parents with a linear suffix walk", () => {
+		expect(isDisposableEmail("x@a.b.c.mailinator.com")).toBe(true);
+		expect(isNonCompanyEmail("x@deep.sub.gmail.com")).toBe(true);
+	});
 });

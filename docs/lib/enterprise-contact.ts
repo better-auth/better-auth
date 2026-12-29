@@ -164,29 +164,68 @@ const DISPOSABLE_EMAIL_DOMAINS = new Set([
 	"yopmail.net",
 ]);
 
+/** RFC 5321 practical maximum for a mailbox address. */
+const MAX_EMAIL_LENGTH = 254;
+/** RFC 1035 maximum domain length. */
+const MAX_DOMAIN_LENGTH = 253;
+/** Hard cap on labels so parent-domain walks stay bounded. */
+const MAX_DOMAIN_LABELS = 32;
+
 function getEmailDomain(email: string): string | null {
+	if (email.length > MAX_EMAIL_LENGTH) {
+		return null;
+	}
 	const at = email.lastIndexOf("@");
 	if (at <= 0 || at === email.length - 1) {
 		return null;
 	}
-	return email
+	const domain = email
 		.slice(at + 1)
 		.toLowerCase()
 		.trim();
+	if (!domain || domain.length > MAX_DOMAIN_LENGTH) {
+		return null;
+	}
+
+	let labels = 1;
+	for (let i = 0; i < domain.length; i++) {
+		if (domain.charCodeAt(i) === 46 /* . */) {
+			labels += 1;
+			if (labels > MAX_DOMAIN_LABELS) {
+				return null;
+			}
+		}
+	}
+	return domain;
+}
+
+function getTld(domain: string): string {
+	const dot = domain.lastIndexOf(".");
+	return dot === -1 ? domain : domain.slice(dot + 1);
 }
 
 /**
  * True when `domain` or any parent domain is present in `blocked`.
  * e.g. `foo.mailinator.com` matches `mailinator.com`.
+ *
+ * Linear in domain length: walk each suffix after a dot without rebuilding
+ * label arrays on every step.
  */
 function domainOrParentInSet(domain: string, blocked: Set<string>): boolean {
 	if (blocked.has(domain)) {
 		return true;
 	}
-	const parts = domain.split(".");
-	for (let i = 1; i < parts.length; i++) {
-		const parent = parts.slice(i).join(".");
-		if (blocked.has(parent)) {
+	let start = 0;
+	while (start < domain.length) {
+		const dot = domain.indexOf(".", start);
+		if (dot === -1) {
+			return false;
+		}
+		start = dot + 1;
+		if (start >= domain.length) {
+			return false;
+		}
+		if (blocked.has(domain.slice(start))) {
 			return true;
 		}
 	}
@@ -207,9 +246,7 @@ export function isDisposableEmail(email: string): boolean {
 		return false;
 	}
 
-	const labels = domain.split(".");
-	const tld = labels[labels.length - 1];
-	if (tld && RESERVED_TLDS.has(tld)) {
+	if (RESERVED_TLDS.has(getTld(domain))) {
 		return true;
 	}
 
@@ -219,15 +256,32 @@ export function isDisposableEmail(email: string): boolean {
 	);
 }
 
-/** Free, disposable, reserved, or otherwise non-business inboxes. */
+/**
+ * Free, disposable, reserved, or otherwise non-business inboxes.
+ * Oversized / unparsable addresses fail closed so the public contact form
+ * never treats them as valid company email.
+ */
 export function isNonCompanyEmail(email: string): boolean {
-	return isFreeEmail(email) || isDisposableEmail(email);
+	const domain = getEmailDomain(email);
+	if (!domain) {
+		return true;
+	}
+	if (RESERVED_TLDS.has(getTld(domain))) {
+		return true;
+	}
+	return (
+		domainOrParentInSet(domain, FREE_EMAIL_DOMAINS) ||
+		domainOrParentInSet(domain, RESERVED_EMAIL_DOMAINS) ||
+		domainOrParentInSet(domain, DISPOSABLE_EMAIL_DOMAINS)
+	);
 }
 
 export const contactSchema = z.object({
 	fullName: z.string().trim().min(1, "Full name is required"),
 	company: z.string().trim().min(1, "Company is required"),
-	email: z.email("Please enter a valid email address"),
+	email: z
+		.email("Please enter a valid email address")
+		.max(MAX_EMAIL_LENGTH, "Please enter a valid email address"),
 	companySize: z.string().optional(),
 	description: z.string().trim().min(1, "Please describe your needs"),
 });
