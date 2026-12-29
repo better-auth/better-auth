@@ -30,6 +30,7 @@ import {
 	validateSingleAssertion,
 	verifySAMLAssertionSignature,
 } from "../saml";
+import { getSAMLParseError } from "../saml/parse-error";
 import type { SAMLConditions } from "../saml/timestamp";
 import { validateSAMLTimestamp } from "../saml/timestamp";
 import { parseRelayState } from "../saml-state";
@@ -392,8 +393,18 @@ export async function processSAMLResponse(
 		if (!parsedResponse?.extract) {
 			throw new Error("Invalid SAML response structure");
 		}
-	} catch {
-		ctx.context.logger.error("SAML response validation failed");
+	} catch (error) {
+		const cause = getSAMLParseError(error, {
+			samlResponse: SAMLResponse,
+			clockSkew: options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS,
+		});
+		ctx.context.logger.error("SAML response validation failed", {
+			providerId,
+			code: cause?.code,
+		});
+		if (cause) {
+			throw APIError.from("BAD_REQUEST", cause);
+		}
 		throw new APIError("BAD_REQUEST", {
 			message: "Invalid SAML response",
 		});

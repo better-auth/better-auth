@@ -18,6 +18,18 @@ The ACS endpoint, `{baseURL}/sso/saml2/sp/acs/{providerId}`, runs these checks o
 
 A failed check redirects to the [error URL](/docs/plugins/sso/saml#acs-and-callback-urls) with `error` set to the lowercased error code (`saml_error` when the error has none) and `error_description` set to the message. Every option sits under `saml` in the plugin options and is listed in the [reference](/docs/plugins/sso/reference#saml).
 
+## Signature, issuer, and status
+
+These checks run while the response is parsed, together with the assertion's validity window, whose errors are listed under [Timestamp validation](#timestamp-validation). A response that fails to parse for any other reason redirects with `saml_error` and `Invalid SAML response`.
+
+| `error`                            | `error_description`                                                     | Cause                                                                                                         | Fix                                                                                                                              |
+| ---------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `saml_signature_invalid`           | `SAML response signature is invalid`                                    | The response carries no signature that verifies, or it was altered after signing.                             | Configure the IdP to sign the response or the assertion, and make sure the provider holds the IdP's current signing certificate. |
+| `saml_signing_cert_mismatch`       | `SAML response is signed with a certificate the provider does not list` | The certificate embedded in the signature is not one of the provider's signing certificates.                  | After the IdP rotates its signing certificate, update `cert` or the IdP metadata.                                                |
+| `saml_issuer_mismatch`             | `SAML response issuer does not match the provider`                      | The response's `Issuer` is not the IdP entity ID from `idpMetadata`.                                          | Set `idpMetadata.entityID`, or the IdP metadata XML, to the issuer the IdP sends.                                                |
+| `saml_session_expired`             | `SAML session has expired`                                              | The current time is after the assertion's `SessionNotOnOrAfter` plus `clockSkew`.                             | Have the user sign in again at the IdP.                                                                                          |
+| `saml_response_status_not_success` | `IdP did not return a successful status`                                | The IdP answered with a status other than `Success`, for example because the user is not assigned to the app. | Check the IdP's sign-in logs for the refused request.                                                                            |
+
 ## InResponseTo validation
 
 InResponseTo validation stops injected unsolicited responses, replayed responses, and responses swapped in from another provider. It is on by default. With `allowIdpInitiated: true`, it still checks every response that carries `InResponseTo`, but it accepts responses without one. Better Auth stores each AuthnRequest ID as a verification value for `requestTTL` (default 5 minutes), and the matching response consumes it once ([SAML Core §3.2.2](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)). Verification values live in secondary storage if you configure it, and in the database if you don't, so validation works across multiple instances. Replay protection always needs the database. See [Assertion replay protection](#assertion-replay-protection).
@@ -76,11 +88,11 @@ sso({
 })
 ```
 
-| `error`      | `error_description`                                    | Cause                                                      | Fix                                                                                                   |
-| ------------ | ------------------------------------------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `saml_error` | `SAML assertion is not yet valid`                      | The current time is before `NotBefore` minus `clockSkew`.  | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
-| `saml_error` | `SAML assertion has expired`                           | The current time is after `NotOnOrAfter` plus `clockSkew`. | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
-| `saml_error` | `SAML assertion missing required timestamp conditions` | `requireTimestamps` is on and the assertion has neither.   | Configure the IdP to send `NotOnOrAfter`.                                                             |
+| `error`                        | `error_description`                                    | Cause                                                      | Fix                                                                                                   |
+| ------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `saml_assertion_not_yet_valid` | `SAML assertion is not yet valid`                      | The current time is before `NotBefore` minus `clockSkew`.  | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
+| `saml_assertion_expired`       | `SAML assertion has expired`                           | The current time is after `NotOnOrAfter` plus `clockSkew`. | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
+| `saml_error`                   | `SAML assertion missing required timestamp conditions` | `requireTimestamps` is on and the assertion has neither.   | Configure the IdP to send `NotOnOrAfter`.                                                             |
 
 ## Algorithm validation
 
