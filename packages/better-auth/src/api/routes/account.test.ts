@@ -2972,6 +2972,200 @@ describe("validateUserInfo account linking", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13632
+ */
+describe("validateUserInfo idToken account linking", () => {
+	async function setupIdTokenLinking(
+		validateUserInfo: NonNullable<
+			NonNullable<Parameters<typeof getTestInstance>[0]>["user"]
+		>["validateUserInfo"],
+		options?: {
+			updateUserInfoOnLink?: boolean;
+			profileData?: Record<string, unknown>;
+			providerUser?: {
+				name: string;
+				email: string;
+				emailVerified: boolean;
+			};
+		},
+	) {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			user: {
+				validateUserInfo,
+			},
+			socialProviders: {
+				google: {
+					clientId: "test",
+					clientSecret: "test",
+					verifyIdToken: async () => true,
+				},
+			},
+			account: {
+				accountLinking: {
+					allowDifferentEmails: true,
+					updateUserInfoOnLink: options?.updateUserInfoOnLink,
+				},
+			},
+		});
+		const testCtx = await auth.$context;
+		const provider = testCtx.socialProviders.find((p) => p.id === "google");
+		assert(provider);
+		const profile = options?.profileData ?? {
+			sub: "google-id-token-sub",
+			hd: "blocked.example",
+		};
+		const providerUser = options?.providerUser ?? {
+			name: "Provider User",
+			email: "blocked@example.com",
+			emailVerified: true,
+		};
+		vi.spyOn(provider, "getUserInfo").mockResolvedValue({
+			user: providerUser,
+			data: profile,
+		});
+		const { headers, user } = await signInWithTestUser();
+		return { auth, client, testCtx, headers, user, profile };
+	}
+
+	it("rejects idToken linkSocial when validateUserInfo returns an error", async () => {
+		const calls: Array<{ user: Record<string, unknown>; source: unknown }> = [];
+		const { client, testCtx, headers, user, profile } =
+			await setupIdTokenLinking(({ user: incoming, source }) => {
+				if (source.action !== "link-account") {
+					return;
+				}
+				calls.push({ user: { ...incoming }, source });
+				return {
+					error: "domain_blocked",
+					errorDescription: "This email domain is not allowed",
+				};
+			});
+
+		const res = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/callback",
+				idToken: { token: "valid-id-token" },
+			},
+			{ headers },
+		);
+
+		expect(res.error?.status).toBe(403);
+		expect(res.error?.code).toBe("domain_blocked");
+		expect(res.error?.message).toBe("This email domain is not allowed");
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.user).toMatchObject({
+			id: user.id,
+			email: "blocked@example.com",
+			emailVerified: true,
+		});
+		expect(calls[0]!.source).toEqual({
+			action: "link-account",
+			method: "oauth",
+			oauth: {
+				providerId: "google",
+				profile,
+			},
+		});
+
+		const accounts = await testCtx.internalAdapter.findAccounts(user.id);
+		expect(accounts).toHaveLength(1);
+	});
+
+	it("allows idToken linkSocial when validateUserInfo passes", async () => {
+		const calls: unknown[] = [];
+		const { client, testCtx, headers, user } = await setupIdTokenLinking(
+			({ source }) => {
+				if (source.action === "link-account") {
+					calls.push(source);
+				}
+			},
+		);
+
+		const res = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/callback",
+				idToken: { token: "valid-id-token" },
+			},
+			{ headers },
+		);
+
+		expect(res.error).toBeNull();
+		expect(calls).toHaveLength(1);
+		const accounts = await testCtx.internalAdapter.findAccounts(user.id);
+		expect(accounts).toHaveLength(2);
+	});
+
+	it("fails closed when validateUserInfo throws during idToken linkSocial", async () => {
+		const { client, testCtx, headers, user } = await setupIdTokenLinking(
+			({ source }) => {
+				if (source.action === "link-account") {
+					throw new Error("policy lookup failed");
+				}
+			},
+		);
+
+		const res = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/callback",
+				idToken: { token: "valid-id-token" },
+			},
+			{ headers },
+		);
+
+		expect(res.error?.status).toBe(403);
+		expect(res.error?.code).toBe("validation_failed");
+		const accounts = await testCtx.internalAdapter.findAccounts(user.id);
+		expect(accounts).toHaveLength(1);
+	});
+
+	it("rejects re-linking an already-linked account via idToken when validateUserInfo returns an error", async () => {
+		let shouldBlock = false;
+		const { client, testCtx, headers, user } = await setupIdTokenLinking(
+			({ source }) => {
+				if (source.action === "link-account" && shouldBlock) {
+					return {
+						error: "relink_blocked",
+						errorDescription: "Re-linking blocked",
+					};
+				}
+			},
+			{ updateUserInfoOnLink: true },
+		);
+
+		const firstRes = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/callback",
+				idToken: { token: "initial-id-token", accessToken: "initial-access" },
+			},
+			{ headers },
+		);
+		expect(firstRes.error).toBeNull();
+
+		shouldBlock = true;
+		const relinkRes = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/callback",
+				idToken: { token: "updated-id-token", accessToken: "updated-access" },
+			},
+			{ headers },
+		);
+
+		expect(relinkRes.error?.status).toBe(403);
+		expect(relinkRes.error?.code).toBe("relink_blocked");
+
+		const accounts = await testCtx.internalAdapter.findAccounts(user.id);
+		const googleAccount = accounts.find((a) => a.providerId === "google");
+		expect(googleAccount?.idToken).toBe("initial-id-token");
+		expect(googleAccount?.accessToken).toBe("initial-access");
+	});
+});
+
 describe("account selector validation", async () => {
 	const { auth, signInWithTestUser } = await getTestInstance();
 	const { headers: sessionHeaders } = await signInWithTestUser();
