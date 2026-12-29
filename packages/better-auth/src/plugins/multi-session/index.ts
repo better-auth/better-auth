@@ -51,8 +51,8 @@ const revokeDeviceSessionBodySchema = z.object({
 
 export const multiSession = (options?: MultiSessionConfig | undefined) => {
 	const opts = {
-		maximumSessions: 5,
 		...options,
+		maximumSessions: options?.maximumSessions ?? 5,
 	};
 
 	const isMultiSessionCookie = (key: string) => key.includes("_multi-");

@@ -119,9 +119,9 @@ const send2FaOTPBodySchema = z
  */
 export const otp2fa = (options?: OTPOptions | undefined) => {
 	const opts = {
-		storeOTP: "plain",
-		digits: 6,
 		...options,
+		storeOTP: options?.storeOTP ?? "plain",
+		digits: options?.digits ?? 6,
 		period: (options?.period || 3) * 60 * 1000,
 	};
 

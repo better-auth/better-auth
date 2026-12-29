@@ -3876,3 +3876,40 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		expect(sendVerificationOTP).not.toHaveBeenCalled();
 	});
 });
+
+describe("email-otp options passed as undefined", () => {
+	it("should use the defaults for expiresIn, generateOTP and storeOTP", async () => {
+		let otp = "";
+		const { client, testUser } = await getTestInstance(
+			{
+				plugins: [
+					emailOTP({
+						expiresIn: undefined,
+						generateOTP: undefined,
+						storeOTP: undefined,
+						async sendVerificationOTP({ otp: _otp }) {
+							otp = _otp;
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [emailOTPClient()],
+				},
+			},
+		);
+		const sent = await client.emailOtp.sendVerificationOtp({
+			email: testUser.email,
+			type: "email-verification",
+		});
+		expect(sent.error).toBeNull();
+		expect(otp).toMatch(/^\d{6}$/);
+		const verified = await client.emailOtp.verifyEmail({
+			email: testUser.email,
+			otp,
+		});
+		expect(verified.error).toBeNull();
+		expect(verified.data?.status).toBe(true);
+	});
+});
