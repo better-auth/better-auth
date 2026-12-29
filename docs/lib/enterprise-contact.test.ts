@@ -44,6 +44,8 @@ describe("enterprise contact email filters", () => {
 	it("is case-insensitive and trims the domain", () => {
 		expect(isNonCompanyEmail("User@Example.COM")).toBe(true);
 		expect(isNonCompanyEmail("User@Gmail.Com")).toBe(true);
+		expect(isNonCompanyEmail("User@Example.COM ")).toBe(true);
+		expect(isNonCompanyEmail("User@gmail.com\t")).toBe(true);
 	});
 
 	it("rejects oversized emails and domains without quadratic work", () => {

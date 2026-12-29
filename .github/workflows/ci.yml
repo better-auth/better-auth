@@ -191,6 +191,9 @@ jobs:
       - name: Test
         run: pnpm coverage
 
+      - name: Test docs
+        run: pnpm --filter docs test
+
       - name: Docker Compose Diagnostics
         if: failure() && hashFiles('docker-compose.yml') != ''
         run: |

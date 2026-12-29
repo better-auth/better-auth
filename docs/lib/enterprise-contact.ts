@@ -27,17 +27,15 @@ const FREE_EMAIL_DOMAINS = new Set([
 	"zoho.com",
 ]);
 
-// RFC 2606 / RFC 6761 reserved names commonly used in docs, tests, and spam
+// RFC 2606 example domains and bare special-use names often seen in spam/docs
 const RESERVED_EMAIL_DOMAINS = new Set([
 	"example.com",
-	"example.edu",
 	"example.net",
 	"example.org",
 	"invalid",
 	"local",
 	"localhost",
 	"test",
-	"test.com",
 ]);
 
 const RESERVED_TLDS = new Set([
