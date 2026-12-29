@@ -379,7 +379,7 @@ export async function dispatchAuthEndpoint(
 			[ATTR_OPERATION_ID]: operationId,
 		},
 		async () =>
-			runWithEndpointContext(internalContext, async () => {
+			await runWithEndpointContext(internalContext, async () => {
 				const { beforeHooks, afterHooks } = getHooks(internalContext.context);
 				const before = await runBeforeHooks(
 					internalContext,

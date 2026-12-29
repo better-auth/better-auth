@@ -52,6 +52,57 @@ describe("runWithEndpointContext", () => {
 		).length;
 		expect(matchingContextCount).toBe(contexts.length);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10658
+	 */
+	it("awaits async callbacks directly so rejections do not incur an extra adoption microtask", async () => {
+		const mod = await import("./endpoint-context");
+		const context = {} as AuthEndpointContext;
+
+		let caught: Error | undefined;
+		try {
+			await mod.runWithEndpointContext(context, async () => {
+				await Promise.resolve();
+				throw new Error("endpoint-boom");
+			});
+		} catch (error) {
+			caught = error as Error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught?.message).toBe("endpoint-boom");
+		expect(caught?.stack).toContain("runWithEndpointContext");
+
+		const measureTicks = async (
+			invoke: (fn: () => Promise<never>) => Promise<unknown>,
+		) => {
+			let ticks = 0;
+			let settled = false;
+			const p = invoke(() => {
+				const step = () => {
+					if (!settled) {
+						ticks += 1;
+						if (ticks < 10) queueMicrotask(step);
+					}
+				};
+				queueMicrotask(step);
+				return Promise.reject(new Error("sync-reject"));
+			}).catch(() => {
+				settled = true;
+			});
+			await p;
+			return ticks;
+		};
+
+		const baseline = await measureTicks(async (fn) => {
+			await Promise.resolve();
+			return await fn();
+		});
+		const actual = await measureTicks((fn) =>
+			mod.runWithEndpointContext(context, fn),
+		);
+		expect(actual).toBeLessThanOrEqual(baseline);
+	});
 });
 
 describe("getCurrentAuthEndpointContext", () => {
