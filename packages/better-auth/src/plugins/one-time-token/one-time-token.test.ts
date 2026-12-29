@@ -126,16 +126,17 @@ describe("One-time token", async () => {
 		vi.useFakeTimers();
 		await vi.advanceTimersByTimeAsync(2 * 60 * 1000);
 
-		const shouldFail = await testInstance.auth.api
-			.verifyOneTimeToken({
-				body: {
-					token: response.token,
-				},
-			})
-			.catch((e) => e);
+		const verifyResponse = await testInstance.auth.api.verifyOneTimeToken({
+			body: {
+				token: response.token,
+			},
+			asResponse: true,
+		});
 
-		expect(isAPIError(shouldFail)).toBeTruthy();
-		expect(shouldFail.body.message).toBe("Session expired");
+		expect(verifyResponse.status).toBe(400);
+		expect(verifyResponse.headers.get("set-cookie")).toBeNull();
+		const body = await verifyResponse.json();
+		expect(body.message).toBe("Session expired");
 
 		vi.useRealTimers();
 	});
