@@ -1,22 +1,227 @@
 import * as z from "zod";
 
+// cspell:ignore TLDS cuvox dodgeit emailondeck emailtemporanea einrot filzmail getnada koszmail mailnesia moakt mohmal mytemp nada nowmymail spamify teleworm tempmailo tmpmail wegwerfmail yopmail
+
 // Not exhaustive - covers the most common free providers to filter casual inquiries
 const FREE_EMAIL_DOMAINS = new Set([
-	"gmail.com",
-	"yahoo.com",
-	"hotmail.com",
-	"outlook.com",
-	"live.com",
-	"icloud.com",
-	"naver.com",
-	"hanmail.net",
-	"protonmail.com",
 	"aol.com",
+	"gmail.com",
+	"googlemail.com",
+	"hanmail.net",
+	"hotmail.com",
+	"icloud.com",
+	"live.com",
+	"mail.com",
+	"me.com",
+	"msn.com",
+	"naver.com",
+	"outlook.com",
+	"pm.me",
+	"proton.me",
+	"protonmail.com",
+	"yahoo.co.jp",
+	"yahoo.co.uk",
+	"yahoo.com",
+	"yandex.com",
+	"yandex.ru",
+	"zoho.com",
 ]);
 
+// RFC 2606 / RFC 6761 reserved names commonly used in docs, tests, and spam
+const RESERVED_EMAIL_DOMAINS = new Set([
+	"example.com",
+	"example.edu",
+	"example.net",
+	"example.org",
+	"invalid",
+	"local",
+	"localhost",
+	"test",
+	"test.com",
+]);
+
+const RESERVED_TLDS = new Set([
+	"example",
+	"invalid",
+	"local",
+	"localhost",
+	"test",
+]);
+
+// Common disposable / temporary email providers. Not exhaustive.
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+	"0-mail.com",
+	"027168.com",
+	"10mail.org",
+	"10minmail.com",
+	"10minutemail.com",
+	"10minutemail.net",
+	"10minutemail.org",
+	"20minutemail.com",
+	"2prong.com",
+	"30minutemail.com",
+	"33mail.com",
+	"armyspy.com",
+	"burnermail.io",
+	"buzzconnect.com",
+	"cuvox.de",
+	"dayrep.com",
+	"discard.email",
+	"discardmail.com",
+	"dispostable.com",
+	"dodgeit.com",
+	"dodgit.com",
+	"emailfake.com",
+	"emailondeck.com",
+	"emailtemporanea.com",
+	"emailtemporanea.net",
+	"einrot.com",
+	"fakeinbox.com",
+	"fakemailgenerator.com",
+	"fakermail.com",
+	"filzmail.com",
+	"fleckens.hu",
+	"getairmail.com",
+	"getnada.com",
+	"ghosttexter.de",
+	"gishpuppy.com",
+	"grr.la",
+	"guerrillamail.biz",
+	"guerrillamail.com",
+	"guerrillamail.de",
+	"guerrillamail.info",
+	"guerrillamail.net",
+	"guerrillamail.org",
+	"guerrillamailblock.com",
+	"inboxkitten.com",
+	"incognitomail.org",
+	"jetable.org",
+	"jourrapide.com",
+	"koszmail.pl",
+	"mail-temp.com",
+	"mailcatch.com",
+	"maildax.com",
+	"maildrop.cc",
+	"mailforspam.com",
+	"mailinator.com",
+	"mailinator.net",
+	"mailinator.org",
+	"mailinator2.com",
+	"mailinater.com",
+	"mailnesia.com",
+	"mailnull.com",
+	"mailscrap.com",
+	"mailtemp.info",
+	"meltmail.com",
+	"mintemail.com",
+	"moakt.com",
+	"mohmal.com",
+	"mytemp.email",
+	"nada.email",
+	"nospam.ze.tc",
+	"nowmymail.com",
+	"objectmail.com",
+	"pokemail.net",
+	"proxymail.eu",
+	"rcpt.at",
+	"rhyta.com",
+	"sharklasers.com",
+	"spam4.me",
+	"spambog.com",
+	"spambog.de",
+	"spambog.ru",
+	"spambox.us",
+	"spamgourmet.com",
+	"spamhole.com",
+	"spamify.com",
+	"superrito.com",
+	"teleworm.us",
+	"temp-mail.io",
+	"temp-mail.org",
+	"tempail.com",
+	"tempinbox.com",
+	"tempmail.com",
+	"tempmail.net",
+	"tempmailo.com",
+	"tempomail.fr",
+	"temporarily.de",
+	"temporarioemail.com.br",
+	"tempymail.com",
+	"throwaway.email",
+	"throwawaymail.com",
+	"trash-mail.com",
+	"trashmail.com",
+	"trashmail.me",
+	"trashmail.net",
+	"trashmail.org",
+	"trashymail.com",
+	"tmpeml.com",
+	"tmpmail.net",
+	"tmpmail.org",
+	"wegwerfmail.de",
+	"yopmail.com",
+	"yopmail.fr",
+	"yopmail.net",
+]);
+
+function getEmailDomain(email: string): string | null {
+	const at = email.lastIndexOf("@");
+	if (at <= 0 || at === email.length - 1) {
+		return null;
+	}
+	return email
+		.slice(at + 1)
+		.toLowerCase()
+		.trim();
+}
+
+/**
+ * True when `domain` or any parent domain is present in `blocked`.
+ * e.g. `foo.mailinator.com` matches `mailinator.com`.
+ */
+function domainOrParentInSet(domain: string, blocked: Set<string>): boolean {
+	if (blocked.has(domain)) {
+		return true;
+	}
+	const parts = domain.split(".");
+	for (let i = 1; i < parts.length; i++) {
+		const parent = parts.slice(i).join(".");
+		if (blocked.has(parent)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 export function isFreeEmail(email: string): boolean {
-	const domain = email.split("@")[1]?.toLowerCase();
-	return FREE_EMAIL_DOMAINS.has(domain ?? "");
+	const domain = getEmailDomain(email);
+	if (!domain) {
+		return false;
+	}
+	return domainOrParentInSet(domain, FREE_EMAIL_DOMAINS);
+}
+
+export function isDisposableEmail(email: string): boolean {
+	const domain = getEmailDomain(email);
+	if (!domain) {
+		return false;
+	}
+
+	const labels = domain.split(".");
+	const tld = labels[labels.length - 1];
+	if (tld && RESERVED_TLDS.has(tld)) {
+		return true;
+	}
+
+	return (
+		domainOrParentInSet(domain, RESERVED_EMAIL_DOMAINS) ||
+		domainOrParentInSet(domain, DISPOSABLE_EMAIL_DOMAINS)
+	);
+}
+
+/** Free, disposable, reserved, or otherwise non-business inboxes. */
+export function isNonCompanyEmail(email: string): boolean {
+	return isFreeEmail(email) || isDisposableEmail(email);
 }
 
 export const contactSchema = z.object({
