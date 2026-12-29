@@ -298,6 +298,60 @@ export interface SCIMTransactionContext {
 	database: DBTransactionAdapter;
 }
 
+/**
+ * Transaction-bound context passed to a custom SCIM session revocation handler.
+ */
+export interface SCIMSessionRevocationContext extends SCIMTransactionContext {
+	/**
+	 * Revokes every Better Auth session for the inactive user, including
+	 * secondary storage entries, using the active transaction.
+	 *
+	 * Rejects when a live session remains afterwards, for example because a
+	 * `session.delete.before` hook vetoed the deletion, so the SCIM operation
+	 * fails closed instead of committing while access stays active.
+	 */
+	deleteUserSessions(): Promise<void>;
+	/**
+	 * Sources that identify the scope of this lifecycle change, even when they
+	 * no longer appear in `state.sources`.
+	 *
+	 * Contains the SCIM User created, updated, or deleted by the current
+	 * request, plus sources that stopped participating because their connection
+	 * was decommissioned. Empty when a domain-wide projection replay has no
+	 * specific source and no decommissioned source remains stored.
+	 */
+	affectedSources: readonly SCIMIdentitySource[];
+}
+
+/** Policy that revokes every Better Auth session for an inactive user. */
+export interface SCIMGlobalSessionRevocationPolicy {
+	mode: "global";
+	/** Global revocation cannot also declare a custom handler. */
+	revokeSessions?: never;
+}
+
+/**
+ * Policy that delegates session revocation for an inactive user to the
+ * application.
+ */
+export interface SCIMCustomSessionRevocationPolicy {
+	mode: "custom";
+	/**
+	 * Revokes sessions or organization-scoped access when no active SCIM source
+	 * remains for the linked user (`input.active` is `false`). Runs inside the
+	 * SCIM transaction after `identity.reconcileUser`.
+	 */
+	revokeSessions(
+		input: SCIMIdentityState,
+		context: SCIMSessionRevocationContext,
+	): void | Promise<void>;
+}
+
+/** Session revocation policy applied when a linked SCIM user becomes inactive. */
+export type SCIMSessionRevocationPolicy =
+	| SCIMGlobalSessionRevocationPolicy
+	| SCIMCustomSessionRevocationPolicy;
+
 /** Explicit identity linking and application lifecycle reconciliation. */
 export interface SCIMIdentity {
 	/**
@@ -313,6 +367,11 @@ export interface SCIMIdentity {
 		input: SCIMIdentityState,
 		context: SCIMTransactionContext,
 	): void | Promise<void>;
+	/**
+	 * Controls how sessions are revoked when no active SCIM source remains for
+	 * the linked user. Defaults to `{ mode: "global" }`.
+	 */
+	sessionRevocation?: SCIMSessionRevocationPolicy;
 }
 
 /** A SCIM Group used as an application authorization source. */
