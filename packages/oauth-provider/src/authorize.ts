@@ -159,9 +159,10 @@ export function formatErrorURL(
  * caller's intent, so we default to query — the safer channel for
  * unrecognized shapes.
  */
-function deriveResponseMode(
-	raw: Record<string, unknown>,
-): "query" | "fragment" {
+function deriveResponseMode(raw: {
+	response_mode?: unknown;
+	response_type?: unknown;
+}): "query" | "fragment" {
 	const responseMode =
 		typeof raw.response_mode === "string" ? raw.response_mode : undefined;
 	if (responseMode === "fragment") return "fragment";
@@ -228,7 +229,7 @@ function redirectWithAuthorizationError(
 					description,
 					query.state,
 					getIssuer(ctx, opts),
-					deriveResponseMode(query as unknown as Record<string, unknown>),
+					deriveResponseMode(query),
 				)
 			: getErrorURL(ctx, error, description),
 	);

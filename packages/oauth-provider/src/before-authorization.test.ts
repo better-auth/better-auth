@@ -352,6 +352,22 @@ describe("beforeAuthorization", async () => {
 			expect(location.searchParams.get("state")).toBe("policy-state");
 			expect(location.searchParams.get("iss")).toBe(baseURL);
 		});
+
+		it("delivers a non-policy authorization error in the fragment when response_mode=fragment", async () => {
+			policy = () => undefined;
+			const location = await authorize(
+				await requestParams({ response_mode: "fragment", prompt: "none" }),
+				new Headers(),
+			);
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.query.response_mode).toBe("fragment");
+			expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+			expect(location.search).toBe("");
+			const fragment = new URLSearchParams(location.hash.slice(1));
+			expect(fragment.get("error")).toBe("login_required");
+			expect(fragment.get("state")).toBe("policy-state");
+			expect(fragment.get("iss")).toBe(baseURL);
+		});
 	});
 
 	it("passes other APIErrors through unchanged", async () => {
