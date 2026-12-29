@@ -823,6 +823,27 @@ export interface OAuthOptions<
 	 */
 	refreshTokenReuseInterval?: number;
 	/**
+	 * Called when a client presents a rotated or revoked refresh token outside
+	 * `refreshTokenReuseInterval`, before the provider revokes every refresh token
+	 * the user holds for that client.
+	 *
+	 * Return `true` if you revoked the compromised grant yourself. The provider
+	 * then skips its own revocation. With any other result, or if the callback
+	 * throws, the provider revokes as usual. The request fails with
+	 * `invalid_grant` in every case.
+	 *
+	 * Runs only on the token endpoint, after the client is authenticated and any
+	 * DPoP proof is checked.
+	 */
+	onRefreshTokenReuse?: (info: {
+		/** The token request's endpoint context */
+		ctx: GenericEndpointContext;
+		/** The authenticated client the refresh token was issued to */
+		client: SchemaClient<Scopes>;
+		/** The stored refresh token that was reused */
+		refreshToken: OAuthRefreshToken<Scopes> & { id: string };
+	}) => Awaitable<boolean>;
+	/**
 	 * The amount of time in seconds that the authorization code is valid for.
 	 *
 	 * @default 600 (10 minutes) - Recommended by the OIDC spec

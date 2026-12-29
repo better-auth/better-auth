@@ -599,14 +599,9 @@ function grantRevokedDuringIssuance() {
  * Access tokens are deleted first so the parent rows' foreign-key children
  * do not block the refresh-row delete.
  *
- * TODO(invalidate-family-race): the two `deleteMany` calls are not atomic
- * with respect to each other. Between them, a concurrent rotation in a
- * different worker can `create` a fresh refresh row (and, immediately after,
- * an access-token row referencing it) for the same (client, user) pair,
- * leaving the family partially rebuilt and the new refresh row orphaned of
- * any deletion. Closing this window requires the same transactional adapter
- * contract tracked under FIXME(strict-family-invalidation) in
- * `createRefreshToken`.
+ * A rotation in flight stores its replacement before it consumes the presented
+ * token. If this delete removes the presented token first, that rotation fails
+ * and removes its own replacement. See `rotateRefreshToken`.
  *
  * @internal
  */
@@ -667,6 +662,10 @@ async function revokeTokensIssuedForAuthorizationCode(
 	await deleteIssuedTokens("oauthAccessToken");
 }
 
+/**
+ * Stores a new refresh token. On a rotation, the presented token stays usable
+ * until {@link rotateRefreshToken} consumes it.
+ */
 async function createRefreshToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -696,97 +695,166 @@ async function createRefreshToken(
 		token,
 		"refresh_token",
 	);
-	const newRow = {
-		token: storedToken,
-		clientId: client.clientId,
-		sessionId,
-		userId: user.id,
-		referenceId,
-		authorizationCodeId,
-		authTime,
-		confirmation,
-		requestedUserInfoClaims: requestedUserInfoClaims?.length
-			? requestedUserInfoClaims
-			: undefined,
-		scopes,
-		resources,
-		createdAt: new Date(iat * 1000),
-		expiresAt: new Date(exp * 1000),
-	};
-
-	// Initial issuance (no rotation): single insert.
-	if (!originalRefresh?.id) {
-		const refreshToken = await ctx.context.adapter.create<
-			OAuthRefreshToken<Scope[]> & { id: string }
-		>({
-			model: "oauthRefreshToken",
-			data: newRow,
-		});
-		return {
-			id: refreshToken.id,
-			token: await encodeRefreshToken(opts, token, sessionId),
-		};
-	}
-
-	// Rotation: atomic compare-and-swap on the parent row. Concurrent
-	// rotations against the same parent both observe `revoked === null` on
-	// the read in `handleRefreshTokenGrant`, but only one wins this update.
-	// The loser fails closed with `invalid_grant`; the parent row is now
-	// revoked, so any subsequent reuse of the original refresh token is handled
-	// by the replay/invalid-grant path in `handleRefreshTokenGrant`.
-	//
-	// FIXME(strict-family-invalidation): RFC 9700 §4.14 prescribes
-	// immediate family invalidation on detected concurrent redemption.
-	// Doing that here requires wrapping the entire mint chain
-	// (CAS + create-refresh + create-access) in a real database
-	// transaction so the race-loser's family delete cannot interleave
-	// with the winner's still-in-flight inserts. Tracked for a follow-up
-	// minor once the adapter contract exposes opt-in transactional
-	// rotation.
-	const rotatedAt = new Date(iat * 1000);
-	const rotationUpdate: Record<string, unknown> = {
-		revoked: rotatedAt,
-		rotatedAt,
-	};
-	const reuseInterval = opts.refreshTokenReuseInterval ?? 0;
-	if (reuseInterval > 0) {
-		rotationUpdate.rotationReplayExpiresAt = new Date(
-			(iat + reuseInterval) * 1000,
-		);
-	}
-	const won = await ctx.context.adapter.incrementOne<{ id: string }>({
-		model: "oauthRefreshToken",
-		where: [
-			{ field: "id", value: originalRefresh.id },
-			{ field: "revoked", operator: "eq", value: null },
-		],
-		increment: {},
-		set: rotationUpdate,
-	});
-
-	if (!won) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "invalid refresh token",
-			error: "invalid_grant",
-		});
-	}
-
+	// Encode before the insert, so a failing `formatRefreshToken.encrypt` leaves
+	// no row behind.
+	const encodedToken = await encodeRefreshToken(opts, token, sessionId);
 	const refreshToken = await ctx.context.adapter.create<
 		OAuthRefreshToken<Scope[]> & { id: string }
 	>({
 		model: "oauthRefreshToken",
-		data: newRow,
+		data: {
+			token: storedToken,
+			clientId: client.clientId,
+			sessionId,
+			userId: user.id,
+			referenceId,
+			authorizationCodeId,
+			authTime,
+			confirmation,
+			requestedUserInfoClaims: requestedUserInfoClaims?.length
+				? requestedUserInfoClaims
+				: undefined,
+			scopes,
+			resources,
+			createdAt: new Date(iat * 1000),
+			expiresAt: new Date(exp * 1000),
+		},
 	});
+	return { id: refreshToken.id, token: encodedToken };
+}
 
-	return {
-		id: refreshToken.id,
-		token: await encodeRefreshToken(opts, token, sessionId),
-	};
+/**
+ * Consumes the presented refresh token once every token that replaces it is
+ * ready. The replay record is part of the same write, so it only ever
+ * describes a rotation whose replacement is stored.
+ *
+ * The write is an atomic compare-and-swap on the parent row. Concurrent
+ * rotations of the same parent all read `revoked === null` in
+ * `handleRefreshTokenGrant`, but only one wins. A loser, or a rotation whose
+ * parent was revoked or deleted in the meantime, removes the replacement it
+ * stored and fails with `invalid_grant`.
+ *
+ * FIXME(strict-family-invalidation): RFC 9700 §4.14 prescribes immediate
+ * family invalidation on detected concurrent redemption. Doing that here
+ * requires wrapping the entire mint chain in a real database transaction, so
+ * the race-loser's family delete cannot interleave with the winner's
+ * still-in-flight inserts. Tracked for a follow-up minor once the adapter
+ * contract exposes opt-in transactional rotation.
+ */
+async function rotateRefreshToken(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	params: {
+		originalRefresh: OAuthRefreshToken<Scope[]> & { id: string };
+		replacementId: string;
+		iat: number;
+		replay: RefreshTokenRotationReplay;
+	},
+) {
+	const rotatedAt = new Date(params.iat * 1000);
+	const rotation: Record<string, unknown> = { revoked: rotatedAt, rotatedAt };
+	const consumeOriginal = (set: Record<string, unknown>) =>
+		ctx.context.adapter.incrementOne<{ id: string }>({
+			model: "oauthRefreshToken",
+			where: [
+				{ field: "id", value: params.originalRefresh.id },
+				{ field: "revoked", operator: "eq", value: null },
+			],
+			increment: {},
+			set,
+		});
+
+	const reuseInterval = opts.refreshTokenReuseInterval ?? 0;
+	let replayResponse: string | undefined;
+	if (reuseInterval > 0) {
+		rotation.rotationReplayExpiresAt = new Date(
+			(params.iat + reuseInterval) * 1000,
+		);
+		try {
+			replayResponse = await encryptRefreshTokenRotationReplay(
+				ctx,
+				params.replay,
+			);
+		} catch (error) {
+			// The replay record is best effort: rotate without it.
+			ctx.context.logger.error(
+				"failed to encrypt refresh token rotation replay",
+				error,
+			);
+		}
+	}
+
+	// Only a write that carried the replay record can hand this replacement to a
+	// retry. If that write threw, it may still have been applied, so the
+	// replacement must stay. In every other case nobody can receive it.
+	let replayMayBeStored = false;
+	let won: { id: string } | null;
+	try {
+		if (replayResponse === undefined) {
+			won = await consumeOriginal(rotation);
+		} else {
+			try {
+				won = await consumeOriginal({
+					...rotation,
+					rotationReplayResponse: replayResponse,
+				});
+			} catch (error) {
+				ctx.context.logger.error(
+					"failed to store refresh token rotation replay",
+					error,
+				);
+				replayMayBeStored = true;
+				won = await consumeOriginal(rotation);
+			}
+		}
+	} catch (error) {
+		if (!replayMayBeStored) {
+			await discardReplacementTokens(ctx, params.replacementId);
+		}
+		throw error;
+	}
+	if (won) return;
+
+	if (!replayMayBeStored) {
+		await discardReplacementTokens(ctx, params.replacementId);
+	}
+	throw new APIError("BAD_REQUEST", {
+		error_description: "invalid refresh token",
+		error: "invalid_grant",
+	});
+}
+
+/**
+ * Removes the tokens a refresh stored but never returned to the client. The
+ * access token goes first, as it references the refresh token.
+ */
+async function discardReplacementTokens(
+	ctx: GenericEndpointContext,
+	replacementId: string,
+) {
+	try {
+		await ctx.context.adapter.deleteMany({
+			model: "oauthAccessToken",
+			where: [{ field: "refreshId", value: replacementId }],
+		});
+		await ctx.context.adapter.deleteMany({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: replacementId }],
+		});
+	} catch (error) {
+		// Nobody received these tokens, so report the original failure instead.
+		ctx.context.logger.error(
+			"failed to remove unissued refresh token replacement",
+			error,
+		);
+	}
 }
 
 type CreateUserTokensParams = OAuthTokenIssueParams & {
 	grantType: GrantType;
 	authorizationCodeId?: string;
+	/** The policy already resolved for this client, scopes, and resources. */
+	resourcePolicy?: ResolvedResourcePolicy;
 };
 
 interface ResourceGrantIssuance {
@@ -812,13 +880,17 @@ async function resolveResourceGrantIssuance(
 		refreshToken?: OAuthRefreshToken<Scope[]> & { id: string };
 		iat: number;
 		scopeExpiresAtSeconds: number;
+		/** The policy already resolved for this client, scopes, and resources. */
+		resourcePolicy?: ResolvedResourcePolicy;
 	},
 ): Promise<ResourceGrantIssuance> {
-	const resourcePolicy = await resolveResourcePolicy(ctx, opts, {
-		resource: params.resources,
-		clientId: params.clientId,
-		requestedScopes: params.requestedScopes,
-	});
+	const resourcePolicy =
+		params.resourcePolicy ??
+		(await resolveResourcePolicy(ctx, opts, {
+			resource: params.resources,
+			clientId: params.clientId,
+			requestedScopes: params.requestedScopes,
+		}));
 	const resourceExpiresAtSeconds =
 		resourcePolicy.accessTokenTtl !== null
 			? params.iat + resourcePolicy.accessTokenTtl
@@ -1139,28 +1211,6 @@ function isWithinRefreshTokenReuseInterval(
 	);
 }
 
-async function storeRefreshTokenRotationReplay(
-	ctx: GenericEndpointContext,
-	opts: OAuthOptions<Scope[]>,
-	refreshToken: OAuthRefreshToken<Scope[]> & { id: string },
-	request: RefreshTokenRotationReplayRequest,
-	response: OAuthTokenResponse,
-) {
-	if ((opts.refreshTokenReuseInterval ?? 0) <= 0) {
-		return;
-	}
-	await ctx.context.adapter.update({
-		model: "oauthRefreshToken",
-		where: [{ field: "id", value: refreshToken.id }],
-		update: {
-			rotationReplayResponse: await encryptRefreshTokenRotationReplay(ctx, {
-				request,
-				response,
-			}),
-		},
-	});
-}
-
 async function getRefreshTokenRotationReplay(
 	ctx: GenericEndpointContext,
 	refreshToken: OAuthRefreshToken<Scope[]>,
@@ -1276,6 +1326,7 @@ async function createUserTokens(
 		refreshToken: params.refreshToken,
 		iat,
 		scopeExpiresAtSeconds: scopeExp,
+		resourcePolicy: params.resourcePolicy,
 	});
 	const audienceClaim = grantIssuance.audienceClaim;
 	const effectiveScopes = grantIssuance.effectiveScopes;
@@ -1357,30 +1408,6 @@ async function createUserTokens(
 		existingRefreshToken?.requestedUserInfoClaims ??
 		[];
 
-	// Refresh token may need to be created beforehand for id field
-	const earlyRefreshToken =
-		isRefreshToken && user && !isJwtAccessToken
-			? await createRefreshToken(
-					ctx,
-					opts,
-					user,
-					referenceId,
-					params.authorizationCodeId,
-					client,
-					effectiveScopes,
-					{
-						iat,
-						exp: refreshTokenExp,
-						sid: sessionId,
-					},
-					existingRefreshToken,
-					authTime,
-					refreshResources,
-					confirmation,
-					requestedUserInfoClaims,
-				)
-			: undefined;
-
 	// Enriched (non-AS-owned) access-token claims, resolved once for the JWT
 	// mint. Opaque tokens persist no claims and re-derive the same set at
 	// introspection through this same resolver, so the formats cannot drift.
@@ -1401,84 +1428,110 @@ async function createUserTokens(
 			})
 		: undefined;
 
-	// Create access token and refresh token in parallel
-	const [accessToken, refreshToken] = await Promise.all([
-		isJwtAccessToken
-			? createJwtAccessToken(
-					ctx,
-					opts,
-					user,
-					client,
-					audienceClaim,
-					effectiveScopes,
-					{
-						iat,
-						exp,
-						sid: sessionId,
-						signingAlgorithm: grantIssuance.signingAlgorithm,
-						signingKeyId: grantIssuance.signingKeyId,
-						accessTokenClaims,
-						confirmation,
-					},
-				)
-			: createOpaqueAccessToken(
-					ctx,
-					opts,
-					user,
-					client,
-					effectiveScopes,
-					{
-						iat,
-						exp,
-						sid: sessionId,
-					},
-					params?.resources,
-					referenceId,
-					params.authorizationCodeId,
-					earlyRefreshToken?.id,
-					confirmation,
-					requestedUserInfoClaims,
-				),
-		earlyRefreshToken
-			? earlyRefreshToken
-			: isRefreshToken && user
-				? createRefreshToken(
+	let refreshTokenInsert: ReturnType<typeof createRefreshToken> | undefined;
+	const issueRefreshToken = () => {
+		if (!isRefreshToken || !user) return undefined;
+		refreshTokenInsert = createRefreshToken(
+			ctx,
+			opts,
+			user,
+			referenceId,
+			params.authorizationCodeId,
+			client,
+			effectiveScopes,
+			{
+				iat,
+				exp: refreshTokenExp,
+				sid: sessionId,
+			},
+			existingRefreshToken,
+			authTime,
+			refreshResources,
+			confirmation,
+			requestedUserInfoClaims,
+		);
+		return refreshTokenInsert;
+	};
+
+	const issueTokens = async () => {
+		// An opaque access token references the refresh token's id
+		const earlyRefreshToken = isJwtAccessToken
+			? undefined
+			: await issueRefreshToken();
+
+		// Create access token and refresh token in parallel
+		const [accessToken, refreshToken] = await Promise.all([
+			isJwtAccessToken
+				? createJwtAccessToken(
 						ctx,
 						opts,
 						user,
-						referenceId,
-						params.authorizationCodeId,
+						client,
+						audienceClaim,
+						effectiveScopes,
+						{
+							iat,
+							exp,
+							sid: sessionId,
+							signingAlgorithm: grantIssuance.signingAlgorithm,
+							signingKeyId: grantIssuance.signingKeyId,
+							accessTokenClaims,
+							confirmation,
+						},
+					)
+				: createOpaqueAccessToken(
+						ctx,
+						opts,
+						user,
 						client,
 						effectiveScopes,
 						{
 							iat,
-							exp: refreshTokenExp,
+							exp,
 							sid: sessionId,
 						},
-						existingRefreshToken,
-						authTime,
-						refreshResources,
+						params?.resources,
+						referenceId,
+						params.authorizationCodeId,
+						earlyRefreshToken?.id,
 						confirmation,
 						requestedUserInfoClaims,
-					)
-				: undefined,
-	]);
+					),
+			earlyRefreshToken ?? issueRefreshToken(),
+		]);
 
-	// ID token created after access token so at_hash can be computed
-	const idToken = isIdToken
-		? await createIdToken(
-				ctx,
-				opts,
-				user,
-				client,
-				effectiveScopes,
-				nonce,
-				sessionId,
-				authTime,
-				accessToken,
-				additionalIdTokenClaims,
-			)
-		: undefined;
+		// ID token created after access token so at_hash can be computed
+		const idToken = isIdToken
+			? await createIdToken(
+					ctx,
+					opts,
+					user,
+					client,
+					effectiveScopes,
+					nonce,
+					sessionId,
+					authTime,
+					accessToken,
+					additionalIdTokenClaims,
+				)
+			: undefined;
+
+		return { accessToken, refreshToken, idToken };
+	};
+
+	let issued: Awaited<ReturnType<typeof issueTokens>>;
+	try {
+		issued = await issueTokens();
+	} catch (error) {
+		// The presented refresh token is not consumed yet, so the client can retry
+		// with it. Remove the replacement, whose insert may still be in flight.
+		if (existingRefreshToken) {
+			const replacement = await refreshTokenInsert?.catch(() => undefined);
+			if (replacement) await discardReplacementTokens(ctx, replacement.id);
+		}
+		throw error;
+	}
+	const { accessToken, refreshToken, idToken } = issued;
 
 	const responseBody: OAuthTokenResponse = {
 		...customFields,
@@ -1492,24 +1545,19 @@ async function createUserTokens(
 		id_token: idToken,
 	};
 	if (existingRefreshToken?.id && refreshToken?.id) {
-		try {
-			await storeRefreshTokenRotationReplay(
-				ctx,
-				opts,
-				existingRefreshToken,
-				buildRefreshTokenRotationReplayRequest({
+		await rotateRefreshToken(ctx, opts, {
+			originalRefresh: existingRefreshToken,
+			replacementId: refreshToken.id,
+			iat,
+			replay: {
+				request: buildRefreshTokenRotationReplayRequest({
 					effectiveScopes,
 					requestedResources: params.resources,
 					confirmation,
 				}),
-				responseBody,
-			);
-		} catch (error) {
-			ctx.context.logger.error(
-				"failed to store refresh token rotation replay",
-				error,
-			);
-		}
+				response: responseBody,
+			},
+		});
 	}
 	return ctx.json(responseBody);
 }
@@ -1974,6 +2022,50 @@ async function handleClientCredentialsGrant(
 	});
 }
 
+async function findRefreshToken(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	refreshToken: string,
+) {
+	const decoded = await decodeRefreshToken(opts, refreshToken);
+	return ctx.context.adapter.findOne<
+		OAuthRefreshToken<Scope[]> & { id: string }
+	>({
+		model: "oauthRefreshToken",
+		where: [
+			{
+				field: "token",
+				value: await getStoredToken(
+					opts.storeTokens,
+					decoded.token,
+					"refresh_token",
+				),
+			},
+		],
+	});
+}
+
+/**
+ * Whether `onRefreshTokenReuse` revoked the reused token's grant itself. A hook
+ * that fails has not, so the caller revokes the whole family.
+ */
+async function isRefreshTokenReuseHandled(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	client: SchemaClient<Scope[]>,
+	refreshToken: OAuthRefreshToken<Scope[]> & { id: string },
+) {
+	if (!opts.onRefreshTokenReuse) return false;
+	try {
+		return (
+			(await opts.onRefreshTokenReuse({ ctx, client, refreshToken })) === true
+		);
+	} catch (error) {
+		ctx.context.logger.error("onRefreshTokenReuse failed", error);
+		return false;
+	}
+}
+
 /**
  * Obtains new Session Jwt and Refresh Tokens using a refresh token
  *
@@ -2022,10 +2114,9 @@ async function handleRefreshTokenGrant(
 		});
 	}
 
-	/** Verify Client (RFC 6749 §5.2: an unknown or unauthenticated client is
-	 * `invalid_client`, so resolve it before the refresh token lookup can
-	 * report `invalid_grant`). */
-	const client = await validateClientCredentials(
+	// Read the client and the refresh token together. Neither read needs the
+	// other.
+	const clientValidation = validateClientCredentials(
 		ctx,
 		opts,
 		client_id,
@@ -2035,24 +2126,12 @@ async function handleRefreshTokenGrant(
 		"refresh_token",
 		authMethod,
 	);
-
-	const decodedRefresh = await decodeRefreshToken(opts, refresh_token);
-
-	const refreshToken = await ctx.context.adapter.findOne<
-		OAuthRefreshToken<Scope[]> & { id: string }
-	>({
-		model: "oauthRefreshToken",
-		where: [
-			{
-				field: "token",
-				value: await getStoredToken(
-					opts.storeTokens,
-					decodedRefresh.token,
-					"refresh_token",
-				),
-			},
-		],
-	});
+	const refreshTokenLookup = findRefreshToken(ctx, opts, refresh_token);
+	await Promise.allSettled([clientValidation, refreshTokenLookup]);
+	// RFC 6749 §5.2: an unknown or unauthenticated client is `invalid_client`, so
+	// report it before the refresh token lookup can report anything.
+	const client = await clientValidation;
+	const refreshToken = await refreshTokenLookup;
 
 	// Check refresh
 	if (!refreshToken) {
@@ -2145,22 +2224,37 @@ async function handleRefreshTokenGrant(
 			grantIssuance: { dpopBoundAccessTokensRequired: false },
 			refreshToken,
 		});
-		await invalidateRefreshFamily(ctx, client_id, refreshToken.userId);
+		if (!(await isRefreshTokenReuseHandled(ctx, opts, client, refreshToken))) {
+			await invalidateRefreshFamily(ctx, client_id, refreshToken.userId);
+		}
 		throw new APIError("BAD_REQUEST", {
 			error_description: "invalid refresh token",
 			error: "invalid_grant",
 		});
 	}
 
-	const user = await ctx.context.internalAdapter.findUserById(
+	const grantedScopes = requestedScopes ?? scopes;
+	const grantedResources = resources ?? refreshToken.resources;
+
+	// Read the user and the resource policy together. A missing user is still
+	// reported before a policy error.
+	const userLookup = ctx.context.internalAdapter.findUserById(
 		refreshToken.userId,
 	);
+	const policyLookup = resolveResourcePolicy(ctx, opts, {
+		resource: grantedResources,
+		clientId: client.clientId,
+		requestedScopes: grantedScopes,
+	});
+	await Promise.allSettled([userLookup, policyLookup]);
+	const user = await userLookup;
 	if (!user) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: "user not found",
 			error: "invalid_request",
 		});
 	}
+	const resourcePolicy = await policyLookup;
 
 	const authTime =
 		refreshToken.authTime != null
@@ -2170,14 +2264,15 @@ async function handleRefreshTokenGrant(
 	// Generate new tokens
 	return createUserTokens(ctx, opts, {
 		client,
-		scopes: requestedScopes ?? scopes,
+		scopes: grantedScopes,
 		user,
 		grantType: "refresh_token",
 		referenceId: refreshToken.referenceId,
 		authorizationCodeId: refreshToken.authorizationCodeId,
 		sessionId: session.sessionId,
 		refreshToken,
-		resources: resources ?? refreshToken.resources,
+		resources: grantedResources,
+		resourcePolicy,
 		authTime,
 		requestedUserInfoClaims: refreshToken.requestedUserInfoClaims,
 	});

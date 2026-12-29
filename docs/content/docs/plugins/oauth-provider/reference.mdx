@@ -251,6 +251,10 @@ Shorter access token lifetimes per scope. The earliest expiry wins.
 
 Seconds a rotated refresh token can replay the same response. Defaults to `0`. See [Refresh tokens](/docs/plugins/oauth-provider/tokens#refresh-tokens).
 
+`onRefreshTokenReuse` <span className="opacity-70">`({ ctx, client, refreshToken }) => Awaitable<boolean>`</span>
+
+Runs when a rotated or revoked refresh token is reused outside `refreshTokenReuseInterval`. Return `true` to skip the provider's own revocation. See [Refresh token reuse](/docs/plugins/oauth-provider/tokens#refresh-token-reuse).
+
 `formatRefreshToken` <span className="opacity-70">`{ encrypt, decrypt }`</span>
 
 Custom refresh token encoding sent to clients.

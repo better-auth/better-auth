@@ -179,6 +179,34 @@ oauthProvider({
 
 Introspection and revocation also pass values that are not refresh tokens to `decrypt`, such as an access token or an unknown string. For a value your format cannot decode, throw a JOSE error, as `compactDecrypt` does. The endpoint then treats the value as an unknown token. A key set failure (`JWKSTimeout`, `JWKSInvalid`, or `JWKSMultipleMatchingKeys`) and any other error are treated as a failure of `decrypt` and return a server error.
 
+### Refresh token reuse
+
+By default, a replay revokes every refresh token the user holds for that client. A user who authorized the same client twice, such as from two devices, loses both grants. To revoke less, set `onRefreshTokenReuse`. It runs before the provider's own revocation and receives the endpoint context, the authenticated client, and the stored refresh token.
+
+Return `true` only after you have revoked the compromised grant. The provider then skips its own revocation. If the callback returns `false` or throws, the provider revokes as usual. The refresh fails with `invalid_grant` in every case.
+
+This example revokes the stored refresh tokens and opaque access tokens of the grant the reused token came from. Every token issued from the same authorization code shares its `authorizationCodeId`. JWT access tokens are not stored, so they stay valid until they expire. This is also true of the provider's own revocation. A token with no `authorizationCodeId`, such as one from a device authorization grant, falls back to the provider's revocation of every refresh token the user holds for the client:
+
+```ts title="auth.ts"
+oauthProvider({
+  onRefreshTokenReuse: async ({ ctx, refreshToken }) => {
+    // Device authorization grants have no authorization code
+    if (!refreshToken.authorizationCodeId) return false;
+    const where = [
+      { field: "authorizationCodeId", value: refreshToken.authorizationCodeId },
+    ];
+    // Access tokens reference refresh tokens, so delete them first
+    await ctx.context.adapter.deleteMany({ model: "oauthAccessToken", where });
+    await ctx.context.adapter.deleteMany({ model: "oauthRefreshToken", where });
+    // A refresh in flight can store an access token between the two deletes
+    await ctx.context.adapter.deleteMany({ model: "oauthAccessToken", where });
+    return true;
+  },
+})
+```
+
+The callback does not run for a retry inside `refreshTokenReuseInterval`, or when a revoked token is sent to the revocation endpoint.
+
 ## PKCE
 
 PKCE ([RFC 7636](https://datatracker.ietf.org/doc/html/rfc7636#section-1)) is **required** for every authorization code flow, and only the `S256` method is accepted. To let an admin-created confidential client skip PKCE, set `require_pkce: false` on it. That client then has no protection against intercepted or injected authorization codes beyond its secret and `state` ([RFC 9700 §2.1.1](https://datatracker.ietf.org/doc/html/rfc9700#section-2.1.1)). Public clients cannot opt out. For dynamically registered confidential clients, set the default with `clientRegistrationRequirePKCE`.
