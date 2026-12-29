@@ -6,7 +6,7 @@ import type {
 import { createAuthMiddleware } from "@better-auth/core/api";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../test-utils/test-instance";
-import { createAuthEndpoint, getEndpoints } from "./index";
+import { APIError, createAuthEndpoint, getEndpoints } from "./index";
 
 describe("getEndpoints", () => {
 	it("should await promise-based context before passing to middleware", async () => {
@@ -343,6 +343,180 @@ describe("onAPIError.onError", () => {
 			expect.stringContaining("onAPIError.onError"),
 			expect.anything(),
 		);
+	});
+
+	it("returns a custom Response returned synchronously by the hook", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			onAPIError: {
+				onError(error) {
+					return Response.json(
+						{
+							code: "DB_CONSTRAINT",
+							message: error instanceof Error ? error.message : "unknown",
+						},
+						{
+							status: 400,
+							headers: { "x-handled-by": "onError" },
+						},
+					);
+				},
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/fail"),
+		);
+
+		expect(response.status).toBe(400);
+		expect(response.headers.get("x-handled-by")).toBe("onError");
+		expect(await response.json()).toEqual({
+			code: "DB_CONSTRAINT",
+			message: "unexpected failure",
+		});
+	});
+
+	it("returns a custom Response returned asynchronously by the hook", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			onAPIError: {
+				async onError() {
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					return Response.redirect(
+						"http://localhost:3000/error?code=email_change_blocked",
+						302,
+					);
+				},
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/fail"),
+		);
+
+		expect(response.status).toBe(302);
+		expect(response.headers.get("location")).toBe(
+			"http://localhost:3000/error?code=email_change_blocked",
+		);
+	});
+
+	it("converts a synchronously returned APIError into a Response", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			onAPIError: {
+				onError() {
+					return new APIError(
+						"CONFLICT",
+						{
+							code: "EMAIL_TRIGGER_REJECTED",
+							message: "Email cannot be updated",
+						},
+						{ "x-error-source": "db-trigger" },
+					);
+				},
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/fail"),
+		);
+
+		expect(response.status).toBe(409);
+		expect(response.headers.get("x-error-source")).toBe("db-trigger");
+		expect(await response.json()).toEqual({
+			code: "EMAIL_TRIGGER_REJECTED",
+			message: "Email cannot be updated",
+		});
+	});
+
+	it("converts an asynchronously returned APIError into a Response", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			onAPIError: {
+				async onError() {
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					return new APIError(
+						"SERVICE_UNAVAILABLE",
+						{
+							code: "DB_UNAVAILABLE",
+							message: "Database temporarily unavailable",
+						},
+						{ "retry-after": "30" },
+					);
+				},
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/fail"),
+		);
+
+		expect(response.status).toBe(503);
+		expect(response.headers.get("retry-after")).toBe("30");
+		expect(await response.json()).toEqual({
+			code: "DB_UNAVAILABLE",
+			message: "Database temporarily unavailable",
+		});
+	});
+
+	it("keeps the original 500 response when a sync hook returns undefined", async () => {
+		const observed: unknown[] = [];
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			onAPIError: {
+				onError(error) {
+					observed.push(error);
+				},
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/fail"),
+		);
+
+		expect(response.status).toBe(500);
+		expect(observed).toHaveLength(1);
+		expect(observed[0]).toBeInstanceOf(Error);
+	});
+
+	it("logs a synchronously thrown error from the hook and keeps the original 500 response", async () => {
+		const log = vi.fn();
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			logger: { log },
+			onAPIError: {
+				onError() {
+					throw new Error("sync hook crash");
+				},
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/fail"),
+		);
+
+		expect(response.status).toBe(500);
+		expect(log).toHaveBeenCalledWith(
+			"error",
+			expect.stringContaining("onAPIError.onError"),
+			expect.anything(),
+		);
+	});
+
+	it("still rethrows when onAPIError.throw is true", async () => {
+		const onError = vi.fn(() => new Response("handled", { status: 400 }));
+		const { auth } = await getTestInstance({
+			plugins: [failingPlugin],
+			onAPIError: {
+				throw: true,
+				onError,
+			},
+		});
+
+		await expect(
+			auth.handler(new Request("http://localhost:3000/api/auth/fail")),
+		).rejects.toThrow("unexpected failure");
+		expect(onError).not.toHaveBeenCalled();
 	});
 });
 
