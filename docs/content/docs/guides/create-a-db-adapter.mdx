@@ -441,11 +441,11 @@ Then create a test file using `testAdapter` and `createTestSuite`:
 import { testAdapter, createTestSuite } from "@better-auth/test-utils/adapter";
 import { myAdapter } from "./my-adapter";
 
-const normalTestSuite = createTestSuite("Normal", ({ test, adapter }) => [
-  test("should create and find a user", async () => {
+const normalTestSuite = createTestSuite("Normal", {}, ({ adapter }) => ({
+  "should create and find a user": async () => {
     // Write your adapter tests here using the adapter instance
-  }),
-]);
+  },
+}));
 
 const { execute } = await testAdapter({
   adapter: (options) => {

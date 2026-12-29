@@ -739,6 +739,7 @@ import { auth } from "@/lib/auth"
 
 const apiKey = await auth.api.createApiKey({
   body: {
+    userId: "user-id", // the user that owns the key
     metadata: { // [!code highlight]
       plan: "premium", // [!code highlight]
     }, // [!code highlight]
@@ -752,10 +753,11 @@ You can then retrieve the metadata from the API key object.
 import { auth } from "@/lib/auth"
 
 const apiKey = await auth.api.getApiKey({
-  body: {
-    keyId: "your_api_key_id_here",
+  query: {
+    id: "your_api_key_id_here",
   },
+  headers: await headers(), // headers containing the user's session token
 });
 
-console.log(apiKey.metadata.plan); // "premium"
+console.log(apiKey.metadata?.plan); // "premium"
 ```

@@ -111,7 +111,9 @@ When `registration.requireSession` is `false`, passkey registration can be initi
 
 ```ts
 await auth.api.generatePasskeyRegistrationOptions({
-  context: "signed-registration-token",
+  query: {
+    context: "signed-registration-token",
+  },
 })
 ```
 
