@@ -51,7 +51,7 @@
     }
   },
   "dependencies": {
-    "@noble/hashes": "^2.2.0",
+    "@noble/hashes": "^2.5.0",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -60,7 +60,7 @@
     "@better-auth/sso": "workspace:*",
     "@better-auth/test-utils": "workspace:*",
     "kysely": "catalog:",
-    "oauth2-mock-server": "^9.0.0",
+    "oauth2-mock-server": "^9.5.0",
     "tsdown": "catalog:"
   },
   "peerDependencies": {

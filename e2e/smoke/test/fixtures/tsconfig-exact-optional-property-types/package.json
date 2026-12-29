@@ -19,6 +19,6 @@
     "@better-auth/scim": "workspace:*",
     "@better-auth/sso": "workspace:*",
     "@better-auth/stripe": "workspace:*",
-    "stripe": "^23.0.0"
+    "stripe": "^23.3.0"
   }
 }

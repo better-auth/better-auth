@@ -10,12 +10,12 @@
   },
   "dependencies": {
     "better-auth": "workspace:*",
-    "nuxt": "4.6.4"
+    "nuxt": "4.7.1"
   },
   "devDependencies": {
-    "@nuxt/test-utils": "4.3.1",
-    "@playwright/test": "~1.64.1",
+    "@nuxt/test-utils": "4.5.0",
+    "@playwright/test": "~1.66.0",
     "typescript": "catalog:",
-    "vue-tsc": "3.3.11"
+    "vue-tsc": "3.4.2"
   }
 }

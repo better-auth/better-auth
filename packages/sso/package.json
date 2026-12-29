@@ -67,9 +67,9 @@
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
     "fast-xml-parser": "^5.12.1",
-    "jose": "^6.2.3",
-    "samlify": "^2.13.1",
-    "tldts": "^7.4.3",
+    "jose": "^6.3.1",
+    "samlify": "^2.15.1",
+    "tldts": "^7.6.9",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -81,9 +81,9 @@
     "better-auth": "workspace:*",
     "better-call": "catalog:",
     "body-parser": "^2.3.0",
-    "express": "^5.2.1",
+    "express": "^5.3.0",
     "kysely": "catalog:",
-    "oauth2-mock-server": "^9.0.0",
+    "oauth2-mock-server": "^9.5.0",
     "tsdown": "catalog:"
   },
   "peerDependencies": {

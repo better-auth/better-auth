@@ -20,7 +20,7 @@
     "esbuild": "^0.28.1",
     "ioredis": "^6.2.0",
     "msw": "^2.14.6",
-    "oauth4webapi": "3.8.8"
+    "oauth4webapi": "3.8.9"
   },
   "scripts": {
     "e2e:smoke": "node --test ./test/*.spec.ts"

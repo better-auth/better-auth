@@ -67,7 +67,7 @@
     "@better-auth/core": "workspace:*",
     "better-auth": "workspace:*",
     "better-call": "catalog:",
-    "stripe": "^23.0.0",
+    "stripe": "^23.3.0",
     "tsdown": "catalog:"
   },
   "peerDependencies": {

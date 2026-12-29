@@ -18,7 +18,7 @@
   },
   "devDependencies": {
     "@better-auth-test/test-utils": "workspace:*",
-    "@playwright/test": "~1.64.1",
+    "@playwright/test": "~1.66.0",
     "@types/react": "catalog:react19",
     "@types/react-dom": "catalog:react19"
   }
