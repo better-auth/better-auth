@@ -553,15 +553,16 @@ See [Error codes](#error-codes) for the full list, including platform and provid
 
 **Auth, plan, and request**
 
-| Code                         | Meaning                                                |
-| ---------------------------- | ------------------------------------------------------ |
-| `MISSING_API_KEY`            | API key is missing                                     |
-| `INVALID_API_KEY`            | API key is invalid or does not match a project         |
-| `API_KEY_LOOKUP_UNAVAILABLE` | Temporary failure validating the API key — retry later |
-| `EMAIL_DISABLED`             | Email is not enabled for the project                   |
-| `PLAN_UPGRADE_REQUIRED`      | Plan does not include transactional email              |
-| `VALIDATION_ERROR`           | Request body failed validation                         |
-| `TEMPLATE_NOT_FOUND`         | Unknown template id                                    |
+| Code                            | Meaning                                                          |
+| ------------------------------- | ---------------------------------------------------------------- |
+| `MISSING_API_KEY`               | API key is missing                                               |
+| `INVALID_API_KEY`               | API key is invalid or does not match a project                   |
+| `API_KEY_LOOKUP_UNAVAILABLE`    | Temporary failure validating the API key — retry later           |
+| `EMAIL_DISABLED`                | Email is not enabled for the project                             |
+| `EMAIL_PROVIDER_NOT_CONFIGURED` | Custom email provider is selected but credentials are incomplete |
+| `PLAN_UPGRADE_REQUIRED`         | Plan does not include transactional email                        |
+| `VALIDATION_ERROR`              | Request body failed validation                                   |
+| `TEMPLATE_NOT_FOUND`            | Unknown template id                                              |
 
 **Limits and quota**
 
