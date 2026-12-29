@@ -1,6 +1,7 @@
 import { logger } from "@better-auth/core/env";
 import type { Db } from "mongodb";
 import {
+	Collection,
 	MongoClient,
 	MongoErrorLabel,
 	MongoNetworkError,
@@ -8,8 +9,14 @@ import {
 	ObjectId,
 	UUID,
 } from "mongodb";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mongodbAdapter } from "./mongodb-adapter";
+
+// Creating an adapter starts index builds that nothing waits for. The tests
+// that close a real client would make them fail during a later test.
+beforeEach(() => {
+	vi.spyOn(Collection.prototype, "createIndex").mockResolvedValue("");
+});
 
 describe("mongodb-adapter", () => {
 	it("should create mongodb adapter", () => {
