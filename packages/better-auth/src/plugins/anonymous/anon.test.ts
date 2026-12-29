@@ -897,3 +897,57 @@ describe("anonymous sign-in origin validation", async () => {
 		expect(response.status).toBe(200);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13694
+ */
+describe("anonymous sign-in over a stale session cookie", async () => {
+	/** Applies `Set-Cookie` headers in order, the way a browser does. */
+	function applySetCookies(jar: Map<string, string>, res: Response) {
+		for (const header of res.headers.getSetCookie()) {
+			const [pair, ...attributes] = header.split(";");
+			const index = pair!.indexOf("=");
+			const name = pair!.slice(0, index).trim();
+			const value = pair!.slice(index + 1).trim();
+			const expired = attributes.some((attribute) =>
+				/^\s*max-age\s*=\s*0\s*$/i.test(attribute),
+			);
+			if (expired || !value) {
+				jar.delete(name);
+			} else {
+				jar.set(name, value);
+			}
+		}
+		return new Headers({
+			cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
+		});
+	}
+
+	for (const cookieCache of [false, true]) {
+		it(`keeps the new session after the old one was revoked${cookieCache ? " (cookie cache)" : ""}`, async () => {
+			const { auth, testUser } = await getTestInstance({
+				plugins: [anonymous()],
+				session: { cookieCache: { enabled: cookieCache } },
+			});
+			const signIn = (headers?: Headers) =>
+				auth.api.signInEmail({
+					body: { email: testUser.email, password: testUser.password },
+					headers,
+					asResponse: true,
+				});
+
+			const browserA = new Map<string, string>();
+			const browserB = new Map<string, string>();
+			const staleHeaders = applySetCookies(browserA, await signIn());
+			const otherHeaders = applySetCookies(browserB, await signIn());
+			await auth.api.revokeOtherSessions({ headers: otherHeaders });
+
+			const res = await signIn(staleHeaders);
+			expect(res.status).toBe(200);
+			const headers = applySetCookies(browserA, res);
+			expect(browserA.has("better-auth.session_token")).toBe(true);
+			const session = await auth.api.getSession({ headers });
+			expect(session?.user.email).toBe(testUser.email);
+		});
+	}
+});

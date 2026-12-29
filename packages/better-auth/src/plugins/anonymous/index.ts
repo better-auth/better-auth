@@ -46,9 +46,18 @@ async function resolveAnonymousSession(ctx: GenericEndpointContext): Promise<{
 	session: Session & Record<string, any>;
 	user: UserWithAnonymous & Record<string, any>;
 } | null> {
+	// This runs after the sign-in has written its session cookie. Read the
+	// request's session through a copy of the context, so the lookup can't
+	// change the response: for a session that no longer exists it would expire
+	// the session cookie and sign the browser straight back out.
+	const lookupCtx = {
+		...ctx,
+		responseHeaders: new Headers(),
+		context: { ...ctx.context, responseHeaders: undefined },
+	} as GenericEndpointContext;
 	const cookieSession = await getSessionFromCtx<{
 		isAnonymous: boolean | null;
-	}>(ctx, { disableRefresh: true });
+	}>(lookupCtx, { disableRefresh: true });
 	if (cookieSession?.user.isAnonymous) {
 		return {
 			session: cookieSession.session,
