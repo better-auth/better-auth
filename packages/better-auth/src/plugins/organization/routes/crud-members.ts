@@ -260,6 +260,24 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 	);
 };
 
+function assertOwnerCanBeRemoved(
+	ownerCount: number,
+	options: OrganizationOptions,
+) {
+	if (ownerCount <= 1) {
+		throw APIError.from(
+			"BAD_REQUEST",
+			ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
+		);
+	}
+	if (options.requireRoleChangeBeforeOwnerRemoval) {
+		throw APIError.from(
+			"BAD_REQUEST",
+			ORGANIZATION_ERROR_CODES.OWNER_ROLE_CHANGE_REQUIRED,
+		);
+	}
+}
+
 const removeMemberBodySchema = z.object({
 	memberIdOrEmail: z.string().meta({
 		description: "The ID or email of the member to remove",
@@ -380,12 +398,7 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				const owners = members.filter((member) =>
 					parseRoleList(member.role).includes(creatorRole),
 				);
-				if (owners.length <= 1) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
-					);
-				}
+				assertOwnerCanBeRemoved(owners.length, options);
 			}
 			const canDeleteMember = await hasPermission(
 				{
@@ -893,12 +906,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 				const owners = members.filter((member) =>
 					parseRoleList(member.role).includes(creatorRole),
 				);
-				if (owners.length <= 1) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
-					);
-				}
+				assertOwnerCanBeRemoved(owners.length, options);
 			}
 			await adapter.deleteMember({
 				memberId: member.id,

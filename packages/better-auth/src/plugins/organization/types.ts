@@ -58,6 +58,12 @@ export interface OrganizationOptions {
 	 */
 	creatorRole?: string | undefined;
 	/**
+	 * Require members to give up the creator role before they can leave
+	 * the organization or be removed, even when other owners remain.
+	 * @default false
+	 */
+	requireRoleChangeBeforeOwnerRemoval?: boolean | undefined;
+	/**
 	 * The maximum number of members allowed in an organization.
 	 *
 	 * You can also pass a function that returns the limit number

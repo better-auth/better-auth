@@ -2577,6 +2577,8 @@ await client.organization.create({
 
 **creatorRole**: `admin | owner` - The role of the user who creates the organization. By default, it's `owner`. You can set it to `admin`.
 
+**requireRoleChangeBeforeOwnerRemoval**: `boolean` - Set this to `true` to prevent members with the `creatorRole` from leaving or being removed, even if another owner remains. This also applies to members with multiple roles. Give another member the creator role if needed, then use `updateMemberRole` to remove that role from the departing member. Defaults to `false`.
+
 **membershipLimit**: `number` | `((user: User, organization: Organization) => Promise<number> | number)` - The maximum number of members allowed in an organization. By default, it's `100`. You can set it to any number you want or a function that returns the limit number.
 
 **sendInvitationEmail**: `async (data) => Promise<void>` - A function that sends an invitation email to the user.
