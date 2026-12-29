@@ -2758,3 +2758,61 @@ describe("phone number OTP issuance vetoed by a verification hook", () => {
 		expect(sendPasswordResetOTP).not.toHaveBeenCalled();
 	});
 });
+
+describe("phone-number options set to undefined", async () => {
+	let otp = "";
+
+	const { client } = await getTestInstance(
+		{
+			plugins: [
+				phoneNumber({
+					async sendOTP({ code }) {
+						otp = code;
+					},
+					expiresIn: undefined,
+					otpLength: undefined,
+					signUpOnVerification: {
+						getTempEmail(phoneNumber) {
+							return `temp-${phoneNumber}`;
+						},
+					},
+				}),
+			],
+		},
+		{
+			clientOptions: {
+				plugins: [phoneNumberClient()],
+			},
+		},
+	);
+
+	it("uses the default expiry and code length", async () => {
+		const sent = await client.phoneNumber.sendOtp({
+			phoneNumber: "+251911121315",
+		});
+		expect(sent.error).toBe(null);
+		expect(otp).toHaveLength(6);
+
+		const verified = await client.phoneNumber.verify({
+			phoneNumber: "+251911121315",
+			code: otp,
+		});
+		expect(verified.error).toBe(null);
+		expect(verified.data?.status).toBe(true);
+	});
+
+	it("expires the code after the default 300 seconds", async () => {
+		vi.useFakeTimers();
+		try {
+			await client.phoneNumber.sendOtp({ phoneNumber: "+251911121316" });
+			vi.advanceTimersByTime(300 * 1000 + 1);
+			const res = await client.phoneNumber.verify({
+				phoneNumber: "+251911121316",
+				code: otp,
+			});
+			expect(res.error?.status).toBe(400);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});

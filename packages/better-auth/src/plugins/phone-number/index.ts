@@ -28,9 +28,11 @@ declare module "@better-auth/core" {
 
 export const phoneNumber = (options?: PhoneNumberOptions | undefined) => {
 	const opts = {
-		expiresIn: options?.expiresIn || 300,
-		otpLength: options?.otpLength || 6,
 		...options,
+		// Set after the spread, so `expiresIn: undefined` or `otpLength: undefined`
+		// in `options` doesn't replace the defaults.
+		expiresIn: options?.expiresIn ?? 300,
+		otpLength: options?.otpLength ?? 6,
 		phoneNumber: "phoneNumber",
 		phoneNumberVerified: "phoneNumberVerified",
 		code: "code",
