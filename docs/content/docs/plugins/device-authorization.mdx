@@ -762,6 +762,10 @@ authenticateCLI().catch((err) => {
 
 **generateUserCode**: Custom function to generate user codes. Returns a string or `Promise<string>` with at most 191 characters.
 
+**storeDeviceCode**: Set to `"hashed"` to store an application-secret keyed HMAC instead of the raw device code. Defaults to `"plain"`. The raw value is still returned to the device and transformed before token lookup.
+
+**storeUserCode**: Set to `"hashed"` to store an application-secret keyed HMAC instead of the raw user code. Defaults to `"plain"`. The raw value is still returned to the user and transformed before verification, approval, and denial lookups. The built-in keyed HMAC prevents straightforward offline guessing of short user codes.
+
 **validateClient**: Optional `(clientId: string) => boolean | Promise<boolean>` callback for custom client ID validation in the first-party session flow.
 
 **onDeviceAuthRequest**: Hook called when device authorization is requested. Takes clientId and optional scope.

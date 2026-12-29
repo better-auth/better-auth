@@ -1,5 +1,6 @@
 import type { AuthContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
+import { createHMAC } from "@better-auth/utils/hmac";
 import { APIError } from "better-auth/api";
 import type {
 	DeviceAuthorizationGrant,
@@ -141,6 +142,7 @@ async function exchangeOAuthDeviceCode(
 	>({
 		ctx,
 		deviceCode,
+		storedDeviceCode: await createHMAC("SHA-256", "base64urlnopad").sign(ctx.context.secret, deviceCode),
 		authorizeRedemption: async (record) => {
 			if (!record.oauthClientId) {
 				tokenError("BAD_REQUEST", "invalid_grant", "invalid device code");
