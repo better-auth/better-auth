@@ -401,6 +401,7 @@ describe("i18n plugin", async () => {
 				"th",
 				"tr",
 				"uk",
+				"uz",
 				"vi",
 				"zh",
 			];
