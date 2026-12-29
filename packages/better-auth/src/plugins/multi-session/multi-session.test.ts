@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { APIError, createAuthMiddleware } from "../../api";
 import { parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { multiSession } from ".";
@@ -485,5 +486,158 @@ describe("multi-session", async () => {
 			fetchOptions: { headers: otherHeaders },
 		});
 		expect(otherAfter.data?.session.token).toBe(otherToken);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13263
+	 */
+	it("preserves saved device sessions and cookies when hooks.before blocks /sign-out with an APIError", async () => {
+		const { auth, client, cookieSetter, testUser } = await getTestInstance(
+			{
+				plugins: [multiSession()],
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						if (ctx.path === "/sign-out") {
+							throw new APIError("FORBIDDEN", {
+								code: "SIGN_OUT_BLOCKED",
+								message: "Sign-out blocked",
+							});
+						}
+					}),
+					after: createAuthMiddleware(async (ctx) => {
+						if (
+							ctx.path === "/sign-out" &&
+							ctx.headers?.get("x-wrap-error") === "1"
+						) {
+							return { blocked: true };
+						}
+					}),
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [multiSessionClient()],
+				},
+			},
+		);
+
+		const headers = new Headers();
+		const first = await client.signIn.email(testUser, {
+			onSuccess: cookieSetter(headers),
+		});
+		const second = await client.signUp.email(
+			{
+				email: "ms-blocked-signout@test.com",
+				password: "password",
+				name: "Second user",
+			},
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		expect(first.error).toBeNull();
+		expect(second.error).toBeNull();
+		const firstToken = first.data!.token;
+		const secondToken = second.data!.token!;
+
+		const signOutRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-out", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(signOutRes.status).toBe(403);
+		expect(await signOutRes.json()).toMatchObject({
+			code: "SIGN_OUT_BLOCKED",
+			message: "Sign-out blocked",
+		});
+		expect(
+			signOutRes.headers
+				.getSetCookie()
+				.filter((cookie) => cookie.includes("_multi-")),
+		).toEqual([]);
+
+		const wrappedSignOutRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-out", {
+				method: "POST",
+				headers: {
+					cookie: headers.get("cookie") || "",
+					"x-wrap-error": "1",
+				},
+			}),
+		);
+		expect(wrappedSignOutRes.status).toBe(403);
+		expect(await wrappedSignOutRes.json()).toEqual({ blocked: true });
+		expect(
+			wrappedSignOutRes.headers
+				.getSetCookie()
+				.filter((cookie) => cookie.includes("_multi-")),
+		).toEqual([]);
+
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
+		expect(await internalAdapter.findSession(secondToken)).not.toBeNull();
+
+		const remaining = await client.multiSession.listDeviceSessions({
+			fetchOptions: { headers },
+		});
+		expect(remaining.error).toBeNull();
+		expect(remaining.data?.map(({ session }) => session.token).sort()).toEqual(
+			[firstToken, secondToken].sort(),
+		);
+	});
+
+	it("still revokes saved device sessions when /sign-out succeeds and an earlier after hook throws an APIError", async () => {
+		const { auth, client, cookieSetter, testUser } = await getTestInstance(
+			{
+				plugins: [multiSession()],
+				hooks: {
+					after: createAuthMiddleware(async (ctx) => {
+						if (ctx.path === "/sign-out") {
+							throw new APIError("INTERNAL_SERVER_ERROR", {
+								code: "POST_SIGN_OUT_FAILED",
+								message: "Post sign-out hook failed",
+							});
+						}
+					}),
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [multiSessionClient()],
+				},
+			},
+		);
+
+		const headers = new Headers();
+		const first = await client.signIn.email(testUser, {
+			onSuccess: cookieSetter(headers),
+		});
+		const second = await client.signUp.email(
+			{
+				email: "ms-after-error-signout@test.com",
+				password: "password",
+				name: "Second user",
+			},
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		expect(first.error).toBeNull();
+		expect(second.error).toBeNull();
+		const firstToken = first.data!.token;
+		const secondToken = second.data!.token!;
+
+		const signOutRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-out", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(
+			signOutRes.headers
+				.getSetCookie()
+				.filter((cookie) => cookie.includes("_multi-")),
+		).toHaveLength(2);
+
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findSession(firstToken)).toBeNull();
+		expect(await internalAdapter.findSession(secondToken)).toBeNull();
 	});
 });

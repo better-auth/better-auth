@@ -5,6 +5,7 @@ import {
 } from "@better-auth/core/api";
 import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
+import { didEndpointHandlerComplete } from "../../api/dispatch";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -377,6 +378,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 				{
 					matcher: (context) => context.path === "/sign-out",
 					handler: createAuthMiddleware(async (ctx) => {
+						if (!didEndpointHandlerComplete(ctx.context)) return;
 						const cookieHeader = ctx.headers?.get("cookie");
 						if (!cookieHeader) return;
 						const cookies = Object.fromEntries(parseCookies(cookieHeader));
