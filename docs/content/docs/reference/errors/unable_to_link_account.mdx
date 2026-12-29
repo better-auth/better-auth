@@ -6,15 +6,18 @@ description: The account could not be linked.
 ## What is it?
 
 This error occurs only during an OAuth flow when attempting to link the provider account to the
-currently authenticated user. Better Auth blocks the operation if either:
+currently authenticated user. Better Auth blocks the operation if one of these is true:
 
 1. The database operation to create/update the linked account fails.
-2. The provider is not considered trusted for linking based on your auth configuration
-   (`account.accountLinking.trustedProviders`).
+2. The provider does not report a verified email, and your auth configuration does not allow linking it without one
+   (`account.accountLinking.trustedProviders` or `account.accountLinking.explicitLinkingProviders`).
+3. Account linking is disabled with `account.accountLinking.enabled: false`. This blocks every link, even for a
+   provider with a verified email or one in either list.
 
 ## Common Causes
 
-* The provider is not listed in `account.accountLinking.trustedProviders`.
+* The provider does not report a verified email and is not allowed by `account.accountLinking.trustedProviders` or `account.accountLinking.explicitLinkingProviders` (which can be `"all"`).
+* `account.accountLinking.enabled` is `false`.
 * Configuration differs across environments (dev/staging/prod), so the provider appears untrusted in one environment.
 * Database write failed due to unique constraint, foreign key violation, or transaction/connection issues.
 * A race condition linking the same provider concurrently caused a conflict.
@@ -24,7 +27,8 @@ currently authenticated user. Better Auth blocks the operation if either:
 
 ### Allow linking for the intended provider
 
-* Add the provider id (e.g., `github`, `google`) to `account.accountLinking.trustedProviders` in your auth config.
+* Make sure `account.accountLinking.enabled` is not `false`. The provider lists below have no effect while linking is disabled.
+* Add the provider id (e.g., `github`, `google`) to `account.accountLinking.explicitLinkingProviders` in your auth config, or set it to `"all"`. This allows linking only for signed-in users. Use `account.accountLinking.trustedProviders` if you also want to link accounts with an unverified email on sign-in. That also needs `account.accountLinking.disableImplicitLinking` to not be `true`.
 * Verify you are using the correct provider id/slug that your integration expects.
 
 ### Fix database reliability and constraints

@@ -24,7 +24,10 @@ import { parseAccountOutput } from "../../db/schema";
 import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
-import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
+import {
+	applyUpdateUserInfoOnLink,
+	isExplicitLinkingAllowed,
+} from "../../oauth2/link-account";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
 	decryptOAuthToken,
@@ -380,15 +383,9 @@ export const linkSocialAccount = createAuthEndpoint(
 				);
 			}
 
-			const isTrustedProvider = c.context.trustedProviders.includes(
-				provider.id,
-			);
 			const emailVerified =
 				parseStringBoolean(linkingUserInfo.user.emailVerified) ?? false;
-			if (
-				(!isTrustedProvider && !emailVerified) ||
-				c.context.options.account?.accountLinking?.enabled === false
-			) {
+			if (!isExplicitLinkingAllowed(c, provider.id, emailVerified)) {
 				throw APIError.from("UNAUTHORIZED", {
 					message: "Account not linked - linking not allowed",
 					code: "LINKING_NOT_ALLOWED",

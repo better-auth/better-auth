@@ -1286,6 +1286,26 @@ export type BetterAuthOptions = {
 								>
 						  >);
 					/**
+					 * Providers that a signed-in user can link with `linkSocial()`
+					 * even when the provider does not report a verified email.
+					 * Use `"all"` to allow every configured provider.
+					 *
+					 * Unlike `trustedProviders`, this never links accounts by
+					 * email on sign-in. `enabled: false` still blocks all
+					 * linking, and `allowDifferentEmails` still decides whether
+					 * the provider's email can differ from the user's.
+					 *
+					 * @example
+					 * ```ts
+					 * explicitLinkingProviders: ["facebook", "twitter"]
+					 * ```
+					 *
+					 * @default []
+					 */
+					explicitLinkingProviders?:
+						| Array<LiteralUnion<SocialProviderList[number], string>>
+						| "all";
+					/**
 					 * If enabled (true), this will allow users to manually linking accounts with different email addresses than the main user.
 					 *
 					 * @default false
