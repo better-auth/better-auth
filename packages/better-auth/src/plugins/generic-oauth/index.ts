@@ -89,8 +89,8 @@ function isClientSecretTokenEndpointAuth(
 	);
 }
 
-/** A request waits on a discovery retry, so bound it (the SSO plugin uses 10s too). */
-const DISCOVERY_RETRY_TIMEOUT_MS = 10_000;
+/** Startup and requests wait on discovery, so bound it (the SSO plugin uses 10s too). */
+const DISCOVERY_TIMEOUT_MS = 10_000;
 const MAX_DISCOVERY_REDIRECTS = 5;
 
 type PendingDiscovery = Map<string, GenericOAuthConfig>;
@@ -609,7 +609,7 @@ export const genericOAuth = <const ID extends string>(
 		const [provider] = await buildProviders(
 			[pending],
 			ctx,
-			DISCOVERY_RETRY_TIMEOUT_MS,
+			DISCOVERY_TIMEOUT_MS,
 		);
 		if (!provider || !pendingDiscovery?.delete(providerId)) return;
 		ctx.socialProviders.unshift(provider);
@@ -633,7 +633,11 @@ export const genericOAuth = <const ID extends string>(
 		id: "generic-oauth",
 		version: PACKAGE_VERSION,
 		init: async (ctx: AuthContext) => {
-			const genericProviders = await buildProviders(options.config, ctx);
+			const genericProviders = await buildProviders(
+				options.config,
+				ctx,
+				DISCOVERY_TIMEOUT_MS,
+			);
 			const built = new Set(genericProviders.map((p) => p.id));
 			const genericOAuthPendingDiscovery: PendingDiscovery = new Map(
 				options.config
