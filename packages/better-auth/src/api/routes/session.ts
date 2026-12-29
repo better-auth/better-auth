@@ -494,7 +494,10 @@ export const getSessionFromCtx = async <
 				config?.disableCookieCache || ctx.query?.disableCookieCache,
 			disableRefresh: config?.disableRefresh || ctx.query?.disableRefresh,
 		},
-	}).catch(() => {
+	}).catch((error) => {
+		if (isAPIError(error) && error.statusCode >= 500) {
+			throw error;
+		}
 		return null;
 	});
 	if (!session) {
