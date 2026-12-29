@@ -4,7 +4,7 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api";
 import { isSessionOutsideStore } from "../../api/state/session-source";
-import { setSessionCookie } from "../../cookies";
+import { setCookieCache, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserInput } from "../../db";
 import { parseUserOutput } from "../../db/schema";
@@ -603,6 +603,15 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 						user,
 					},
 					ctx,
+				);
+				const dontRememberMeCookie = await ctx.getSignedCookie(
+					ctx.context.authCookies.dontRememberToken.name,
+					ctx.context.secret,
+				);
+				await setCookieCache(
+					ctx,
+					{ session: session.session, user },
+					!!dontRememberMeCookie,
 				);
 				return ctx.json({
 					status: true,
