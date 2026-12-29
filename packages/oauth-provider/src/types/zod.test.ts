@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ResourceUriSchema, SafeUrlSchema } from "./zod";
+import {
+	authorizationQuerySchema,
+	ResourceUriSchema,
+	SafeUrlSchema,
+	verificationValueSchema,
+} from "./zod";
 
 describe("SafeUrlSchema", () => {
 	describe("HTTPS enforcement", () => {
@@ -135,5 +140,28 @@ describe("ResourceUriSchema (RFC 8707 resource indicator)", () => {
 		expect(ResourceUriSchema.safeParse("javascript:alert(1)").success).toBe(
 			false,
 		);
+	});
+});
+
+describe("response_mode validation", () => {
+	it("rejects unsupported values in new authorization requests", () => {
+		const result = authorizationQuerySchema.safeParse({
+			client_id: "client",
+			response_mode: "form_post",
+		});
+		expect(result.success).toBe(false);
+	});
+
+	it("accepts legacy values in stored authorization codes", () => {
+		const result = verificationValueSchema.safeParse({
+			type: "authorization_code",
+			query: {
+				client_id: "client",
+				response_mode: "form_post",
+			},
+			sessionId: "session",
+			userId: "user",
+		});
+		expect(result.success).toBe(true);
 	});
 });

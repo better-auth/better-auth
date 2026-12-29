@@ -157,8 +157,13 @@ export const authorizationQuerySchema = z
 // authorization request carried one. The token endpoint enforces that
 // conditional match; forcing it here would reject valid headless codes as
 // "malformed verification value".
+//
+// response_mode was unchecked before it was exposed to hooks, so a code issued
+// before that validation may carry an unsupported value. Keep redemption
+// backward-compatible; new authorization requests use the strict enum above.
 const storedAuthorizationQuerySchema = authorizationQuerySchema.extend({
 	redirect_uri: RedirectUriSyntaxSchema.optional(),
+	response_mode: z.unknown().optional(),
 	claims: claimsRequestParameterSchema.optional(),
 });
 
