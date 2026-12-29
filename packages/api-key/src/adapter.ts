@@ -1,11 +1,31 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import type { SecondaryStorage } from "@better-auth/core/db";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { redactSecondaryStorageErrors } from "@better-auth/core/db/internal";
+import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
+import { BetterAuthError } from "@better-auth/core/error";
 import { mapConcurrent } from "@better-auth/core/utils/async";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import type { PredefinedApiKeyOptions } from "./routes";
+import type { PredefinedApiKeyOptions } from "./config";
 import type { ApiKey } from "./types";
+
+export interface ApiKeyStorageContext {
+	context: {
+		adapter?: Pick<DBAdapter, "findOne" | "update"> | undefined;
+		logger: Pick<InternalLogger, "warn" | "error">;
+		secondaryStorage?: SecondaryStorage | undefined;
+	};
+}
+
+function requireStorageAdapter(ctx: ApiKeyStorageContext) {
+	if (!ctx.context.adapter) {
+		throw new BetterAuthError(
+			"An adapter is required when using database storage for API keys.",
+		);
+	}
+	return ctx.context.adapter;
+}
 
 const STORAGE_CONCURRENCY = 10;
 
@@ -93,7 +113,7 @@ export async function batchMigrateLegacyMetadata(
  * @returns The properly parsed metadata object
  */
 export async function migrateDoubleStringifiedMetadata(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyStorageContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<Record<string, any> | null> {
@@ -105,7 +125,7 @@ export async function migrateDoubleStringifiedMetadata(
 		(opts.storage === "database" || opts.fallbackToDatabase)
 	) {
 		try {
-			await ctx.context.adapter.update({
+			await requireStorageAdapter(ctx).update({
 				model: "apikey",
 				where: [{ field: "id", value: apiKey.id }],
 				update: { metadata: parsed },
@@ -186,7 +206,7 @@ function deserializeApiKey(data: unknown): ApiKey | null {
  * Get the storage instance to use (custom methods take precedence)
  */
 function getStorageInstance(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyStorageContext,
 	opts: PredefinedApiKeyOptions,
 ): SecondaryStorage | null {
 	if (opts.customStorage) {
@@ -216,7 +236,7 @@ function calculateTTL(apiKey: ApiKey): number | undefined {
  * Get API key from secondary storage by hashed key
  */
 async function getApiKeyFromStorage(
-	ctx: GenericEndpointContext,
+	_ctx: ApiKeyStorageContext,
 	hashedKey: string,
 	storage: SecondaryStorage,
 ): Promise<ApiKey | null> {
@@ -229,7 +249,7 @@ async function getApiKeyFromStorage(
  * Get API key from secondary storage by ID
  */
 async function getApiKeyByIdFromStorage(
-	ctx: GenericEndpointContext,
+	_ctx: ApiKeyStorageContext,
 	id: string,
 	storage: SecondaryStorage,
 ): Promise<ApiKey | null> {
@@ -375,7 +395,7 @@ async function modifyRefList(
 }
 
 async function setApiKeyInStorage(
-	_ctx: GenericEndpointContext,
+	_ctx: ApiKeyStorageContext,
 	apiKey: ApiKey,
 	storage: SecondaryStorage,
 	ttl: number | undefined,
@@ -410,7 +430,7 @@ async function setApiKeyInStorage(
  * Delete API key from secondary storage
  */
 async function deleteApiKeyFromStorage(
-	ctx: GenericEndpointContext,
+	_ctx: ApiKeyStorageContext,
 	apiKey: ApiKey,
 	storage: SecondaryStorage,
 	opts: PredefinedApiKeyOptions,
@@ -441,7 +461,7 @@ async function deleteApiKeyFromStorage(
  * Unified getter for API keys with support for all storage modes
  */
 export async function getApiKey(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyStorageContext,
 	hashedKey: string,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey | null> {
@@ -449,7 +469,7 @@ export async function getApiKey(
 
 	// Database mode only
 	if (opts.storage === "database") {
-		return await ctx.context.adapter.findOne<ApiKey>({
+		return await requireStorageAdapter(ctx).findOne<ApiKey>({
 			model: "apikey",
 			where: [
 				{
@@ -468,7 +488,7 @@ export async function getApiKey(
 				return cached;
 			}
 		}
-		const dbKey = await ctx.context.adapter.findOne<ApiKey>({
+		const dbKey = await requireStorageAdapter(ctx).findOne<ApiKey>({
 			model: "apikey",
 			where: [
 				{
@@ -496,7 +516,7 @@ export async function getApiKey(
 	}
 
 	// Default fallback
-	return await ctx.context.adapter.findOne<ApiKey>({
+	return await requireStorageAdapter(ctx).findOne<ApiKey>({
 		model: "apikey",
 		where: [
 			{
@@ -581,7 +601,7 @@ export async function getApiKeyById(
  * Unified setter for API keys with support for all storage modes
  */
 export async function setApiKey(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyStorageContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
@@ -609,7 +629,7 @@ export async function setApiKey(
  * Unified deleter for API keys with support for all storage modes
  */
 export async function deleteApiKey(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyStorageContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
