@@ -15,7 +15,6 @@
     "lint:fix": "pnpm -w biome check docs/ --fix --unsafe",
     "sync-versions": "node scripts/sync-versions.ts",
     "sync-typesense": "node scripts/sync-typesense.ts",
-    "test": "vitest run",
     "validate:sidebar-icons": "pnpm sync-versions && node --import=tsx scripts/validate-sidebar-icons.ts",
     "validate:docs": "node scripts/validate-meta.ts content/docs && pnpm validate:sidebar-icons && node scripts/validate-links.ts",
     "format:md": "remark . --ext md,mdx --output --quiet",
