@@ -522,7 +522,7 @@ export const kyselyAdapter = (
 					}
 
 					const mainId = mainModelFields.id;
-					if (!mainId) continue;
+					if (mainId === null || mainId === undefined) continue;
 
 					// Initialize or get existing entry for this main model
 					if (!groupedByMainId.has(mainId)) {
@@ -571,7 +571,7 @@ export const kyselyAdapter = (
 								const joinedId = joinedObj[idFieldName];
 
 								// Only deduplicate if we have an id field
-								if (joinedId) {
+								if (joinedId !== null && joinedId !== undefined) {
 									const exists = entry[joinModelName].some(
 										(item: any) => item[idFieldName] === joinedId,
 									);

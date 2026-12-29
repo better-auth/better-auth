@@ -215,6 +215,54 @@ describe("kysely-adapter", () => {
 		});
 	});
 
+	it("keeps joined rows whose numeric id is 0", async ({ onTestFinished }) => {
+		const sqlite = new DatabaseSync(":memory:");
+		sqlite.exec(`
+			CREATE TABLE user (
+				id INTEGER PRIMARY KEY,
+				name TEXT NOT NULL,
+				email TEXT NOT NULL,
+				emailVerified INTEGER NOT NULL,
+				image TEXT,
+				createdAt TEXT NOT NULL,
+				updatedAt TEXT NOT NULL
+			);
+			CREATE TABLE session (
+				id INTEGER PRIMARY KEY,
+				token TEXT NOT NULL,
+				userId INTEGER NOT NULL,
+				expiresAt TEXT NOT NULL,
+				ipAddress TEXT,
+				userAgent TEXT,
+				createdAt TEXT NOT NULL,
+				updatedAt TEXT NOT NULL
+			);
+			INSERT INTO user VALUES
+				(0, 'zero', 'zero@example.com', 0, NULL, '2026-01-01', '2026-01-01');
+			INSERT INTO session VALUES
+				(0, 't-0', 0, '2027-01-01', NULL, NULL, '2026-02-01', '2026-02-01');
+		`);
+		const db = new Kysely<unknown>({
+			dialect: new NodeSqliteDialect({ database: sqlite }),
+		});
+		onTestFinished(() => db.destroy());
+		const adapter = kyselyAdapter(db, { type: "sqlite" })({
+			advanced: { database: { joins: true, generateId: "serial" } },
+		});
+
+		const users = await adapter.findMany({
+			model: "user",
+			join: { session: true },
+		});
+
+		expect(users).toEqual([
+			expect.objectContaining({
+				name: "zero",
+				session: [expect.objectContaining({ token: "t-0" })],
+			}),
+		]);
+	});
+
 	it("consumeOne deletes only the selected row for non-unique predicates", async () => {
 		const selectQuery = {
 			select: vi.fn(() => selectQuery),
