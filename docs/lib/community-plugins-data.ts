@@ -693,4 +693,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/refgrow.png",
 		},
 	},
+	{
+		name: "plex-better-auth",
+		url: "https://github.com/AugusDogus/plex-better-auth",
+		description:
+			"Sign in with Plex. Adds Plex as a social provider with account linking, and keeps Plex tokens on the server.",
+		author: {
+			name: "AugusDogus",
+			github: "AugusDogus",
+			avatar: "https://github.com/AugusDogus.png",
+		},
+	},
 ];
