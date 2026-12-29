@@ -673,7 +673,7 @@ The Stripe plugin adds the following tables to your database:
 
 ### User
 
-Table Name: `user`
+Table Name: `user` <small className="text-xs">(not added when `user.enabled` is `false`)</small>
 
 export const stripeUserTableFields = [
 	{
@@ -848,6 +848,7 @@ stripe({
 | `getCustomerCreateParams` | `function` | Customize Stripe customer creation parameters. Receives `user` and context.                   |
 | `onEvent`                 | `function` | Callback called for any Stripe webhook event. Receives `Stripe.Event`.                        |
 | `subscription`            | `object`   | Subscription configuration. See [below](#subscription-options).                               |
+| `user`                    | `object`   | Control whether users can be Stripe customers. See [below](#user-options).                    |
 | `organization`            | `object`   | Enable Organization Customer support. See [below](#organization-options).                     |
 | `schema`                  | `object`   | Customize the database schema for the Stripe plugin.                                          |
 
@@ -894,6 +895,12 @@ stripe({
 | `onTrialStart`   | `function` | Called when a trial starts. Receives `subscription`.                                 |
 | `onTrialEnd`     | `function` | Called when a trial ends. Receives `{ subscription }` and context.                   |
 | `onTrialExpired` | `function` | Called when a trial expires without conversion. Receives `subscription` and context. |
+
+### User Options
+
+| Option    | Type      | Description                                                                                                                         |
+| --------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled` | `boolean` | Whether users can be Stripe customers. Set to `false` for [organization-only billing](#organization-only-billing). Default: `true`. |
 
 ### Organization Options
 
@@ -951,6 +958,45 @@ await authClient.subscription.upgrade({
     cancelUrl: "/org/billing"
 });
 ```
+
+#### Organization-Only Billing
+
+If organizations are your only Stripe customers, set `user.enabled` to `false`:
+
+```ts title="auth.ts"
+plugins: [
+    organization(),
+    stripe({
+        // ... other options
+        subscription: {
+            enabled: true,
+            plans: [...],
+            authorizeReference: async ({ user, referenceId, action }) => {
+                // See Authorization below
+            }
+        },
+        user: { // [!code highlight]
+            enabled: false // [!code highlight]
+        }, // [!code highlight]
+        organization: {
+            enabled: true
+        }
+    })
+]
+```
+
+With this setting:
+
+* The plugin does not add `stripeCustomerId` to the `user` table
+* Subscription endpoints use `customerType: "organization"` by default, with the active organization as the reference. They reject `customerType: "user"` with `USER_SUBSCRIPTION_NOT_ENABLED`
+* `createCustomerOnSignUp`, `onCustomerCreate`, and `getCustomerCreateParams` have no effect. Use the callbacks in the [organization options](#organization-options) instead
+* Webhooks look up the Stripe customer in organizations only
+
+The plugin throws an error at startup if both `user` and `organization` are disabled.
+
+<Callout type="warn">
+  If your app already has user subscriptions, cancel or move them before you set this option. The subscription endpoints no longer manage them.
+</Callout>
 
 #### Authorization
 

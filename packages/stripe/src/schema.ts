@@ -1,6 +1,7 @@
 import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
 import { mergeSchema } from "better-auth/db";
 import type { StripeOptions } from "./types";
+import { isUserCustomerEnabled } from "./utils";
 
 export const subscriptions = {
 	subscription: {
@@ -103,7 +104,11 @@ export const organization = {
 	},
 } satisfies BetterAuthPluginDBSchema;
 
-type GetSchemaResult<O extends StripeOptions> = typeof user &
+type GetSchemaResult<O extends StripeOptions> = (O["user"] extends {
+	enabled: false;
+}
+	? {}
+	: typeof user) &
 	(O["subscription"] extends { enabled: true } ? typeof subscriptions : {}) &
 	(O["organization"] extends { enabled: true } ? typeof organization : {});
 
@@ -115,10 +120,12 @@ export const getSchema = <O extends StripeOptions>(
 	if (options.subscription?.enabled) {
 		baseSchema = {
 			...subscriptions,
-			...user,
 		};
-	} else {
+	}
+
+	if (isUserCustomerEnabled(options)) {
 		baseSchema = {
+			...baseSchema,
 			...user,
 		};
 	}

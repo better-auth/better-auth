@@ -7,6 +7,7 @@ import {
 	isActiveOrTrialing,
 	isPendingCancel,
 	isStripePendingCancel,
+	isUserCustomerEnabled,
 	resolvePlanItem,
 	resolveQuantity,
 } from "./utils";
@@ -30,7 +31,9 @@ async function findReferenceByStripeCustomerId(
 	const orgs = options.organization?.enabled
 		? await findCandidates("organization")
 		: [];
-	const users = await findCandidates("user");
+	const users = isUserCustomerEnabled(options)
+		? await findCandidates("user")
+		: [];
 	if (orgs.length + users.length < 2) {
 		if (orgs[0])
 			return { customerType: "organization", referenceId: orgs[0].id };
@@ -54,7 +57,11 @@ async function findReferenceByStripeCustomerId(
 		return null;
 	}
 	const mismatch = `Stripe webhook warning: The owner recorded on Stripe customer ${stripeCustomerId} does not hold that customer id`;
-	if (customerType === "organization" && !options.organization?.enabled) {
+	const ownerEnabled =
+		customerType === "organization"
+			? options.organization?.enabled
+			: isUserCustomerEnabled(options);
+	if (!ownerEnabled) {
 		ctx.context.logger.warn(mismatch);
 		return null;
 	}
