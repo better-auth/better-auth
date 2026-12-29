@@ -750,6 +750,7 @@ const apiKey = await auth.api.createApiKey({
 You can then retrieve the metadata from the API key object.
 
 ```ts title="get-api-key.ts"
+import { headers } from "next/headers"
 import { auth } from "@/lib/auth"
 
 const apiKey = await auth.api.getApiKey({
