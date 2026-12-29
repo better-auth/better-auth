@@ -824,6 +824,8 @@ export const auth = betterAuth({
 
 The prompt to use for the authorization code request. This controls the authentication flow behavior.
 
+Supported prompt values vary by provider. For Google, refer to the [documented authentication URI parameters](https://developers.google.com/identity/openid-connect/openid-connect#authenticationuriparameters). The OpenID Connect `login` prompt is not listed among Google's supported values.
+
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";
 
@@ -833,7 +835,7 @@ export const auth = betterAuth({
     google: {
       clientId: "YOUR_GOOGLE_CLIENT_ID",
       clientSecret: "YOUR_GOOGLE_CLIENT_SECRET",
-      prompt: "select_account", // or "consent", "login", "none", "select_account+consent"
+      prompt: "select_account", // or "consent", "none"
     },
   },
 });
