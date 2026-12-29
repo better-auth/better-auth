@@ -10,7 +10,7 @@ npm install @better-auth/i18n
 
 ## Built-in translations
 
-The package ships with ready-to-use translations for 23 languages:
+The package ships with ready-to-use translations for 24 languages:
 
 | Code | Language  |
 |------|-----------|
@@ -35,6 +35,7 @@ The package ships with ready-to-use translations for 23 languages:
 | `th` | Thai |
 | `tr` | Turkish |
 | `uk` | Ukrainian |
+| `uz` | Uzbek |
 | `vi` | Vietnamese |
 | `zh` | Chinese (Simplified) |
 

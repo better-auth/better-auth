@@ -73,5 +73,6 @@ export { sv } from "./sv";
 export { th } from "./th";
 export { tr } from "./tr";
 export { uk } from "./uk";
+export { uz } from "./uz";
 export { vi } from "./vi";
 export { zh } from "./zh";
