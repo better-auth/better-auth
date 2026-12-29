@@ -16,4 +16,5 @@ export const TWO_FACTOR_ERROR_CODES = defineErrorCodes({
 	ACCOUNT_TEMPORARILY_LOCKED:
 		"Too many failed verification attempts. Your account is temporarily locked. Please try again later.",
 	INVALID_TWO_FACTOR_COOKIE: "Invalid two factor cookie",
+	INVALID_CHALLENGE_TOKEN: "Invalid or expired two factor challenge token",
 });

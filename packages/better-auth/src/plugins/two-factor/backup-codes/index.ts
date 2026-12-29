@@ -13,6 +13,7 @@ import { generateRandomString } from "../../../crypto/random";
 import { parseUserOutput } from "../../../db/schema";
 import { shouldRequirePassword } from "../../../utils/password";
 import { PACKAGE_VERSION } from "../../../version";
+import { challengeTokenSchema } from "../challenge-token";
 import { DEFAULT_TWO_FACTOR_ALLOWED_ATTEMPTS } from "../constant";
 import { TWO_FACTOR_ERROR_CODES } from "../error-code";
 import type {
@@ -170,6 +171,7 @@ const verifyBackupCodeBodySchema = z.object({
 				"If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. Eg: true",
 		})
 		.optional(),
+	challengeToken: challengeTokenSchema,
 });
 
 const viewBackupCodesBodySchema = z.object({

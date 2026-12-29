@@ -30,6 +30,12 @@ export const twoFactorClient = (
 					 * for the user (e.g. ["totp", "otp"]).
 					 */
 					twoFactorMethods?: string[];
+					/**
+					 * Token that identifies this sign-in when cookies aren't
+					 * available. Only set when the server enables
+					 * `returnChallengeToken`.
+					 */
+					challengeToken?: string;
 				}) => void | Promise<void>;
 		  }
 		| undefined,
@@ -62,8 +68,10 @@ export const twoFactorClient = (
 					async onSuccess(context) {
 						if (context.data?.twoFactorRedirect) {
 							if (options?.onTwoFactorRedirect) {
+								const { twoFactorMethods, challengeToken } = context.data;
 								await options.onTwoFactorRedirect({
-									twoFactorMethods: context.data.twoFactorMethods,
+									twoFactorMethods,
+									...(challengeToken !== undefined && { challengeToken }),
 								});
 								return;
 							}

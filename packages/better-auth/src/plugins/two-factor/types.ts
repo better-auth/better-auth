@@ -46,13 +46,25 @@ export interface TwoFactorOptions {
 	 */
 	schema?: InferOptionSchema<typeof schema> | undefined;
 	/**
-	 * Maximum age (in seconds) for the two-factor verification cookie.
-	 * This controls how long users have to complete the 2FA flow
+	 * Maximum age (in seconds) for the two-factor verification cookie and the
+	 * challenge token. This controls how long users have to complete the 2FA flow
 	 * after signing in.
 	 *
 	 * @default 600 (10 minutes)
 	 */
 	twoFactorCookieMaxAge?: number | undefined;
+	/**
+	 * Return a `challengeToken` in the sign-in response when a second factor is
+	 * required. Clients that can't keep the two-factor cookie, such as native
+	 * apps or a frontend on another site, send it back in the body of the
+	 * `/two-factor/send-otp` and `/two-factor/verify-*` requests.
+	 *
+	 * The token is readable by client code, unlike the HTTP-only cookie. It
+	 * can't complete a sign-in without a valid second factor.
+	 *
+	 * @default false
+	 */
+	returnChallengeToken?: boolean | undefined;
 	/**
 	 * Maximum age (in seconds) for the trusted device cookie.
 	 * When a user opts to trust a device, this controls how long

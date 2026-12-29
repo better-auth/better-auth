@@ -226,6 +226,46 @@ const authClient = createAuthClient({
   ```
 </Callout>
 
+### Sign In without cookies
+
+Between the password and the second factor, Better Auth identifies the sign-in with a short-lived cookie. Clients that can't keep it, such as native apps or a frontend on a different site from your API, get `INVALID_TWO_FACTOR_COOKIE` when they verify the code. For those clients, set `returnChallengeToken` on the server:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth"
+import { bearer, twoFactor } from "better-auth/plugins"
+
+export const auth = betterAuth({
+    plugins: [
+        twoFactor({
+            returnChallengeToken: true, // [!code highlight]
+        }),
+        bearer(),
+    ]
+})
+```
+
+The sign-in response then also contains a `challengeToken`. Send it back when you request or verify a code:
+
+```ts title="sign-in.ts"
+const { data } = await authClient.signIn.email({ email, password })
+
+if (data && "challengeToken" in data) {
+    const challengeToken = data.challengeToken as string
+
+    await authClient.twoFactor.verifyTotp({ code, challengeToken })
+}
+```
+
+`sendOtp`, `verifyOtp`, and `verifyBackupCode` accept it too, and `onTwoFactorRedirect` receives it as `challengeToken`. After verification, use the [Bearer plugin](/docs/plugins/bearer) to authenticate requests without a session cookie.
+
+* The token expires with the cookie (`twoFactorCookieMaxAge`), works for one sign-in, and shares its attempt limit.
+* When a request has a `challengeToken`, it is used instead of any cookie or session on that request. An invalid or expired token returns `INVALID_CHALLENGE_TOKEN`.
+* `trustDevice` still needs cookies, because the trusted device is remembered in one.
+
+<Callout type="warn">
+  Unlike the HTTP-only cookie, client code can read the token. Keep it in memory, and don't log it or put it in a URL. It can't complete a sign-in without a valid second factor.
+</Callout>
+
 ### Disabling 2FA
 
 To disable two-factor authentication, call `twoFactor.disable` with the user's password (required for credential accounts). If you enable `allowPasswordless`, the password can be omitted for users without a credential account.
@@ -305,6 +345,10 @@ After the user has entered their 2FA code, you can verify it using `twoFactor.ve
        * If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. 
        */
       trustDevice?: boolean = true
+      /**
+       * The `challengeToken` from the sign-in response. Only needed when the 2FA cookie isn't available.
+       */
+      challengeToken?: string
   }
   ```
 </APIMethod>
@@ -359,6 +403,10 @@ Sending an OTP is done by calling the `authClient.twoFactor.sendOtp` function on
        * If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. 
        */
       trustDevice?: boolean = true
+      /**
+       * The `challengeToken` from the sign-in response. Only needed when the 2FA cookie isn't available.
+       */
+      challengeToken?: string
   }
 
   if (data) {
@@ -382,6 +430,10 @@ After the user has entered their OTP code, you can verify it using `authClient.t
        * If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. 
        */
       trustDevice?: boolean = true
+      /**
+       * The `challengeToken` from the sign-in response. Only needed when the 2FA cookie isn't available.
+       */
+      challengeToken?: string
   }
   ```
 </APIMethod>
@@ -432,6 +484,10 @@ You can now allow users to provide a backup code as an account recovery method.
        * If true, the device will be trusted for 30 days. It'll be refreshed on every sign in request within this time. 
        */
       trustDevice?: boolean = true
+      /**
+       * The `challengeToken` from the sign-in response. Only needed when the 2FA cookie isn't available.
+       */
+      challengeToken?: string
   }
   ```
 </APIMethod>
@@ -563,6 +619,8 @@ export const twoFactorTableFields = [
 
 **skipVerificationOnEnable**: Activate TOTP immediately without verifying an enrollment code. Defaults to `false`.
 
+**returnChallengeToken**: Return a `challengeToken` in the sign-in response, for clients that can't keep the 2FA cookie. See [Sign In without cookies](#sign-in-without-cookies). Defaults to `false`.
+
 **allowPasswordless**: Allow enabling and managing 2FA without a password for users that do not have a credential account. Password is still required if a credential account exists. This option does not change which sign-in methods are challenged for 2FA.
 
 **Issuer**: The issuer is the name of your application. It's used to generate TOTP codes. It'll be displayed in the authenticator apps.
@@ -685,4 +743,4 @@ const authClient =  createAuthClient({
 
 **Options**
 
-`onTwoFactorRedirect`: A callback that will be called when the user needs to verify their 2FA code. Receives a context object with `twoFactorMethods` — an array of enabled 2FA methods (e.g. `["totp", "otp"]`). This can be used to redirect the user to the appropriate 2FA page.
+`onTwoFactorRedirect`: A callback that will be called when the user needs to verify their 2FA code. Receives a context object with `twoFactorMethods` — an array of enabled 2FA methods (e.g. `["totp", "otp"]`) — and `challengeToken`, when the server enables `returnChallengeToken`. This can be used to redirect the user to the appropriate 2FA page.
