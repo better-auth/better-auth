@@ -31,15 +31,22 @@ export interface TestAuthOptions {
 	session?: Record<string, unknown>;
 }
 
+/**
+ * A user built by `createUser` that has not been saved yet. `id` is only
+ * present when overridden or when Better Auth generates ids; with
+ * `advanced.database.generateId: false` the database assigns it on save.
+ */
+export type UnsavedUser = Omit<User, "id"> & { id?: string | undefined };
+
 export interface TestHelpers {
 	// Factories
-	createUser(overrides?: Partial<User> & Record<string, unknown>): User;
+	createUser(overrides?: Partial<User> & Record<string, unknown>): UnsavedUser;
 	createOrganization?(
 		overrides?: Record<string, unknown>,
 	): Record<string, unknown>;
 
 	// Database helpers
-	saveUser(user: User): Promise<User>;
+	saveUser(user: UnsavedUser): Promise<User>;
 	saveOrganization?(
 		org: Record<string, unknown>,
 	): Promise<Record<string, unknown>>;

@@ -1,9 +1,9 @@
 import type { AuthContext } from "@better-auth/core";
-import { generateRandomString } from "../../crypto";
 import type { User } from "../../types";
+import type { UnsavedUser } from "./types";
 
 export function createSaveUser(ctx: AuthContext) {
-	return async (user: User): Promise<User> => {
+	return async (user: UnsavedUser): Promise<User> => {
 		return ctx.internalAdapter.createUser(user, { method: "test" });
 	};
 }
@@ -56,15 +56,11 @@ export function createAddMember(ctx: AuthContext) {
 		role?: string;
 	}): Promise<Record<string, unknown>> => {
 		const generatedId = ctx.generateId({ model: "member" });
-		const id =
-			generatedId === false
-				? generateRandomString(24, "a-z", "A-Z", "0-9")
-				: generatedId;
 
 		const result = await ctx.adapter.create({
 			model: "member",
 			data: {
-				id,
+				...(generatedId !== false ? { id: generatedId } : {}),
 				userId: opts.userId,
 				organizationId: opts.organizationId,
 				role: opts.role || "member",
