@@ -1,6 +1,7 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import * as z from "zod";
 import { deleteSessionCookie } from "../../cookies";
+import { recordEndedSession } from "../../db/ended-session";
 
 const signOutBodySchema = z
 	.object({
@@ -89,6 +90,11 @@ export const signOut = createAuthEndpoint(
 			} catch (e) {
 				ctx.context.logger.error("Failed to read session from database", e);
 			}
+		}
+		if (currentSession) {
+			// Before the delete, so no request can find the session gone without
+			// also finding the record.
+			await recordEndedSession(ctx, currentSession.session);
 		}
 		if (sessionCookieToken) {
 			try {
