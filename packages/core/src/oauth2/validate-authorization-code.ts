@@ -1,13 +1,43 @@
-import { base64 } from "@better-auth/utils/base64";
-import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
+import type { JWTPayload } from "jose";
 import type { AwaitableFunction } from "../types";
 import type { ProviderOptions } from "./index";
 import { getOAuth2Tokens } from "./index";
-import {
-	assertResponseNotRedirect,
-	fetchRefusingRedirects,
-	NO_FOLLOW_REDIRECT,
-} from "./reject-redirects";
+import { fetchRefusingRedirects } from "./reject-redirects";
+import type {
+	TokenEndpointAuth,
+	TokenEndpointSecretAuthentication,
+} from "./token-endpoint-auth";
+import { applyTokenEndpointAuth } from "./token-endpoint-auth";
+import { verifyJwsToken } from "./verify";
+
+interface AuthorizationCodeRequestInput {
+	code: string;
+	redirectURI: string;
+	options: AwaitableFunction<Partial<ProviderOptions>>;
+	codeVerifier?: string | undefined;
+	deviceId?: string | undefined;
+	authentication?: TokenEndpointSecretAuthentication | undefined;
+	tokenEndpointAuth?: TokenEndpointAuth | undefined;
+	tokenEndpoint?: string | undefined;
+	headers?: Record<string, string> | undefined;
+	additionalParams?: Record<string, string> | undefined;
+	resource?: (string | string[]) | undefined;
+}
+
+interface AuthorizationCodeRequestBaseInput {
+	code: string;
+	redirectURI: string;
+	options: Partial<ProviderOptions>;
+	codeVerifier?: string | undefined;
+	deviceId?: string | undefined;
+	headers?: Record<string, string> | undefined;
+	additionalParams?: Record<string, string> | undefined;
+	resource?: (string | string[]) | undefined;
+}
+
+interface ValidateAuthorizationCodeInput extends AuthorizationCodeRequestInput {
+	tokenEndpoint: string;
+}
 
 export async function authorizationCodeRequest({
 	code,
@@ -15,65 +45,57 @@ export async function authorizationCodeRequest({
 	redirectURI,
 	options,
 	authentication,
+	tokenEndpointAuth,
+	tokenEndpoint,
 	deviceId,
 	headers,
 	additionalParams = {},
 	resource,
-}: {
-	code: string;
-	redirectURI: string;
-	options: AwaitableFunction<Partial<ProviderOptions>>;
-	codeVerifier?: string | undefined;
-	deviceId?: string | undefined;
-	authentication?: ("basic" | "post") | undefined;
-	headers?: Record<string, string> | undefined;
-	additionalParams?: Record<string, string> | undefined;
-	resource?: (string | string[]) | undefined;
-}) {
+}: AuthorizationCodeRequestInput) {
 	options = typeof options === "function" ? await options() : options;
-	return createAuthorizationCodeRequest({
+	const request = buildAuthorizationCodeRequest({
 		code,
 		codeVerifier,
 		redirectURI,
 		options,
-		authentication,
 		deviceId,
 		headers,
 		additionalParams,
 		resource,
 	});
+
+	await applyTokenEndpointAuth({
+		body: request.body,
+		headers: request.headers,
+		options,
+		tokenEndpoint: tokenEndpoint ?? "",
+		grantType: "authorization_code",
+		tokenEndpointAuth,
+		authentication,
+	});
+
+	return request;
 }
 
-/**
- * @deprecated use async'd authorizationCodeRequest instead
- */
-export function createAuthorizationCodeRequest({
+function buildAuthorizationCodeRequest({
 	code,
 	codeVerifier,
 	redirectURI,
 	options,
-	authentication,
 	deviceId,
 	headers,
 	additionalParams = {},
 	resource,
-}: {
-	code: string;
-	redirectURI: string;
-	options: Partial<ProviderOptions>;
-	codeVerifier?: string | undefined;
-	deviceId?: string | undefined;
-	authentication?: ("basic" | "post") | undefined;
-	headers?: Record<string, string> | undefined;
-	additionalParams?: Record<string, string> | undefined;
-	resource?: (string | string[]) | undefined;
-}) {
+}: AuthorizationCodeRequestBaseInput) {
 	const body = new URLSearchParams();
-	const requestHeaders: Record<string, any> = {
+	const requestHeaders: Record<string, string> = {
 		"content-type": "application/x-www-form-urlencoded",
 		accept: "application/json",
-		...headers,
 	};
+	// Lowercase keys so client authentication, written lowercase, replaces any caller value.
+	for (const [key, value] of Object.entries(headers ?? {})) {
+		requestHeaders[key.toLowerCase()] = value;
+	}
 
 	body.set("grant_type", "authorization_code");
 	body.set("code", code);
@@ -90,26 +112,6 @@ export function createAuthorizationCodeRequest({
 			}
 		}
 	}
-	// Use standard Base64 encoding for HTTP Basic Auth (OAuth2 spec, RFC 7617)
-	// Fixes compatibility with providers like Notion, Twitter, etc.
-	if (authentication === "basic") {
-		const primaryClientId = Array.isArray(options.clientId)
-			? options.clientId[0]
-			: options.clientId;
-		const encodedCredentials = base64.encode(
-			`${primaryClientId}:${options.clientSecret ?? ""}`,
-		);
-		requestHeaders["authorization"] = `Basic ${encodedCredentials}`;
-	} else {
-		const primaryClientId = Array.isArray(options.clientId)
-			? options.clientId[0]
-			: options.clientId;
-		body.set("client_id", primaryClientId);
-		if (options.clientSecret) {
-			body.set("client_secret", options.clientSecret);
-		}
-	}
-
 	for (const [key, value] of Object.entries(additionalParams)) {
 		if (!body.has(key)) body.append(key, value);
 	}
@@ -127,28 +129,20 @@ export async function validateAuthorizationCode({
 	options,
 	tokenEndpoint,
 	authentication,
+	tokenEndpointAuth,
 	deviceId,
 	headers,
 	additionalParams = {},
 	resource,
-}: {
-	code: string;
-	redirectURI: string;
-	options: AwaitableFunction<Partial<ProviderOptions>>;
-	codeVerifier?: string | undefined;
-	deviceId?: string | undefined;
-	tokenEndpoint: string;
-	authentication?: ("basic" | "post") | undefined;
-	headers?: Record<string, string> | undefined;
-	additionalParams?: Record<string, string> | undefined;
-	resource?: (string | string[]) | undefined;
-}) {
+}: ValidateAuthorizationCodeInput) {
 	const { body, headers: requestHeaders } = await authorizationCodeRequest({
 		code,
 		codeVerifier,
 		redirectURI,
 		options,
 		authentication,
+		tokenEndpointAuth,
+		tokenEndpoint,
 		deviceId,
 		headers,
 		additionalParams,
@@ -167,24 +161,42 @@ export async function validateAuthorizationCode({
 	return tokens;
 }
 
-export async function validateToken(
+/**
+ * Verifies a JWT's signature against the key set at `jwksEndpoint`.
+ *
+ * Beyond the signature, only `exp` and `nbf` (when present) and the claims named
+ * in `options` are checked. Without `audience` and `issuer`, a token the same key
+ * set signed for another client or issuer also verifies, so pass both whenever
+ * the token proves identity.
+ */
+export async function validateToken<PayloadType = JWTPayload>(
 	token: string,
 	jwksEndpoint: string,
 	options?: {
 		audience?: string | string[];
 		issuer?: string | string[];
+		/**
+		 * Allowed JWS algorithms. Omit to use JOSE's default algorithm policy.
+		 */
+		algorithms?: string[];
+		/**
+		 * Claims that must be present. Claim values require separate validation.
+		 */
+		requiredClaims?: string[];
+		/**
+		 * Allowed clock skew in seconds. Defaults to zero.
+		 */
+		clockTolerance?: number;
 	},
 ) {
-	const jwks = createRemoteJWKSet(new URL(jwksEndpoint), {
-		[customFetch]: async (url, init) => {
-			const response = await fetch(url, { ...init, ...NO_FOLLOW_REDIRECT });
-			assertResponseNotRedirect(String(url), response);
-			return response;
+	return verifyJwsToken<PayloadType>(token, {
+		jwksFetch: new URL(jwksEndpoint).href,
+		verifyOptions: {
+			audience: options?.audience,
+			issuer: options?.issuer,
+			algorithms: options?.algorithms,
+			requiredClaims: options?.requiredClaims,
+			clockTolerance: options?.clockTolerance,
 		},
 	});
-	const verified = await jwtVerify(token, jwks, {
-		audience: options?.audience,
-		issuer: options?.issuer,
-	});
-	return verified;
 }

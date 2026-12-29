@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 
+import { BetterAuthError } from "@better-auth/core/error";
 import { Command } from "commander";
 import { ai } from "./commands/ai";
+import { check } from "./commands/check";
+import { createAdmin } from "./commands/create-admin";
 import { generate } from "./commands/generate";
 import { info } from "./commands/info";
 import { init } from "./commands/init";
@@ -10,28 +13,21 @@ import { mcp } from "./commands/mcp";
 import { migrate } from "./commands/migrate";
 import { generateSecret } from "./commands/secret";
 import { upgrade } from "./commands/upgrade";
-import { getPackageInfo } from "./utils/get-package-info";
+import { cliVersion } from "./version";
 
 import "dotenv/config";
 
 // handle exit
-process.on("SIGINT", () => process.exit(0));
-process.on("SIGTERM", () => process.exit(0));
-
-export let cliVersion = "1.1.2";
+// 128 + signal number, so an interrupted run never reads as a success.
+process.on("SIGINT", () => process.exit(130));
+process.on("SIGTERM", () => process.exit(143));
 
 async function main() {
 	const program = new Command("better-auth");
-
-	let packageInfo: Record<string, any> = {};
-	try {
-		packageInfo = await getPackageInfo();
-		cliVersion = packageInfo.version || "1.1.2";
-	} catch {
-		// it doesn't matter if we can't read the package.json file, we'll just use an empty object
-	}
 	program
 		.addCommand(ai)
+		.addCommand(createAdmin)
+		.addCommand(check)
 		.addCommand(init)
 		.addCommand(migrate)
 		.addCommand(generate)
@@ -45,10 +41,21 @@ async function main() {
 		.description("Better Auth CLI")
 		.action(() => program.help());
 
-	program.parse();
+	await program.parseAsync();
 }
 
 main().catch((error) => {
-	console.error("Error running Better Auth CLI:", error);
+	// A coded error (ECONNREFUSED, a database driver error) describes the
+	// environment, not a CLI bug, so its stack only buries the message.
+	const code =
+		error instanceof Error && "code" in error && typeof error.code === "string"
+			? error.code
+			: undefined;
+	if (error instanceof BetterAuthError || code) {
+		// A dual-stack ECONNREFUSED is an AggregateError with an empty message.
+		console.error(error.message || code);
+	} else {
+		console.error("Error running Better Auth CLI:", error);
+	}
 	process.exit(1);
 });

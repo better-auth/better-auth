@@ -8,7 +8,11 @@ import { toZodSchema } from "../../../db";
 import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
-import { hasPermission } from "../has-permission";
+import {
+	canViewInvitations,
+	hasPermission,
+	withoutCreatorRoleInvitations,
+} from "../has-permission";
 import type {
 	InferInvitation,
 	InferMember,
@@ -593,13 +597,6 @@ export const deleteOrganization = <O extends OrganizationOptions>(
 					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION,
 				);
 			}
-			if (organizationId === session.session.activeOrganizationId) {
-				/**
-				 * If the organization is deleted, we set the active organization to null
-				 */
-				await adapter.setActiveOrganization(session.session.token, null, ctx);
-			}
-
 			const org = await adapter.findOrganizationById(organizationId);
 			if (!org) {
 				throw APIError.fromStatus("BAD_REQUEST");
@@ -614,6 +611,12 @@ export const deleteOrganization = <O extends OrganizationOptions>(
 				);
 			}
 			await adapter.deleteOrganization(organizationId);
+			if (organizationId === session.session.activeOrganizationId) {
+				/**
+				 * If the organization is deleted, we set the active organization to null
+				 */
+				await adapter.setActiveOrganization(session.session.token, null, ctx);
+			}
 			if (options?.organizationHooks?.afterDeleteOrganization) {
 				await options.organizationHooks.afterDeleteOrganization(
 					{
@@ -627,6 +630,90 @@ export const deleteOrganization = <O extends OrganizationOptions>(
 		},
 	);
 };
+
+const getOrganizationQuerySchema = z.optional(
+	z.object({
+		organizationId: z
+			.string()
+			.meta({
+				description: "The organization id to get",
+			})
+			.optional(),
+		organizationSlug: z
+			.string()
+			.meta({
+				description: "The organization slug to get",
+			})
+			.optional(),
+	}),
+);
+
+export const getOrganization = <O extends OrganizationOptions>(options: O) =>
+	createAuthEndpoint(
+		"/organization/get-organization",
+		{
+			method: "GET",
+			query: getOrganizationQuerySchema,
+			requireHeaders: true,
+			use: [orgMiddleware, orgSessionMiddleware],
+			metadata: {
+				openapi: {
+					operationId: "getOrganization",
+					description: "Get the organization metadata",
+					responses: {
+						"200": {
+							description: "Success",
+							content: {
+								"application/json": {
+									schema: {
+										type: "object",
+										description: "The organization",
+										$ref: "#/components/schemas/Organization",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		async (ctx) => {
+			const session = ctx.context.session;
+			const organizationId =
+				ctx.query?.organizationSlug ||
+				ctx.query?.organizationId ||
+				session.session.activeOrganizationId;
+			// return null if no organization is found to avoid erroring since this is a usual scenario
+			if (!organizationId) {
+				return ctx.json(null, {
+					status: 200,
+				});
+			}
+			const adapter = getOrgAdapter<O>(ctx.context, options);
+			const organization = ctx.query?.organizationSlug
+				? await adapter.findOrganizationBySlug(organizationId)
+				: await adapter.findOrganizationById(organizationId);
+			if (!organization) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ORGANIZATION_NOT_FOUND,
+				);
+			}
+			const isMember = await adapter.checkMembership({
+				userId: session.user.id,
+				organizationId: organization.id,
+			});
+			if (!isMember) {
+				await adapter.setActiveOrganization(session.session.token, null, ctx);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
+				);
+			}
+
+			return ctx.json(organization as InferOrganization<O>);
+		},
+	);
 
 const getFullOrganizationQuerySchema = z.optional(
 	z.object({
@@ -665,7 +752,7 @@ export const getFullOrganization = <O extends OrganizationOptions>(
 			use: [orgMiddleware, orgSessionMiddleware],
 			metadata: {
 				openapi: {
-					operationId: "getOrganization",
+					operationId: "getFullOrganization",
 					description: "Get the full organization",
 					responses: {
 						"200": {
@@ -720,6 +807,23 @@ export const getFullOrganization = <O extends OrganizationOptions>(
 					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
 				);
 			}
+
+			const showInvitations =
+				organization.invitations.length > 0 &&
+				(await canViewInvitations(
+					{
+						role: isMember.role,
+						options: ctx.context.orgOptions,
+						organizationId: organization.id,
+					},
+					ctx,
+				));
+			organization.invitations = showInvitations
+				? withoutCreatorRoleInvitations(organization.invitations, {
+						role: isMember.role,
+						options: ctx.context.orgOptions,
+					})
+				: [];
 
 			type OrganizationReturn = O["teams"] extends { enabled: true }
 				? {

@@ -1,4 +1,6 @@
 ---
+icon: infrastructureServicesSMS
+sidebarTitle: "SMS"
 title: SMS Service
 description: Better Auth Infrastructure provides a managed SMS service for sending OTP codes for phone verification and two-factor authentication. Send verification codes without managing SMS providers.
 ---
@@ -7,55 +9,86 @@ description: Better Auth Infrastructure provides a managed SMS service for sendi
 
 The SMS service offers:
 
-* Pre-built SMS templates for common auth flows
-* E.164 phone number format support
-* Type-safe template variables
-* No infrastructure to manage
-* Global delivery support
+* Pre-built templates for phone verification, two-factor, and sign-in OTP
+* E.164 phone numbers
+* Managed delivery
 
 <Callout type="warn">
-  Note that SMS delivery is intended to only be used for authentication flows.
+  Call `sendSMS` and `createSMSSender` from server code only. They authenticate with your Infrastructure API key. SMS delivery is intended only for authentication flows.
 </Callout>
 
 ## Installation
 
-The SMS service is included in the `@better-auth/infra` package:
+The SMS service is included in `@better-auth/infra`. Install the package and set `BETTER_AUTH_API_KEY` as described in [Getting Started](/docs/infrastructure/getting-started).
 
 ```ts
-import { sendSMS, createSMSSender } from "@better-auth/infra";
+import { sendSMS } from "@better-auth/infra";
 ```
 
 ## Quick Start
 
-### Send a Single SMS
-
 ```ts
 import { sendSMS } from "@better-auth/infra";
 
-await sendSMS({
+const result = await sendSMS({
   to: "+1234567890",
   code: "123456",
   template: "phone-verification",
 });
+
+if (!result.success) {
+  console.error("Failed to send SMS:", result.error);
+}
 ```
 
-### Create a Reusable Sender
+These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the message was sent. On failure, use `result.error` and `result.code` — see [Results](#results).
+
+To reuse credentials across calls:
 
 ```ts
 import { createSMSSender } from "@better-auth/infra";
 
 const smsSender = createSMSSender({
   apiKey: process.env.BETTER_AUTH_API_KEY,
-  apiUrl: process.env.BETTER_AUTH_API_URL,
 });
 
-// Send multiple SMS messages
 await smsSender.send({
   to: "+1234567890",
   code: "123456",
   template: "two-factor",
 });
 ```
+
+## Use with Better Auth
+
+`dash()` does not send SMS for you. Pass `sendSMS` into the plugin callback that already receives the OTP, such as [`phoneNumber.sendOTP`](/docs/plugins/phone-number). Keep `sendOTP` `async` and `await` the send:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { phoneNumber } from "better-auth/plugins";
+import { sendSMS } from "@better-auth/infra";
+
+export const auth = betterAuth({
+  plugins: [
+    phoneNumber({
+      sendOTP: async ({ phoneNumber, code }) => {
+        const result = await sendSMS({
+          to: phoneNumber,
+          code,
+          template: "phone-verification",
+        });
+        if (!result.success) {
+          console.error("Failed to send SMS:", result.error);
+        }
+      },
+    }),
+  ],
+});
+```
+
+<Callout type="info">
+  On serverless, set [`advanced.backgroundTasks.handler`](/docs/reference/options#backgroundtasks) to your platform's `waitUntil`. Better Auth then passes the `sendOTP` promise to the handler, so the HTTP response does not wait for delivery.
+</Callout>
 
 ## Available Templates
 
@@ -146,29 +179,18 @@ Phone numbers must be in E.164 format:
 
 ## Configuration
 
-### SMSConfig
+| Option       | Type     | Description                                                                                                  |
+| ------------ | -------- | ------------------------------------------------------------------------------------------------------------ |
+| `apiKey`     | `string` | Your API key. Falls back to `BETTER_AUTH_API_KEY`.                                                           |
+| `apiUrl`     | `string` | Better Auth Infrastructure API URL. Default: `https://dash.better-auth.com`                                  |
+| `apiOptions` | `object` | HTTP client options. Accepts `timeout?: number` (ms, default `3000`) and `headers?: Record<string, string>`. |
+| `apiTimeout` | `number` | Deprecated alias for `apiOptions.timeout`.                                                                   |
 
-```ts
-interface SMSConfig {
-  apiKey?: string;   // Your Better Auth Infrastructure API key
-  apiUrl?: string;   // Custom API URL (optional)
-}
-```
-
-### Environment Variables
-
-The SMS service automatically reads from environment variables:
-
-```dotenv
-BETTER_AUTH_API_KEY=your_api_key_here
-BETTER_AUTH_API_URL=https://api.betterauth.com  # Optional
-```
+Pass this object to `createSMSSender`, or as the second argument to `sendSMS`. If you omit `apiKey` or `apiUrl`, the client reads `BETTER_AUTH_API_KEY` and `BETTER_AUTH_API_URL`.
 
 ## API Reference
 
 ### sendSMS
-
-Send a single SMS message.
 
 ```ts
 async function sendSMS(
@@ -177,114 +199,124 @@ async function sendSMS(
 ): Promise<SendSMSResult>
 ```
 
-### SendSMSOptions
-
-| Property   | Type            | Required | Description                           |
-| ---------- | --------------- | -------- | ------------------------------------- |
-| `to`       | `string`        | Yes      | Phone number in E.164 format          |
-| `code`     | `string`        | Yes      | The OTP code to send                  |
-| `template` | `SMSTemplateId` | No       | Template to use (defaults to generic) |
+| Property   | Type            | Required | Description                                                                                                                                                         |
+| ---------- | --------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `to`       | `string`        | Yes      | Phone number in E.164 format                                                                                                                                        |
+| `code`     | `string`        | Yes      | The OTP code to send                                                                                                                                                |
+| `template` | `SMSTemplateId` | No       | `phone-verification`, `two-factor`, or `sign-in-otp`. Omit for a generic verification message.                                                                      |
+| `clientIp` | `string`        | No       | End-user IP for abuse limits. Omit in Better Auth callbacks. If you send outside a request, pass only an IP your server determined — never a client-supplied value. |
 
 ### createSMSSender
 
-Create a reusable SMS sender instance.
-
 ```ts
-const sender = createSMSSender(config?: SMSConfig);
+const smsSender = createSMSSender(config?: SMSConfig);
 
-// Use the sender
-await sender.send(options: SendSMSOptions);
+await smsSender.send(options);
 ```
 
-## Response Format
-
-### SendSMSResult
+### Results
 
 ```ts
 interface SendSMSResult {
   success: boolean;
-  messageId?: string;  // SMS provider message ID
-  error?: string;      // Error message if failed
+  messageId?: string;
+  error?: string;
+  code?: string;
 }
 ```
 
-### Example Usage
+| Field       | Meaning                                                              |
+| ----------- | -------------------------------------------------------------------- |
+| `success`   | Whether the SMS was accepted for delivery                            |
+| `messageId` | Provider message id when the send succeeded                          |
+| `error`     | Human-readable failure message. Treat as opaque — do not parse it    |
+| `code`      | Stable machine-readable failure code. Always set when the send fails |
+
+`sendSMS` and `createSMSSender().send` do not throw on delivery failure. When `success` is `false`, both `error` and `code` are set. Prefer `code` over matching substrings in `error`.
+
+### Rate limits
+
+Sends are rate limited to reduce abuse. Limits are independent: hitting one does not clear another. On failure, `result.code` identifies which limit applied.
+
+| Limit          | Default             | `code`                       |
+| -------------- | ------------------- | ---------------------------- |
+| Same recipient | One send per minute | `SMS_RECIPIENT_RATE_LIMITED` |
+| Same client IP | 5 per 5 minutes     | `SMS_IP_RATE_LIMITED`        |
+| Whole project  | 50 per hour         | `SMS_PROJECT_QUOTA_EXCEEDED` |
+
+Change these defaults in the Infrastructure dashboard (security settings).
+
+The IP limit needs a client IP. In Better Auth SMS callbacks that is taken from the request when available. If you call `sendSMS` outside a request, pass [`clientIp`](#sendsms) with an address your server determined — never a value from the device or client.
+
+Use E.164 phone numbers (`+14155551234`) so the same recipient always counts against the same limit.
+
+With the **managed** SMS provider, Infrastructure may also return `SMS_PLATFORM_QUOTA_EXCEEDED`, `SMS_PLATFORM_UNAVAILABLE`, or `SMS_PLATFORM_BLOCKED`. With your own Twilio account, provider rate limits surface as `SMS_PROVIDER_RATE_LIMITED`.
+
+#### Handling rate limit errors
+
+Most limit codes mean “try again later.” Show the user a short wait message, log `result.code`, and avoid immediate retries in a loop. `SMS_PLATFORM_BLOCKED` is not a short wait — open the Infrastructure dashboard.
 
 ```ts
 const result = await sendSMS({
-  to: "+1234567890",
+  to: "+14155551234",
   code: "123456",
   template: "phone-verification",
 });
 
-if (result.success) {
-  console.log("SMS sent:", result.messageId);
-} else {
-  console.error("Failed to send SMS:", result.error);
-}
-```
-
-## Error Handling
-
-Common error scenarios:
-
-```ts
-const result = await sendSMS({
-  to: "+1234567890",
-  code: "123456",
-});
-
 if (!result.success) {
-  switch (result.error) {
-    case "API key not configured":
-      // Missing BETTER_AUTH_API_KEY
-      break;
-    case "Invalid phone number":
-      // Phone number not in E.164 format
-      break;
-    default:
-      // Other delivery error
-      console.error("SMS error:", result.error);
+  if (
+    result.code === "SMS_RECIPIENT_RATE_LIMITED" ||
+    result.code === "SMS_IP_RATE_LIMITED" ||
+    result.code === "SMS_PROJECT_QUOTA_EXCEEDED"
+  ) {
+    // Ask the user to wait, then retry the flow.
   }
 }
 ```
 
-## Integration with Better Auth
+See [Error codes](#error-codes) for the full list, including platform and provider limit codes.
 
-When using the `dash()` or `sentinel()` plugins with Better Auth's phone authentication, SMS messages are automatically sent for:
+### Error codes
 
-* Phone number verification
-* Phone-based two-factor authentication
-* Phone OTP sign-in
+**Auth, plan, and request**
 
-You don't need to call `sendSMS()` manually for these flows - the plugins handle it automatically.
+| Code                          | Meaning                                                             |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `MISSING_API_KEY`             | API key is missing                                                  |
+| `INVALID_API_KEY`             | API key is invalid or does not match a project                      |
+| `API_KEY_LOOKUP_UNAVAILABLE`  | Temporary failure validating the API key — retry later              |
+| `SMS_DISABLED`                | SMS is not enabled for the project                                  |
+| `SMS_PROVIDER_NOT_CONFIGURED` | No SMS provider is configured for the project                       |
+| `PLAN_UPGRADE_REQUIRED`       | Plan does not include transactional SMS                             |
+| `VALIDATION_ERROR`            | Request body failed validation (invalid phone number or OTP format) |
 
-### Better Auth Phone Plugin Integration
+**Limits and quota**
 
-```ts
-import { betterAuth } from "better-auth";
-import { phoneNumber } from "better-auth/plugins";
-import { dash } from "@better-auth/infra";
+| Code                          | Meaning                                                                 |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| `SMS_RECIPIENT_RATE_LIMITED`  | Too many messages to this number — see [Rate limits](#rate-limits)      |
+| `SMS_IP_RATE_LIMITED`         | Too many messages from this client IP — see [Rate limits](#rate-limits) |
+| `SMS_PROJECT_QUOTA_EXCEEDED`  | Project hourly SMS cap reached — see [Rate limits](#rate-limits)        |
+| `SMS_PLATFORM_QUOTA_EXCEEDED` | Managed SMS platform quota reached                                      |
+| `SMS_PLATFORM_UNAVAILABLE`    | Managed SMS is temporarily unavailable                                  |
+| `SMS_PLATFORM_BLOCKED`        | Managed SMS is blocked for the project — check the dashboard            |
+| `RATE_LIMIT_UNAVAILABLE`      | Rate limiting temporarily unavailable — retry later                     |
 
-export const auth = betterAuth({
-  plugins: [
-    phoneNumber({
-      sendOTP: async ({ phoneNumber, code }) => {
-        // This is handled automatically when dash() is configured
-        // But you can customize if needed:
-        await sendSMS({
-          to: phoneNumber,
-          code,
-          template: "phone-verification",
-        });
-      },
-    }),
-    dash({
-      apiKey: process.env.BETTER_AUTH_API_KEY,
-    }),
-  ],
-});
-```
+**Provider and delivery**
+
+| Code                        | Meaning                                                                   |
+| --------------------------- | ------------------------------------------------------------------------- |
+| `SMS_INVALID_TO`            | Destination phone number is invalid — use E.164 (`+14155551234`)          |
+| `SMS_INVALID_FROM`          | Sender phone number is invalid or not allowed                             |
+| `SMS_RECIPIENT_OPTED_OUT`   | Recipient has opted out of SMS                                            |
+| `SMS_GEO_NOT_ENABLED`       | Destination country or region is not enabled for SMS                      |
+| `SMS_MESSAGE_FILTERED`      | Provider filtered the message                                             |
+| `SMS_PROVIDER_UNAUTHORIZED` | Connected SMS provider credentials failed authentication                  |
+| `SMS_PROVIDER_RATE_LIMITED` | Upstream SMS provider rate-limited the send                               |
+| `SMS_PROVIDER_REJECTED`     | Provider rejected the request (client error not mapped more specifically) |
+| `SMS_SEND_FAILED`           | Send failed for another reason                                            |
+
+New codes may be added over time. Treat an unrecognized `code` as a generic failure.
 
 ## Plan Requirements
 

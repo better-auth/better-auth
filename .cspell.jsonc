@@ -1,6 +1,8 @@
 {
 	"$schema": "https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json",
 	"useGitignore": true,
+	// Stop at the repository root, so a parent checkout's .gitignore cannot exclude a nested worktree.
+	"gitignoreRoot": ".",
 	"ignoreRandomStrings": true,
 	"allowCompoundWords": true,
 	"dictionaryDefinitions": [
@@ -104,7 +106,11 @@
 		"e2e/smoke/test/fixtures/cloudflare/worker-configuration.d.ts",
 		"*.config.js",
 		"*.config.ts",
+		"docker-compose.override.yml",
 		"*.json",
-		".gitignore"
+		"*.test.ts",
+		".gitignore",
+		// locale translation files contain non-English text that CSpell doesn't recognize
+		"packages/i18n/src/locales/**"
 	]
 }

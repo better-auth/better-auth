@@ -1,0 +1,17 @@
+{
+  "latest": {
+    "contentDirectory": "_generated/docs/latest",
+    "editBranch": "main",
+    "commitSha": null
+  },
+  "1.6": {
+    "contentDirectory": "_generated/docs/v1-6",
+    "editBranch": "v1.6.x",
+    "commitSha": "fe5a1432561d7fc9188451b4f9c3e895505dc6d6"
+  },
+  "beta": {
+    "contentDirectory": "_generated/docs/beta",
+    "editBranch": "next",
+    "commitSha": "f837e874bef3c26ddcda87912d4b180cb3991d29"
+  }
+}

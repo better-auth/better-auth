@@ -176,6 +176,55 @@ describe("dynamic access control", async () => {
 		role: "member",
 	});
 
+	it("does not reveal dynamic role existence to members without update permission", async () => {
+		const { member: targetMember } = await createUser({
+			role: "member",
+		});
+		const roleName = `hidden-role-${crypto.randomUUID()}`;
+		const createdRole = await authClient.organization.createRole(
+			{
+				role: roleName,
+				permission: {
+					project: ["read"],
+				},
+				additionalFields: {
+					color: "#ff0000",
+				},
+			},
+			{
+				headers,
+			},
+		);
+		expect(createdRole.error).toBeNull();
+
+		const existingRoleAttempt = await authClient.organization.updateMemberRole(
+			{
+				memberId: targetMember.id,
+				role: roleName,
+			},
+			{
+				headers: normalHeaders,
+			},
+		);
+		const missingRoleAttempt = await authClient.organization.updateMemberRole(
+			{
+				memberId: targetMember.id,
+				role: `missing-role-${crypto.randomUUID()}`,
+			},
+			{
+				headers: normalHeaders,
+			},
+		);
+
+		expect(existingRoleAttempt.error?.status).toBe(403);
+		expect(missingRoleAttempt.error?.status).toBe(403);
+		expect(existingRoleAttempt.error?.message).toBe(
+			missingRoleAttempt.error?.message,
+		);
+		expect(existingRoleAttempt.data).toBeNull();
+		expect(missingRoleAttempt.data).toBeNull();
+	});
+
 	/**
 	 * The following test will:
 	 * - Creation of a new role
@@ -338,6 +387,170 @@ describe("dynamic access control", async () => {
 		expect(testRole2.error.message).toEqual(
 			ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN.message,
 		);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11303
+	 */
+	describe("role names are a single entry of a role list", () => {
+		it.for(["auditor,owner", ",owner", "owner,", ",", " ", ""])(
+			"rejects the role name %j",
+			async (role) => {
+				await expect(
+					auth.api.createOrgRole({
+						body: {
+							role,
+							permission: {
+								project: ["read"],
+							},
+							additionalFields: {
+								color: "#000000",
+							},
+						},
+						headers,
+					}),
+				).rejects.toMatchObject({
+					status: "BAD_REQUEST",
+					body: { code: "INVALID_ROLE_NAME" },
+				});
+			},
+		);
+
+		it.for([" owner", "owner ", "\tOwner\n"])(
+			"compares the padded role name %j with the predefined roles after trimming",
+			async (role) => {
+				await expect(
+					auth.api.createOrgRole({
+						body: {
+							role,
+							permission: {
+								project: ["read"],
+							},
+							additionalFields: {
+								color: "#000000",
+							},
+						},
+						headers,
+					}),
+				).rejects.toMatchObject({
+					status: "BAD_REQUEST",
+					body: { code: "ROLE_NAME_IS_ALREADY_TAKEN" },
+				});
+			},
+		);
+
+		it("compares a padded role name with existing roles after trimming", async () => {
+			const roleName = `dup-${crypto.randomUUID()}`;
+			await auth.api.createOrgRole({
+				body: {
+					role: roleName,
+					permission: {
+						project: ["read"],
+					},
+					additionalFields: {
+						color: "#000000",
+					},
+				},
+				headers,
+			});
+
+			await expect(
+				auth.api.createOrgRole({
+					body: {
+						role: ` ${roleName} `,
+						permission: {
+							project: ["read"],
+						},
+						additionalFields: {
+							color: "#000000",
+						},
+					},
+					headers,
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: { code: "ROLE_NAME_IS_ALREADY_TAKEN" },
+			});
+		});
+
+		it("stores a padded role name trimmed", async () => {
+			const roleName = `padded-${crypto.randomUUID()}`;
+			const created = await auth.api.createOrgRole({
+				body: {
+					role: `  ${roleName} `,
+					permission: {
+						project: ["read"],
+					},
+					additionalFields: {
+						color: "#000000",
+					},
+				},
+				headers,
+			});
+			expect(created.roleData.role).toBe(roleName);
+
+			const stored = await auth.api.getOrgRole({
+				query: {
+					roleName,
+				},
+				headers,
+			});
+			expect(stored.id).toBe(created.roleData.id);
+		});
+
+		it("applies the same rule when renaming a role", async () => {
+			const roleName = `rename-${crypto.randomUUID()}`;
+			const created = await auth.api.createOrgRole({
+				body: {
+					role: roleName,
+					permission: {
+						project: ["read"],
+					},
+					additionalFields: {
+						color: "#000000",
+					},
+				},
+				headers,
+			});
+			const roleId = created.roleData.id;
+
+			await expect(
+				auth.api.updateOrgRole({
+					body: {
+						roleId,
+						data: {
+							roleName: `${roleName},owner`,
+						},
+					},
+					headers,
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: { code: "INVALID_ROLE_NAME" },
+			});
+			await expect(
+				auth.api.updateOrgRole({
+					body: {
+						roleId,
+						data: {
+							roleName: " owner ",
+						},
+					},
+					headers,
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: { code: "ROLE_NAME_IS_ALREADY_TAKEN" },
+			});
+
+			const stored = await auth.api.getOrgRole({
+				query: {
+					roleId,
+				},
+				headers,
+			});
+			expect(stored.role).toBe(roleName);
+		});
 	});
 
 	it("should delete a role by id", async () => {
@@ -536,7 +749,7 @@ describe("dynamic access control", async () => {
 			},
 		);
 		if (!testRole.data) throw testRole.error;
-		expect(
+		await expect(
 			auth.api.deleteOrgRole({
 				body: { roleName: testRole.data.roleData.role },
 				headers: normalHeaders,
@@ -597,7 +810,9 @@ describe("dynamic access control", async () => {
 	});
 
 	it("should not be allowed to list roles without necessary permissions", async () => {
-		expect(auth.api.listOrgRoles({ headers: normalHeaders })).rejects.toThrow(
+		await expect(
+			auth.api.listOrgRoles({ headers: normalHeaders }),
+		).rejects.toThrow(
 			ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE.message,
 		);
 	});

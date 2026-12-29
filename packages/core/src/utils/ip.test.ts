@@ -27,6 +27,8 @@ describe("IP Normalization", () => {
 			expect(isValidIP("not-an-ip")).toBe(false);
 			expect(isValidIP("999.999.999.999")).toBe(false);
 			expect(isValidIP("gggg::1")).toBe(false);
+			expect(isValidIP("::@1\\")).toBe(false);
+			expect(isValidIP("::1\n")).toBe(false);
 		});
 	});
 
@@ -99,6 +101,24 @@ describe("IP Normalization", () => {
 
 		it("should handle full form IPv4-mapped IPv6", () => {
 			expect(normalizeIP("0:0:0:0:0:ffff:192.0.2.1")).toBe("192.0.2.1");
+		});
+	});
+
+	describe("IPv6 with a dotted IPv4 tail", () => {
+		it("should not read a dotted tail after a non-mapped prefix as IPv4-mapped", () => {
+			// ::ffff:808:127.0.0.1 is 0:0:0:0:ffff:0808:7f00:0001, not ::ffff:8.8.18.7.
+			expect(normalizeIP("::ffff:808:127.0.0.1", { ipv6Subnet: 128 })).toBe(
+				"0000:0000:0000:0000:ffff:0808:7f00:0001",
+			);
+			expect(normalizeIP("::ffff:808:127.0.0.1", { ipv6Subnet: 128 })).toBe(
+				normalizeIP("::ffff:808:7f00:1", { ipv6Subnet: 128 }),
+			);
+		});
+
+		it("should expand a dotted tail into two hex groups", () => {
+			expect(normalizeIP("64:ff9b::192.0.2.33", { ipv6Subnet: 128 })).toBe(
+				"0064:ff9b:0000:0000:0000:0000:c000:0221",
+			);
 		});
 	});
 

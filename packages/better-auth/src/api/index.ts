@@ -11,7 +11,7 @@ import {
 	ATTR_HOOK_TYPE,
 	ATTR_HTTP_RESPONSE_STATUS_CODE,
 	ATTR_HTTP_ROUTE,
-	withSpan,
+	createWithSpan,
 } from "@better-auth/core/instrumentation";
 import { normalizePathname } from "@better-auth/core/utils/url";
 import type { Endpoint, Middleware } from "better-call";
@@ -55,6 +55,45 @@ import {
 } from "./routes";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
+function isRoutable(endpoint: Endpoint) {
+	return !!endpoint.path && !endpoint.options?.metadata?.SERVER_ONLY;
+}
+
+function httpRoute(endpoint: Endpoint) {
+	if (!isRoutable(endpoint)) return;
+	const methods = [...new Set([endpoint.options?.method].flat())].sort();
+	return `${methods} ${endpoint.path}`;
+}
+
+function resolvePluginEndpoints(plugins: BetterAuthOptions["plugins"]) {
+	const endpoints = new Map<string, { pluginId: string; endpoint: Endpoint }>();
+	const overrides: {
+		key: string;
+		pluginId: string;
+		previousPluginId: string;
+	}[] = [];
+
+	for (const plugin of plugins ?? []) {
+		for (const [key, endpoint] of Object.entries(plugin.endpoints ?? {})) {
+			const previous = endpoints.get(key);
+			// Re-defining a key on the same route is how plugins replace a handler.
+			if (previous && httpRoute(previous.endpoint) !== httpRoute(endpoint)) {
+				overrides.push({
+					key,
+					pluginId: plugin.id,
+					previousPluginId: previous.pluginId,
+				});
+			}
+			endpoints.set(key, {
+				pluginId: plugin.id,
+				endpoint,
+			});
+		}
+	}
+
+	return { endpoints, overrides };
+}
+
 export function checkEndpointConflicts(
 	options: BetterAuthOptions,
 	logger: InternalLogger,
@@ -64,39 +103,38 @@ export function checkEndpointConflicts(
 		{ pluginId: string; endpointKey: string; methods: string[] }[]
 	>();
 
-	options.plugins?.forEach((plugin) => {
-		if (plugin.endpoints) {
-			for (const [key, endpoint] of Object.entries(plugin.endpoints)) {
-				if (
-					endpoint &&
-					"path" in endpoint &&
-					typeof endpoint.path === "string"
-				) {
-					const path = endpoint.path;
-					let methods: string[] = [];
-					if (endpoint.options && "method" in endpoint.options) {
-						if (Array.isArray(endpoint.options.method)) {
-							methods = endpoint.options.method;
-						} else if (typeof endpoint.options.method === "string") {
-							methods = [endpoint.options.method];
-						}
-					}
-					if (methods.length === 0) {
-						methods = ["*"];
-					}
+	const { endpoints, overrides } = resolvePluginEndpoints(options.plugins);
+	for (const { key, pluginId, previousPluginId } of overrides) {
+		logger.warn(
+			`Plugin "${pluginId}" replaces endpoint "${key}" from plugin "${previousPluginId}" with a different route.`,
+		);
+	}
 
-					if (!endpointRegistry.has(path)) {
-						endpointRegistry.set(path, []);
-					}
-					endpointRegistry.get(path)!.push({
-						pluginId: plugin.id,
-						endpointKey: key,
-						methods,
-					});
+	for (const [key, { pluginId, endpoint }] of endpoints) {
+		if (isRoutable(endpoint)) {
+			const path = endpoint.path;
+			let methods: string[] = [];
+			if (endpoint.options && "method" in endpoint.options) {
+				if (Array.isArray(endpoint.options.method)) {
+					methods = endpoint.options.method;
+				} else if (typeof endpoint.options.method === "string") {
+					methods = [endpoint.options.method];
 				}
 			}
+			if (methods.length === 0) {
+				methods = ["*"];
+			}
+
+			if (!endpointRegistry.has(path)) {
+				endpointRegistry.set(path, []);
+			}
+			endpointRegistry.get(path)!.push({
+				pluginId,
+				endpointKey: key,
+				methods,
+			});
 		}
-	});
+	}
 
 	const conflicts: {
 		path: string;
@@ -128,7 +166,7 @@ export function checkEndpointConflicts(
 			}
 
 			if (hasConflict) {
-				const uniquePlugins = [...new Set(entries.map((e) => e.pluginId))];
+				const conflictingPlugins = new Set<string>();
 				const conflictingMethods: string[] = [];
 
 				for (const [method, plugins] of methodMap.entries()) {
@@ -138,12 +176,15 @@ export function checkEndpointConflicts(
 						(method !== "*" && methodMap.has("*"))
 					) {
 						conflictingMethods.push(method);
+						for (const pluginId of plugins) {
+							conflictingPlugins.add(pluginId);
+						}
 					}
 				}
 
 				conflicts.push({
 					path,
-					plugins: uniquePlugins,
+					plugins: [...conflictingPlugins],
 					conflictingMethods,
 				});
 			}
@@ -174,13 +215,13 @@ export function getEndpoints<Option extends BetterAuthOptions>(
 	ctx: Awaitable<AuthContext>,
 	options: Option,
 ) {
-	const pluginEndpoints =
-		options.plugins?.reduce<Record<string, Endpoint>>((acc, plugin) => {
-			return {
-				...acc,
-				...plugin.endpoints,
-			};
-		}, {}) ?? {};
+	const withSpan = createWithSpan(options);
+	const pluginEndpoints = Object.fromEntries(
+		Array.from(
+			resolvePluginEndpoints(options.plugins).endpoints,
+			([key, { endpoint }]) => [key, endpoint],
+		),
+	);
 
 	type PluginEndpoint = UnionToIntersection<
 		Option["plugins"] extends Array<infer T>
@@ -274,6 +315,7 @@ export const router = <Option extends BetterAuthOptions>(
 	ctx: AuthContext,
 	options: Option,
 ) => {
+	const withSpan = createWithSpan(options);
 	const { api, middlewares } = getEndpoints(ctx, options);
 	const basePath = new URL(ctx.baseURL).pathname;
 
@@ -299,6 +341,9 @@ export const router = <Option extends BetterAuthOptions>(
 			if (disabledPaths.includes(normalizedPath)) {
 				return new Response("Not Found", { status: 404 });
 			}
+
+			const pendingSchemaCheck = ctx.checkSchema?.();
+			if (pendingSchemaCheck) await pendingSchemaCheck;
 
 			let currentRequest = req;
 
@@ -347,7 +392,7 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 			return res;
 		},
-		onError(e) {
+		async onError(e) {
 			if (isAPIError(e) && e.status === "FOUND") {
 				return;
 			}
@@ -355,7 +400,11 @@ export const router = <Option extends BetterAuthOptions>(
 				throw e;
 			}
 			if (options.onAPIError?.onError) {
-				options.onAPIError.onError(e, ctx);
+				try {
+					await options.onAPIError.onError(e, ctx);
+				} catch (hookError) {
+					ctx.logger.error("onAPIError.onError threw", hookError);
+				}
 				return;
 			}
 
@@ -406,15 +455,18 @@ export {
 	type AuthMiddleware,
 	createAuthEndpoint,
 	createAuthMiddleware,
+	NO_STORE_HEADERS,
 	optionsMiddleware,
 } from "@better-auth/core/api";
 export { APIError } from "@better-auth/core/error";
-export { getIp } from "@better-auth/core/utils/ip";
+export { getIP } from "@better-auth/core/utils/ip";
+export { generateGenericState, parseGenericState } from "../state";
 export { isAPIError } from "../utils/is-api-error";
 export { type DispatchContext, dispatchAuthEndpoint } from "./dispatch";
 export * from "./middlewares";
 export * from "./routes";
-export { getOAuthState } from "./state/oauth";
+export { addOAuthServerContext, getOAuthState } from "./state/oauth";
+export { markSessionOutsideStore } from "./state/session-source";
 export {
 	getShouldSkipSessionRefresh,
 	setShouldSkipSessionRefresh,

@@ -1,14 +1,24 @@
 /* spell-checker:disable */
 @import "tailwindcss";
+@import "fumadocs-ui/css/generated/glass.css";
 @import "fumadocs-ui/css/black.css";
 @import "fumadocs-ui/css/preset.css";
 @source "../components/**/*.{ts,tsx}";
 @source "../node_modules/fumadocs-ui/dist/**/*.js";
 
-/* biome-ignore lint/correctness/noInvalidPositionAtImportRule: <explanation> */
 @import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
+
+@media (width < 80rem) {
+	.blog-toc:has(#nd-toc-title.opacity-0) {
+		width: 1.25rem;
+		padding-inline: 0.375rem;
+		border-color: transparent;
+		background-color: transparent;
+		box-shadow: none;
+	}
+}
 
 @layer utilities {
 	.bg-noise-pattern {
@@ -935,7 +945,8 @@ figure.shiki > div:first-child,
 }
 
 /* Hide TOC scroll indicator dot */
-.docs-layout #nd-toc
+.docs-layout
+	#nd-toc
 	div.absolute.size-1.bg-fd-primary.rounded-full.transition-transform,
 .docs-layout
 	[data-toc-popover]

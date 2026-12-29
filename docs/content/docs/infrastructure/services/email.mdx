@@ -1,4 +1,6 @@
 ---
+icon: infrastructureServicesEmail
+sidebarTitle: "Email"
 title: Email Service
 description: Better Auth Infrastructure provides a managed transactional email service with pre-built templates for common authentication flows. Send verification emails, password resets, invitations, and more without managing email infrastructure.
 ---
@@ -7,28 +9,28 @@ description: Better Auth Infrastructure provides a managed transactional email s
 
 The email service offers:
 
-* Pre-built, professionally designed email templates
-* Multiple provider support (AWS SES, SendGrid, Resend)
-* Type-safe template variables
-* No infrastructure to manage
-* Deliverability optimization
+* Pre-built templates for common authentication flows
+* Type-safe template IDs and variables
+* Managed delivery
+
+<Callout type="warn">
+  Call `sendEmail`, `sendBulkEmails`, and `createEmailSender` from server code only. They authenticate with your Infrastructure API key.
+</Callout>
 
 ## Installation
 
-The email service is included in the `@better-auth/infra` package:
+The email service is included in `@better-auth/infra`. Install the package and set `BETTER_AUTH_API_KEY` as described in [Getting Started](/docs/infrastructure/getting-started).
 
 ```ts
-import { sendEmail, createEmailSender } from "@better-auth/infra";
+import { sendEmail } from "@better-auth/infra";
 ```
 
 ## Quick Start
 
-### Send a Single Email
-
 ```ts
 import { sendEmail } from "@better-auth/infra";
 
-await sendEmail({
+const result = await sendEmail({
   template: "verify-email",
   to: "user@example.com",
   variables: {
@@ -38,19 +40,23 @@ await sendEmail({
     appName: "Your App",
   },
 });
+
+if (!result.success) {
+  console.error("Failed to send email:", result.error);
+}
 ```
 
-### Create a Reusable Sender
+These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the email was sent. On failure, use `result.error` and `result.code` — see [Results](#results).
+
+To reuse credentials across calls:
 
 ```ts
 import { createEmailSender } from "@better-auth/infra";
 
 const emailSender = createEmailSender({
   apiKey: process.env.BETTER_AUTH_API_KEY,
-  apiUrl: process.env.BETTER_AUTH_API_URL,
 });
 
-// Send multiple emails
 await emailSender.send({
   template: "reset-password",
   to: "user@example.com",
@@ -60,6 +66,85 @@ await emailSender.send({
   },
 });
 ```
+
+## Use with Better Auth
+
+`dash()` does not send these emails for you. Pass `sendEmail` into Better Auth's email callbacks. Keep the callbacks `async` and `await` the send:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { sendEmail } from "@better-auth/infra";
+
+export const auth = betterAuth({
+  emailAndPassword: {
+    enabled: true,
+    async sendResetPassword({ user, url }) {
+      const result = await sendEmail({
+        template: "reset-password",
+        to: user.email,
+        variables: {
+          resetLink: url,
+          userEmail: user.email,
+          userName: user.name,
+          appName: "Your App",
+        },
+      });
+      if (!result.success) {
+        console.error("Failed to send email:", result.error);
+      }
+    },
+  },
+  emailVerification: {
+    sendOnSignUp: true,
+    async sendVerificationEmail({ user, url }) {
+      const result = await sendEmail({
+        template: "verify-email",
+        to: user.email,
+        variables: {
+          verificationUrl: url,
+          userEmail: user.email,
+          userName: user.name,
+          appName: "Your App",
+        },
+      });
+      if (!result.success) {
+        console.error("Failed to send email:", result.error);
+      }
+    },
+  },
+  plugins: [
+    organization({
+      async sendInvitationEmail(data) {
+        const inviteLink = `https://yourapp.com/accept-invitation/${data.id}`;
+        const result = await sendEmail({
+          template: "invitation",
+          to: data.email,
+          variables: {
+            inviteLink,
+            inviterName: data.inviter.user.name,
+            inviterEmail: data.inviter.user.email,
+            organizationName: data.organization.name,
+            role: data.role,
+            appName: "Your App",
+          },
+        });
+        if (!result.success) {
+          console.error("Failed to send email:", result.error);
+        }
+      },
+    }),
+  ],
+});
+```
+
+<Callout type="info">
+  On serverless, set [`advanced.backgroundTasks.handler`](/docs/reference/options#backgroundtasks) to your platform's `waitUntil`. Better Auth then passes this callback promise to the handler on password reset, sign-up verification, and invitations, so the HTTP response does not wait for delivery.
+</Callout>
+
+<Callout type="warn">
+  `/send-verification-email` awaits `sendVerificationEmail` and does not use `backgroundTasks`. That request waits for delivery. Do not `void` the send in any of these callbacks: Better Auth can only track a promise the callback returns.
+</Callout>
 
 ## Available Templates
 
@@ -308,37 +393,138 @@ await sendEmail({
 
 ## Configuration
 
-### EmailConfig
+| Option       | Type     | Description                                                                                                  |
+| ------------ | -------- | ------------------------------------------------------------------------------------------------------------ |
+| `apiKey`     | `string` | Your API key. Falls back to `BETTER_AUTH_API_KEY`.                                                           |
+| `apiUrl`     | `string` | Better Auth Infrastructure API URL. Default: `https://dash.better-auth.com`                                  |
+| `apiOptions` | `object` | HTTP client options. Accepts `timeout?: number` (ms, default `3000`) and `headers?: Record<string, string>`. |
+| `apiTimeout` | `number` | Deprecated alias for `apiOptions.timeout`.                                                                   |
+
+Pass this object to `createEmailSender`, or as the second argument to `sendEmail` / `sendBulkEmails`. If you omit `apiKey` or `apiUrl`, the client reads `BETTER_AUTH_API_KEY` and `BETTER_AUTH_API_URL`.
+
+## API Reference
+
+### sendEmail
 
 ```ts
-interface EmailConfig {
-  apiKey?: string;   // Your Better Auth Infrastructure API key
-  apiUrl?: string;   // Custom API URL (optional)
-}
+async function sendEmail<T extends EmailTemplateId>(
+  options: SendEmailOptions<T>,
+  config?: EmailConfig
+): Promise<SendEmailResult>
 ```
 
-### Environment Variables
+| Property    | Type                        | Required | Description                                                                                                                                                         |
+| ----------- | --------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `template`  | `EmailTemplateId`           | Yes      | Template to send. Variables are typed from this ID.                                                                                                                 |
+| `to`        | `string`                    | Yes      | Recipient email address.                                                                                                                                            |
+| `variables` | `EmailTemplateVariables<T>` | Yes      | Template variables. Required and optional fields depend on `template`.                                                                                              |
+| `subject`   | `string`                    | No       | Subject override. Uses the template default when omitted.                                                                                                           |
+| `clientIp`  | `string`                    | No       | End-user IP for abuse limits. Omit in Better Auth callbacks. If you send outside a request, pass only an IP your server determined — never a client-supplied value. |
 
-The email service automatically reads from environment variables:
+### createEmailSender
 
-```dotenv
-BETTER_AUTH_API_KEY=your_api_key_here
-BETTER_AUTH_API_URL=https://api.betterauth.com  # Optional
+```ts
+const emailSender = createEmailSender(config?: EmailConfig);
+
+await emailSender.send(options);
+await emailSender.sendBulk(options);
+const templates = await emailSender.getTemplates();
 ```
 
-## Response Format
+`getTemplates()` lists templates available to your project. It returns an empty array if the request fails.
 
-### SendEmailResult
+### sendBulkEmails
+
+```ts
+async function sendBulkEmails<T extends EmailTemplateId>(
+  options: SendBulkEmailsOptions<T>,
+  config?: EmailConfig
+): Promise<SendBulkEmailsResult>
+```
+
+```ts
+const result = await sendBulkEmails({
+  template: "reset-password",
+  emails: [
+    {
+      to: "user1@example.com",
+      variables: {
+        resetLink: "https://yourapp.com/reset?token=one",
+        userEmail: "user1@example.com",
+      },
+    },
+    {
+      to: "user2@example.com",
+      variables: {
+        resetLink: "https://yourapp.com/reset?token=two",
+        userEmail: "user2@example.com",
+      },
+    },
+  ],
+});
+```
+
+| Property    | Type                                                           | Required | Description                                                        |
+| ----------- | -------------------------------------------------------------- | -------- | ------------------------------------------------------------------ |
+| `template`  | `EmailTemplateId`                                              | Yes      | Template used for every email.                                     |
+| `emails`    | `Array<{ to: string; variables?: EmailTemplateVariables<T> }>` | Yes      | Recipients. Per-recipient `variables` override shared `variables`. |
+| `subject`   | `string`                                                       | No       | Subject override shared across all emails.                         |
+| `variables` | `Record<string, string>`                                       | No       | Shared variables applied to every email.                           |
+| `clientIp`  | `string`                                                       | No       | Same rules as [`sendEmail`](#sendemail).                           |
+
+### Results
 
 ```ts
 interface SendEmailResult {
   success: boolean;
-  messageId?: string;  // Email provider message ID
-  error?: string;      // Error message if failed
+  messageId?: string;
+  error?: string;
+  code?: string;
+}
+
+interface SendBulkEmailsResult {
+  success: boolean;
+  failures?: Record<
+    string,
+    { error?: string; messageId?: string; code?: string }[]
+  >;
 }
 ```
 
-### Example Usage
+| Field       | Meaning                                                                   |
+| ----------- | ------------------------------------------------------------------------- |
+| `success`   | Whether the email was accepted for delivery                               |
+| `messageId` | Provider message id when the send succeeded                               |
+| `error`     | Human-readable failure message. Treat as opaque — do not parse it         |
+| `code`      | Stable machine-readable failure code. Always set when a single send fails |
+
+`sendEmail` and `createEmailSender().send` do not throw on delivery failure. When `success` is `false`, both `error` and `code` are set. Prefer `code` over matching substrings in `error`.
+
+`sendBulkEmails` failures are keyed by recipient address and may include `error` and `code` per entry.
+
+### Rate limits
+
+Sends are rate limited to reduce abuse. Limits are independent: hitting one does not clear another.
+
+For a single send, `result.code` identifies which limit applied. For bulk sends, check each entry in `failures` — codes live on `failures[address][].code`, not on the top-level bulk result.
+
+| Limit          | Default                                           | `code`                         |
+| -------------- | ------------------------------------------------- | ------------------------------ |
+| Same recipient | At most one send per minute, and 5 per 30 minutes | `EMAIL_RECIPIENT_RATE_LIMITED` |
+| Same client IP | 50 per 30 minutes                                 | `EMAIL_IP_RATE_LIMITED`        |
+| Whole project  | 100 per hour                                      | `EMAIL_PROJECT_QUOTA_EXCEEDED` |
+
+Change these defaults in the Infrastructure dashboard (security settings).
+
+The IP limit needs a client IP. In Better Auth email callbacks that is taken from the request when available. If you call `sendEmail` outside a request, pass [`clientIp`](#sendemail) with an address your server determined — never a value from the browser.
+
+On bulk send, a recipient limit fails that address in `failures`. An IP or project limit can fail every address in the request.
+
+With the **managed** email provider, Infrastructure may also return `EMAIL_PLATFORM_QUOTA_EXCEEDED`, `EMAIL_PLATFORM_UNAVAILABLE`, or `EMAIL_PLATFORM_BLOCKED`. With your own connected provider, rate limits from that provider surface as `EMAIL_PROVIDER_RATE_LIMITED`.
+
+#### Handling rate limit errors
+
+Most limit codes mean “try again later.” Show the user a short wait message, log the failure `code`, and avoid immediate retries in a loop. `EMAIL_PLATFORM_BLOCKED` is not a short wait — open the Infrastructure dashboard.
 
 ```ts
 const result = await sendEmail({
@@ -350,12 +536,60 @@ const result = await sendEmail({
   },
 });
 
-if (result.success) {
-  console.log("Email sent:", result.messageId);
-} else {
-  console.error("Failed to send email:", result.error);
+if (!result.success) {
+  if (
+    result.code === "EMAIL_RECIPIENT_RATE_LIMITED" ||
+    result.code === "EMAIL_IP_RATE_LIMITED" ||
+    result.code === "EMAIL_PROJECT_QUOTA_EXCEEDED"
+  ) {
+    // Ask the user to wait, then retry the flow.
+  }
 }
 ```
+
+See [Error codes](#error-codes) for the full list, including platform and provider limit codes.
+
+### Error codes
+
+**Auth, plan, and request**
+
+| Code                         | Meaning                                                |
+| ---------------------------- | ------------------------------------------------------ |
+| `MISSING_API_KEY`            | API key is missing                                     |
+| `INVALID_API_KEY`            | API key is invalid or does not match a project         |
+| `API_KEY_LOOKUP_UNAVAILABLE` | Temporary failure validating the API key — retry later |
+| `EMAIL_DISABLED`             | Email is not enabled for the project                   |
+| `PLAN_UPGRADE_REQUIRED`      | Plan does not include transactional email              |
+| `VALIDATION_ERROR`           | Request body failed validation                         |
+| `TEMPLATE_NOT_FOUND`         | Unknown template id                                    |
+
+**Limits and quota**
+
+| Code                            | Meaning                                                               |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `EMAIL_RECIPIENT_RATE_LIMITED`  | Too many emails to this address — see [Rate limits](#rate-limits)     |
+| `EMAIL_IP_RATE_LIMITED`         | Too many emails from this client IP — see [Rate limits](#rate-limits) |
+| `EMAIL_PROJECT_QUOTA_EXCEEDED`  | Project hourly email cap reached — see [Rate limits](#rate-limits)    |
+| `EMAIL_PLATFORM_QUOTA_EXCEEDED` | Managed email platform quota reached                                  |
+| `EMAIL_PLATFORM_UNAVAILABLE`    | Managed email is temporarily unavailable                              |
+| `EMAIL_PLATFORM_BLOCKED`        | Managed email is blocked for the project — check the dashboard        |
+| `RATE_LIMIT_UNAVAILABLE`        | Rate limiting temporarily unavailable — retry later                   |
+
+**Provider and delivery**
+
+| Code                          | Meaning                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `EMAIL_INVALID_TO`            | Recipient address is invalid                                              |
+| `EMAIL_INVALID_FROM`          | Sender address is invalid or rejected                                     |
+| `EMAIL_DOMAIN_NOT_VERIFIED`   | Sender domain or from-address is not verified with the provider           |
+| `EMAIL_RECIPIENT_SUPPRESSED`  | Recipient cannot receive mail (suppressed, bounced, or opted out)         |
+| `EMAIL_MESSAGE_FILTERED`      | Provider filtered the message                                             |
+| `EMAIL_PROVIDER_UNAUTHORIZED` | Connected email provider credentials failed authentication                |
+| `EMAIL_PROVIDER_RATE_LIMITED` | Upstream email provider rate-limited the send                             |
+| `EMAIL_PROVIDER_REJECTED`     | Provider rejected the request (client error not mapped more specifically) |
+| `EMAIL_SEND_FAILED`           | Send failed for another reason                                            |
+
+New codes may be added over time. Treat an unrecognized `code` as a generic failure.
 
 ## Plan Requirements
 
@@ -364,69 +598,3 @@ if (result.success) {
 | Transactional Email | -       | Yes | Yes      | Yes        |
 
 Transactional email is available on Pro plans and above.
-
-## Integration with Better Auth
-
-The email service integrates seamlessly with Better Auth's authentication flows. Here's a complete example:
-
-```ts title="auth.ts"
-import { betterAuth } from "better-auth";
-import { organization } from "better-auth/plugins";
-import { sendEmail } from "@better-auth/infra";
-
-export const auth = betterAuth({
-  emailAndPassword: {
-    enabled: true,
-    async sendResetPassword({ user, url }) {
-      await sendEmail({
-        template: "reset-password",
-        to: user.email,
-        variables: {
-          resetLink: url,
-          userEmail: user.email,
-          userName: user.name,
-          appName: "Your App",
-        },
-      });
-    },
-  },
-  emailVerification: {
-    sendOnSignUp: true,
-    async sendVerificationEmail({ user, url }) {
-      await sendEmail({
-        template: "verify-email",
-        to: user.email,
-        variables: {
-          verificationUrl: url,
-          userEmail: user.email,
-          userName: user.name,
-          appName: "Your App",
-        },
-      });
-    },
-  },
-  plugins: [
-    organization({
-      async sendInvitationEmail(data) {
-        const inviteLink = `https://yourapp.com/accept-invitation/${data.id}`;
-        await sendEmail({
-          template: "invitation",
-          to: data.email,
-          variables: {
-            inviteLink,
-            inviterName: data.inviter.user.name,
-            inviterEmail: data.inviter.user.email,
-            organizationName: data.organization.name,
-            role: data.role,
-            appName: "Your App",
-          },
-        });
-      },
-    }),
-  ],
-});
-```
-
-<Callout type="warn">
-  Avoid awaiting the email sending in production to prevent timing attacks. On serverless platforms, use `waitUntil` or similar to ensure the email is sent without blocking the response.
-</Callout>

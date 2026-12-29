@@ -1,16 +1,24 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
-import type { OAuth2Tokens } from "@better-auth/core/oauth2";
-import { safeJSONParse } from "@better-auth/core/utils/json";
+import { appendQueryParams } from "@better-auth/core/utils/url";
 import * as z from "zod";
 import { getAwaitableValue } from "../../context/helpers";
 import { setSessionCookie } from "../../cookies";
-import { missingEmailLogMessage, redirectOnError } from "../../oauth2/errors";
+import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
+import { exchangeOAuthCallback } from "../../oauth2/callback";
 import {
-	applyUpdateUserInfoOnLink,
+	missingEmailLogMessage,
+	OAUTH_CALLBACK_ERROR_CODES,
+} from "../../oauth2/errors";
+import {
 	handleOAuthUserInfo,
+	linkOAuthAccount,
 } from "../../oauth2/link-account";
-import { parseState } from "../../oauth2/state";
-import { setTokenUtil } from "../../oauth2/utils";
+import {
+	generateIdTokenNonce,
+	generateState,
+	parseState,
+} from "../../oauth2/state";
+import { getOAuthCallbackPath } from "../../oauth2/utils";
 import { HIDE_METADATA } from "../../utils/hide-metadata";
 import { isAPIError } from "../../utils/is-api-error";
 
@@ -21,6 +29,7 @@ const schema = z.object({
 	error_description: z.string().optional(),
 	state: z.string().optional(),
 	user: z.string().optional(),
+	iss: z.string().optional(),
 });
 
 export const callbackOAuth = createAuthEndpoint(
@@ -71,16 +80,50 @@ export const callbackOAuth = createAuthEndpoint(
 			}
 		} catch (e) {
 			c.context.logger.error("INVALID_CALLBACK_REQUEST", e);
-			redirectOnError(c, defaultErrorURL, "invalid_callback_request");
+			const params = new URLSearchParams({
+				error: "invalid_callback_request",
+			});
+			const redirectURL = appendQueryParams(defaultErrorURL, params);
+
+			throw c.redirect(redirectURL);
 		}
 
 		const {
 			code,
 			error,
+			state,
 			error_description,
 			device_id,
 			user: userData,
+			iss,
 		} = queryOrBody;
+
+		if (state === undefined && code) {
+			const provider = await getAwaitableValue(c.context.socialProviders, {
+				value: c.params.id,
+			});
+			if (provider?.allowIdpInitiated) {
+				const idTokenNonce = generateIdTokenNonce(provider);
+				const { state: freshState, codeVerifier } = await generateState(c, {
+					idTokenNonce,
+				});
+				const authUrl = await provider.createAuthorizationURL({
+					state: freshState,
+					codeVerifier,
+					idTokenNonce,
+					redirectURI: `${c.context.baseURL}${getOAuthCallbackPath(provider)}`,
+				});
+				throw c.redirect(authUrl.toString());
+			}
+		}
+
+		if (!state) {
+			c.context.logger.error("State not found", error);
+			const params = new URLSearchParams({ error: "state_not_found" });
+			const redirectURL = appendQueryParams(defaultErrorURL, params);
+
+			throw c.redirect(redirectURL);
+		}
 
 		const {
 			codeVerifier,
@@ -89,17 +132,27 @@ export const callbackOAuth = createAuthEndpoint(
 			errorURL,
 			newUserURL,
 			requestSignUp,
+			idTokenNonce,
 		} = await parseState(c);
 
-		const resolvedErrorURL = errorURL ?? defaultErrorURL;
+		function redirectOnError(error: string, description?: string | undefined) {
+			const baseURL = errorURL ?? defaultErrorURL;
+
+			const params = new URLSearchParams({ error });
+			if (description) params.set("error_description", description);
+
+			const redirectURL = appendQueryParams(baseURL, params);
+
+			throw c.redirect(redirectURL);
+		}
 
 		if (error) {
-			redirectOnError(c, resolvedErrorURL, error, error_description);
+			redirectOnError(error, error_description);
 		}
 
 		if (!code) {
 			c.context.logger.warn("Code not found");
-			redirectOnError(c, resolvedErrorURL, "no_code");
+			throw redirectOnError(OAUTH_CALLBACK_ERROR_CODES.NO_CODE);
 		}
 
 		const provider = await getAwaitableValue(c.context.socialProviders, {
@@ -110,170 +163,101 @@ export const callbackOAuth = createAuthEndpoint(
 			c.context.logger.warn("OAuth provider not found", {
 				providerId: c.params.id,
 			});
-			redirectOnError(c, resolvedErrorURL, "oauth_provider_not_found");
+			throw redirectOnError(OAUTH_CALLBACK_ERROR_CODES.PROVIDER_NOT_FOUND);
 		}
 
-		let tokens: OAuth2Tokens | null;
-		try {
-			tokens = await provider.validateAuthorizationCode({
-				code: code,
-				codeVerifier,
-				deviceId: device_id,
-				redirectURI: `${c.context.baseURL}/callback/${provider.id}`,
-			});
-		} catch (e) {
-			c.context.logger.error("", e);
-			redirectOnError(c, resolvedErrorURL, "invalid_code");
+		const exchanged = await exchangeOAuthCallback(c, provider, {
+			code,
+			codeVerifier,
+			iss,
+			deviceId: device_id,
+			user: userData,
+			idTokenNonce,
+		});
+		if (exchanged.error) {
+			throw redirectOnError(exchanged.error);
 		}
-		if (!tokens) {
-			redirectOnError(c, resolvedErrorURL, "invalid_code");
-		}
-		const parsedUserData = userData
-			? safeJSONParse<{
-					name?: {
-						firstName?: string;
-						lastName?: string;
-					};
-					email?: string;
-				}>(userData)
-			: null;
-
-		const userInfo = await provider
-			.getUserInfo({
-				...tokens,
-				/**
-				 * The user object from the provider
-				 * This is only available for some providers like Apple
-				 */
-				user: parsedUserData ?? undefined,
-			})
-			.then((res) => res?.user);
-
-		if (
-			!userInfo ||
-			userInfo.id === undefined ||
-			userInfo.id === null ||
-			userInfo.id === ""
-		) {
-			c.context.logger.error("Unable to get user info");
-			redirectOnError(c, resolvedErrorURL, "unable_to_get_user_info");
-		}
-		const providerAccountId = String(userInfo.id);
+		const { tokens, userInfo, providerProfile, accountKey } = exchanged;
+		const { accountId } = accountKey;
 
 		if (!callbackURL) {
 			c.context.logger.error("No callback URL found");
-			redirectOnError(c, resolvedErrorURL, "no_callback_url");
+			throw redirectOnError(OAUTH_CALLBACK_ERROR_CODES.NO_CALLBACK_URL);
+		}
+		const accountData = {
+			...accountKey,
+			...tokens,
+			scope: tokens.scopes?.join(","),
+		};
+		let accountFields: Awaited<ReturnType<typeof resolveOAuthAccountFields>>;
+		try {
+			accountFields = await resolveOAuthAccountFields(
+				c,
+				provider,
+				tokens,
+				userInfo,
+			);
+		} catch (e) {
+			if (isAPIError(e) && e.body?.code) {
+				return redirectOnError(e.body.code, e.body.message);
+			}
+			c.context.logger.error("getAccountFields failed", e);
+			return redirectOnError(
+				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_GET_USER_INFO,
+			);
 		}
 
 		if (link) {
-			const isTrustedProvider = c.context.trustedProviders.includes(
-				provider.id,
-			);
-			if (
-				(!isTrustedProvider && !userInfo.emailVerified) ||
-				c.context.options.account?.accountLinking?.enabled === false
-			) {
-				c.context.logger.error("Unable to link account - untrusted provider");
-				redirectOnError(c, resolvedErrorURL, "unable_to_link_account");
+			const linkResult = await linkOAuthAccount(c, {
+				link,
+				userInfo,
+				account: accountData,
+				accountFields,
+				profile: providerProfile,
+				scopes: tokens.scopes,
+			});
+			if (!linkResult.linked) {
+				return redirectOnError(linkResult.error.code, linkResult.error.message);
 			}
-
-			if (
-				userInfo.email?.toLowerCase() !== link.email.toLowerCase() &&
-				c.context.options.account?.accountLinking?.allowDifferentEmails !== true
-			) {
-				redirectOnError(c, resolvedErrorURL, "email_doesn't_match");
-			}
-
-			const existingAccount =
-				await c.context.internalAdapter.findAccountByProviderId(
-					providerAccountId,
-					provider.id,
-				);
-
-			if (existingAccount) {
-				if (existingAccount.userId.toString() !== link.userId.toString()) {
-					redirectOnError(
-						c,
-						resolvedErrorURL,
-						"account_already_linked_to_different_user",
-					);
-				}
-				const updateData = Object.fromEntries(
-					Object.entries({
-						accessToken: await setTokenUtil(tokens.accessToken, c.context),
-						refreshToken: await setTokenUtil(tokens.refreshToken, c.context),
-						idToken: tokens.idToken,
-						accessTokenExpiresAt: tokens.accessTokenExpiresAt,
-						refreshTokenExpiresAt: tokens.refreshTokenExpiresAt,
-						scope: tokens.scopes?.join(","),
-					}).filter(([_, value]) => value !== undefined),
-				);
-				await c.context.internalAdapter.updateAccount(
-					existingAccount.id,
-					updateData,
-				);
-			} else {
-				const newAccount = await c.context.internalAdapter.createAccount({
-					userId: link.userId,
-					providerId: provider.id,
-					accountId: providerAccountId,
-					...tokens,
-					accessToken: await setTokenUtil(tokens.accessToken, c.context),
-					refreshToken: await setTokenUtil(tokens.refreshToken, c.context),
-					scope: tokens.scopes?.join(","),
-				});
-				if (!newAccount) {
-					redirectOnError(c, resolvedErrorURL, "unable_to_link_account");
-				}
-			}
-
-			await applyUpdateUserInfoOnLink(c, link.userId, userInfo);
-
-			let toRedirectTo: string;
-			try {
-				const url = callbackURL;
-				toRedirectTo = url.toString();
-			} catch {
-				toRedirectTo = callbackURL;
-			}
-			throw c.redirect(toRedirectTo);
+			throw c.redirect(callbackURL);
 		}
 
 		if (!userInfo.email) {
 			c.context.logger.error(missingEmailLogMessage(provider.id));
-			redirectOnError(c, resolvedErrorURL, "email_not_found");
+			return redirectOnError(OAUTH_CALLBACK_ERROR_CODES.EMAIL_NOT_FOUND);
 		}
-		const accountData = {
-			providerId: provider.id,
-			accountId: providerAccountId,
-			...tokens,
-			scope: tokens.scopes?.join(","),
-		};
 		let result: Awaited<ReturnType<typeof handleOAuthUserInfo>>;
 		try {
 			result = await handleOAuthUserInfo(c, {
 				userInfo: {
 					...userInfo,
-					id: providerAccountId,
+					id: accountId,
 					email: userInfo.email,
 					name: userInfo.name || "",
 				},
 				account: accountData,
+				accountFields,
 				callbackURL,
 				disableSignUp:
 					(provider.disableImplicitSignUp && !requestSignUp) ||
 					provider.options?.disableSignUp,
 				overrideUserInfo: provider.options?.overrideUserInfoOnSignIn,
+				source: {
+					method: "oauth",
+					oauth: { providerId: provider.id, profile: providerProfile },
+				},
 			});
 		} catch (e) {
+			// App-defined rejection codes are forwarded verbatim rather than mapped
+			// onto OAUTH_CALLBACK_ERROR_CODES.
 			if (isAPIError(e) && e.body?.code) {
-				redirectOnError(c, resolvedErrorURL, e.body.code, e.body.message);
+				redirectOnError(e.body.code, e.body.message);
 			}
 			throw e;
 		}
 		if (result.error) {
 			c.context.logger.error(result.error.split(" ").join("_"));
-			redirectOnError(c, resolvedErrorURL, result.error.split(" ").join("_"));
+			return redirectOnError(result.error.split(" ").join("_"));
 		}
 		const { session, user } = result.data!;
 		await setSessionCookie(c, {

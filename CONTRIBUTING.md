@@ -32,16 +32,11 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 3. Install [pnpm](https://pnpm.io/)
 
-   > **Note:** This project is configured to manage [pnpm](https://pnpm.io/) via
-   > [corepack](https://github.com/nodejs/corepack).
-   > Once installed, upon usage you’ll be prompted to install the correct pnpm
-   > version
-
-   Alternatively, use `npm` to install it:
-
    ```bash
    npm install -g pnpm
    ```
+
+   pnpm switches to the version pinned in `packageManager` automatically.
 
 4. Install project dependencies:
 
@@ -139,16 +134,52 @@ reproduction.
 
 New features start with discussion. Open a [feature request](https://github.com/better-auth/better-auth/issues/new?template=feature_request.yml) describing the problem, your proposed solution, and how it would benefit the project. This gives us room to align on scope and API shape before anyone writes code.
 
+### Social Provider Integrations
+
+New social providers that can be supported by the
+[Generic OAuth plugin](https://www.better-auth.com/docs/plugins/generic-oauth)
+default to a community-maintained helper. Better Auth prioritizes extensibility
+over maintaining the details of every provider integration.
+Adding a provider to this repository is an ongoing maintenance commitment and
+requires Better Auth to commit to maintaining it.
+
+| Integration | Criteria | Maintainer |
+| --- | --- | --- |
+| Built-in social provider | Broad use or provider-specific behavior beyond Generic OAuth | Better Auth |
+| Built-in provider helper | Broad demand and supported by Generic OAuth | Better Auth |
+| Community provider helper | Supported by Generic OAuth | Provider or community |
+
+When a missing capability is provider-agnostic, prefer improving Generic OAuth
+over adding provider-specific code.
+
+Open a feature request before implementing a built-in social provider or
+built-in provider helper. A vendor contribution or support in another auth
+library may demonstrate demand, but does not by itself determine whether Better
+Auth will maintain the integration.
+
+Community helpers can be developed and published independently. They may be
+submitted for listing in the
+[Other Social Providers](https://www.better-auth.com/docs/authentication/other-social-providers#community-provider-helpers)
+documentation. A listing must identify the package, repository, documentation,
+maintainer, supported Better Auth versions, and relevant tests. Helpers must use
+Better Auth's public APIs and document their callback URL, scopes, and token
+endpoint authentication.
+
 ### Security Reports
 
 Do not open a public issue for security vulnerabilities.
-Email [security@better-auth.com](mailto:security@better-auth.com) instead.
+Report them via [GitHub Security Advisories](https://github.com/better-auth/better-auth/security/advisories/new) instead.
 See [SECURITY.md](/SECURITY.md) for details.
 
 ## Pull Request Guidelines
 
 > [!NOTE]
-> For new features, please open an issue first to discuss before moving forward. We do not review large feature PRs opened without going through an issue first.
+> Discuss new features and other large changes in an issue before implementation.
+> Pull requests that introduce features before this discussion, or whose scope is
+> too broad for effective review, may be closed without detailed review.
+> In turn, the Better Auth team aims to participate in these community discussions
+> promptly and provide clear direction, so contributors can avoid investing in
+> work that may not align with the project.
 
 ### Code Formatting and Linting
 
@@ -171,7 +202,9 @@ Run `pnpm typecheck` and make sure it passes before opening your PR.
   capabilities can land here too as long as they are well-tested, non-breaking,
   and safe to adopt immediately.
 - **`next` is the beta track.** It ships new features, refactors, and breaking
-  changes, after a beta cycle that gives users a window to adapt.
+  changes, after a beta cycle that gives users a window to adapt. Target
+  `next` directly when fixing behavior that exists only on that branch. Such
+  a fix can carry a patch changeset.
 
 Automation moves PRs with `minor` or `major` changesets from `main` to `next`
 for you.
@@ -195,13 +228,15 @@ A good description:
 - Be clear and concise.
 - Explain what changed, not a commit-style prefix (e.g. `fix:`, `feat:`).
 - Describe the symptom users see, not the internal cause.
+- Cover one user-visible change. If your PR fixes several things, add one
+  changeset for each.
 
 If you're not sure whether your change needs one, a maintainer will handle
 it before merge.
 
 ### Submitting a PR
 
-1. Open a pull request against the **`main`** branch.
+1. Open a pull request against the branch selected under [Branch Targeting](#branch-targeting).
 
 2. PR titles must follow the [Conventional Commits](https://www.conventionalcommits.org/)
    format, with an optional scope for the affected package or feature:
@@ -224,6 +259,53 @@ it before merge.
    - List any potential breaking changes
    - Add screenshots for UI changes
 
+## Maintenance Guidelines
+
+The following rules apply to issues and PRs:
+
+- **Core schema:** We do not currently accept core schema changes due to their
+  broad impact on existing systems.
+
+### Issue Triage
+
+These labels communicate current maintainer intent and the next step to
+contributors. Straightforward issues may be resolved directly without entering
+this flow.
+
+An issue is untriaged until it has a `needs:*` or `target:*` label. Once
+triaged, it has exactly one label from either group:
+
+| Label | Meaning |
+| --- | --- |
+| `needs: info` | More information is required from the reporter. |
+| `needs: repro` | A minimal reproduction is required. |
+| `needs: discussion` | Further discussion is required to align on scope or direction. |
+| `target: patch` | Accepted and can ship in a patch release. |
+| `target: minor` | Accepted and requires a minor release. |
+| `target: major` | Accepted and requires a major release. |
+
+```text
+Untriaged
+    │
+    ▼
+Triaged
+    ├─ needs: info / repro / discussion
+    └─ target: patch / minor / major
+    │
+    ▼
+Completed
+```
+
+On a triaged issue, the absence of a `needs:*` label means maintainers are not
+currently requesting additional information, a reproduction, or further
+discussion. Labels may be added, changed, or removed as the issue evolves.
+
+A `target:*` label identifies the smallest release category that can contain the
+change. It does not indicate priority or commit the issue to the next matching
+release after the label is applied or work begins. The change may ship in any
+later matching release. A milestone identifies the version currently planned;
+an assignee or linked pull request indicates active work.
+
 ## Following Up on Closed Issues and PRs
 
 Closed issues and PRs are automatically locked after 7 days of inactivity
@@ -239,4 +321,7 @@ We welcome AI-assisted contributions, whether code or issue reports, as long
 as they solve a real problem. Code must follow our coding standards and
 include appropriate tests and documentation. You should also review and
 understand what you're submitting well enough to discuss it. PRs and issues
-that do not meet these guidelines will be closed.
+that do not meet these guidelines will be closed. AI can reduce implementation
+effort, but it does not reduce the cost of review, long-term maintenance,
+compatibility, or support. We prioritize changes that align with the project's
+direction over the volume of code submitted.
