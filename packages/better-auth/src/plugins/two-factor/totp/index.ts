@@ -1,4 +1,5 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
@@ -343,26 +344,33 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 			// adding TOTP to an OTP-only account (twoFactorEnabled=true),
 			// and pre-migration rows where verified is null/undefined.
 			if (twoFactor.verified !== true) {
+				// Joins the surrounding transaction when there is one.
+				const markVerified = async () =>
+					(await getCurrentAdapter(ctx.context.adapter)).update({
+						model: twoFactorTable,
+						update: { verified: true },
+						where: [{ field: "id", value: twoFactor.id }],
+					});
 				if (!user.twoFactorEnabled) {
 					// session.session is guaranteed non-null here: the sign-in guard
 					// above already rejected isSignIn && verified === false.
 					const activeSession = session.session!;
-					const updatedUser = await ctx.context.internalAdapter.updateUser(
-						user.id,
-						{
-							twoFactorEnabled: true,
-						},
-					);
-					await replaceSession(ctx, activeSession, updatedUser);
+					// Enabling 2FA, marking the row verified and swapping the session
+					// commit together, so a failed write cannot leave 2FA required
+					// without a usable TOTP factor, or sign the user out.
+					await replaceSession(ctx, activeSession, async () => {
+						const updatedUser = await ctx.context.internalAdapter.updateUser(
+							user.id,
+							{
+								twoFactorEnabled: true,
+							},
+						);
+						await markVerified();
+						return updatedUser;
+					});
+				} else {
+					await markVerified();
 				}
-				// Mark verified only after all session operations succeed.
-				// This keeps the gate on twoFactorEnabled (retry-safe) and ensures
-				// a partial failure cannot leave verified=true with twoFactorEnabled=false.
-				await ctx.context.adapter.update({
-					model: twoFactorTable,
-					update: { verified: true },
-					where: [{ field: "id", value: twoFactor.id }],
-				});
 			}
 			return valid(ctx);
 		},
