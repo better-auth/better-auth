@@ -4,8 +4,11 @@ import { BetterAuthError } from "@better-auth/core/error";
 import type { DatabaseConnection, Dialect, TableMetadata } from "kysely";
 import {
 	DummyDriver,
+	Kysely,
 	MssqlAdapter,
 	MssqlQueryCompiler,
+	MysqlAdapter,
+	MysqlQueryCompiler,
 	PostgresAdapter,
 	PostgresQueryCompiler,
 } from "kysely";
@@ -669,6 +672,80 @@ describe("get-migration: unsafe schema changes on populated tables", () => {
 			.prepare(`SELECT "connectionIssuer" FROM "directoryUser"`)
 			.get() as { connectionIssuer: string };
 		expect(row.connectionIssuer).toBe("local:directory");
+	});
+
+	it("backfills a required enum column with its default", async () => {
+		const db = createAccountDb({});
+		const { runMigrations } = await getMigrations({
+			database: db,
+			account: {
+				additionalFields: {
+					plan: {
+						type: ["free", "pro"],
+						required: true,
+						defaultValue: "free",
+					},
+				},
+			},
+		});
+
+		await runMigrations();
+
+		const rows = db.prepare(`SELECT "plan" FROM "account"`).all();
+		expect(rows.length).toBeGreaterThan(0);
+		expect(rows.every((row) => row.plan === "free")).toBe(true);
+	});
+
+	// MySQL rejects a literal default on `text` but accepts one on `varchar`.
+	it.each([
+		{ options: {}, column: "text" },
+		{ options: { index: true }, column: "varchar(255) default 'user'" },
+		{ options: { sortable: true }, column: "varchar(255) default 'user'" },
+	])("adds an enum column as $column on MySQL", async ({ options, column }) => {
+		const db = new Kysely<Record<string, Record<string, unknown>>>({
+			dialect: {
+				createAdapter: () => new MysqlAdapter(),
+				createDriver: () => new DummyDriver(),
+				createQueryCompiler: () => new MysqlQueryCompiler(),
+				createIntrospector: () => ({
+					getSchemas: async () => [],
+					getMetadata: async () => ({ tables: [] }),
+					getTables: async () => [
+						{
+							name: "user",
+							isView: false,
+							isForeign: false,
+							columns: [
+								{
+									name: "id",
+									dataType: "varchar",
+									isNullable: false,
+									isAutoIncrementing: false,
+									hasDefaultValue: false,
+								},
+							],
+						},
+					],
+				}),
+			},
+		});
+		const { compileMigrations } = await getMigrations({
+			database: { db, type: "mysql" },
+			user: {
+				additionalFields: {
+					role: {
+						type: ["user", "admin"],
+						required: false,
+						defaultValue: "user",
+						...options,
+					},
+				},
+			},
+		});
+
+		expect(await compileMigrations()).toContain(
+			`alter table \`user\` add column \`role\` ${column};`,
+		);
 	});
 });
 
