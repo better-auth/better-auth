@@ -312,6 +312,9 @@ describe("beforeAuthorization", async () => {
 			expect(location.search).toBe("");
 			const fragment = new URLSearchParams(location.hash.slice(1));
 			expect(fragment.get("error")).toBe("interaction_required");
+			expect(fragment.get("error_description")).toBe(
+				"the authorization request was refused",
+			);
 			expect(fragment.get("state")).toBe(state);
 			expect(fragment.get("iss")).toBe(baseURL);
 		});
@@ -365,6 +368,7 @@ describe("beforeAuthorization", async () => {
 			expect(location.search).toBe("");
 			const fragment = new URLSearchParams(location.hash.slice(1));
 			expect(fragment.get("error")).toBe("login_required");
+			expect(fragment.get("error_description")).toBe("authentication required");
 			expect(fragment.get("state")).toBe("policy-state");
 			expect(fragment.get("iss")).toBe(baseURL);
 		});
