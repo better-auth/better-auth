@@ -15,6 +15,10 @@ import { kAPIErrorHeaderSymbol, toResponse } from "better-call";
 import { createDefu } from "defu";
 import { isAPIError } from "../utils/is-api-error";
 import { isRequestLike } from "../utils/url";
+import {
+	collectSessionTokens,
+	omitSessionTokens,
+} from "./session-token-response";
 
 /**
  * Input accepted by {@link dispatchAuthEndpoint}. `context` must already be a
@@ -410,7 +414,9 @@ export async function dispatchAuthEndpoint(
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
 					const responseHeaders = internalContext.context.responseHeaders;
 					return shouldReturnResponse
-						? toResponse(before, { headers: responseHeaders })
+						? toResponse(omitSessionTokens(before, internalContext.context), {
+								headers: responseHeaders,
+							})
 						: input.returnHeaders
 							? { headers: responseHeaders, response: before }
 							: before;
@@ -447,6 +453,11 @@ export async function dispatchAuthEndpoint(
 				}
 
 				internalContext.context.returned = result.response;
+				// Read before after hooks run, because they can reshape the sessions.
+				// Only an HTTP response is cleaned, so `auth.api` calls skip this.
+				const sessionTokens = shouldReturnResponse
+					? collectSessionTokens(result.response, internalContext.context)
+					: undefined;
 				// Merge onto what the before hooks set, so the handler wins on overlap.
 				mergeResponseHeaders(internalContext.context, result.headers);
 
@@ -484,10 +495,17 @@ export async function dispatchAuthEndpoint(
 				}
 
 				return shouldReturnResponse
-					? toResponse(result.response, {
-							headers: result.headers ?? undefined,
-							status: result.status,
-						})
+					? toResponse(
+							omitSessionTokens(
+								result.response,
+								internalContext.context,
+								sessionTokens,
+							),
+							{
+								headers: result.headers ?? undefined,
+								status: result.status,
+							},
+						)
 					: input.returnHeaders
 						? input.returnStatus
 							? {

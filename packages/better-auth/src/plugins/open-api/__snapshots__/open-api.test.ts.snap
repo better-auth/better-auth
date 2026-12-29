@@ -3534,19 +3534,36 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           "content": {
             "application/json": {
               "schema": {
-                "properties": {
-                  "token": {
-                    "description": "The token to revoke",
-                    "type": "string",
+                "anyOf": [
+                  {
+                    "properties": {
+                      "token": {
+                        "description": "The token to revoke",
+                        "type": "string",
+                      },
+                    },
+                    "required": [
+                      "token",
+                    ],
+                    "type": "object",
                   },
-                },
-                "required": [
-                  "token",
+                  {
+                    "properties": {
+                      "sessionId": {
+                        "description": "The id of the session to revoke",
+                        "type": "string",
+                      },
+                    },
+                    "required": [
+                      "sessionId",
+                    ],
+                    "type": "object",
+                  },
                 ],
-                "type": "object",
               },
             },
           },
+          "required": true,
         },
         "responses": {
           "200": {

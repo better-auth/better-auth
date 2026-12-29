@@ -59,30 +59,38 @@ To list all active sessions for the current user, you can call the `listDeviceSe
 
 ### Set active session
 
-To set the active session, you can call the `setActive` method.
+To set the active session, you can call the `setActive` method with either the token or the ID of the session. The session must be one of the device sessions that this browser is signed in to, as returned by `listDeviceSessions`. Other session IDs return `INVALID_SESSION_TOKEN`.
 
 <APIMethod path="/multi-session/set-active" method="POST" requireSession>
   ```ts
   type setActiveSession = {
       /**
-       * The session token to set as active. 
+       * The session token to set as active. Required unless `sessionId` is set.
        */
-      sessionToken: string = "some-session-token"
+      sessionToken?: string = "some-session-token"
+      /**
+       * The ID of a device session to set as active. Required unless `sessionToken` is set.
+       */
+      sessionId?: string
   }
   ```
 </APIMethod>
 
 ### Revoke a session
 
-To revoke a session, you can call the `revoke` method.
+To revoke a session, you can call the `revoke` method with either the token or the ID of the session. As with `setActive`, the session must be one of this browser's device sessions. Use [`revokeSession`](/docs/concepts/session-management#revoke-session) for other sessions of the user.
 
 <APIMethod path="/multi-session/revoke" method="POST" requireSession>
   ```ts
   type revokeDeviceSession = {
       /**
-       * The session token to revoke. 
+       * The session token to revoke. Required unless `sessionId` is set.
        */
-      sessionToken: string = "some-session-token"
+      sessionToken?: string = "some-session-token"
+      /**
+       * The ID of a device session to revoke. Required unless `sessionToken` is set.
+       */
+      sessionId?: string
   }
   ```
 </APIMethod>

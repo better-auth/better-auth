@@ -1196,6 +1196,22 @@ export type BetterAuthOptions = {
 				 * @default 1 day (60 * 60 * 24)
 				 */
 				freshAge?: number;
+				/**
+				 * Whether HTTP responses include session tokens in their JSON body.
+				 *
+				 * Set this to `false` when the browser authenticates only with the
+				 * httpOnly session cookie, so that page scripts cannot read a session
+				 * token from routes such as `/get-session`, `/list-sessions`, or
+				 * `/sign-in/email`. Sessions are then revoked by `sessionId`.
+				 *
+				 * Direct `auth.api` calls still return the token, unless they return a
+				 * `Response`. The `set-auth-token` header of the bearer plugin is not
+				 * affected. A `Response` that a custom endpoint or hook builds itself
+				 * is sent as it is, so it can still contain a token.
+				 *
+				 * @default true
+				 */
+				exposeTokenInResponse?: boolean;
 		  })
 		| undefined;
 	account?:

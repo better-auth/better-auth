@@ -677,38 +677,46 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 	);
 
 /**
+ * Resolves a session id to its token among the sessions of the signed-in user,
+ * so an id that belongs to another user is never found.
+ */
+async function findUserSessionToken(
+	ctx: GenericEndpointContext,
+	current: { session: Session; user: User },
+	sessionId: string,
+) {
+	// A stateless deployment has no session list, only the current session.
+	if (current.session.id === sessionId) return current.session.token;
+	const sessions = await ctx.context.internalAdapter.listSessions(
+		current.user.id,
+	);
+	return sessions.find((session) => session.id === sessionId)?.token;
+}
+
+/**
  * revoke a single session
  */
 export const revokeSession = createAuthEndpoint(
 	"/revoke-session",
 	{
 		method: "POST",
-		body: z.object({
-			token: z.string().meta({
-				description: "The token to revoke",
+		body: z.union([
+			z.object({
+				token: z.string().meta({
+					description: "The token to revoke",
+				}),
 			}),
-		}),
+			z.object({
+				sessionId: z.string().meta({
+					description: "The id of the session to revoke",
+				}),
+			}),
+		]),
 		use: [sensitiveSessionMiddleware],
 		requireHeaders: true,
 		metadata: {
 			openapi: {
 				description: "Revoke a single session",
-				requestBody: {
-					content: {
-						"application/json": {
-							schema: {
-								type: "object",
-								properties: {
-									token: {
-										type: "string",
-										description: "The token to revoke",
-									},
-								},
-								required: ["token"],
-							},
-						},
-					},
-				},
 				responses: {
 					"200": {
 						description: "Success",
@@ -733,7 +741,16 @@ export const revokeSession = createAuthEndpoint(
 		},
 	},
 	async (ctx) => {
-		const token = ctx.body.token;
+		const token =
+			"token" in ctx.body
+				? ctx.body.token
+				: await findUserSessionToken(
+						ctx,
+						ctx.context.session,
+						ctx.body.sessionId,
+					);
+		// Same answer as for a token that matches no session.
+		if (!token) return ctx.json({ status: true });
 		const session = await ctx.context.internalAdapter.findSession(token);
 
 		if (session?.session.userId === ctx.context.session.user.id) {

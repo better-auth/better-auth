@@ -350,15 +350,23 @@ Lists all sessions for a user.
 
 ### Revoke User Session
 
-Revokes a specific session for a user.
+Revokes a specific session for a user. Pass either `sessionToken`, or `userId` together with `sessionId`.
 
 <APIMethod path="/admin/revoke-user-session" method="POST" requireSession>
   ```ts
   type revokeUserSession = {
       /**
-       * The session token which you want to revoke. 
+       * The session token which you want to revoke. Required unless `sessionId` is set.
        */
-      sessionToken: string = "session_token_here"
+      sessionToken?: string = "session_token_here"
+      /**
+       * The ID of the user who owns the session. Required with `sessionId`.
+       */
+      userId?: string
+      /**
+       * The ID of the session which you want to revoke.
+       */
+      sessionId?: string
   }
   ```
 </APIMethod>

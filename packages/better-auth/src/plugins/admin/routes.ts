@@ -1434,11 +1434,21 @@ export const stopImpersonating = () =>
 		},
 	);
 
-const revokeUserSessionBodySchema = z.object({
-	sessionToken: z.string().meta({
-		description: "The session token",
+const revokeUserSessionBodySchema = z.union([
+	z.object({
+		sessionToken: z.string().meta({
+			description: "The session token",
+		}),
 	}),
-});
+	z.object({
+		userId: z.coerce.string().meta({
+			description: "The id of the user who owns the session",
+		}),
+		sessionId: z.string().meta({
+			description: "The session id",
+		}),
+	}),
+]);
 /**
  * ### Endpoint
  *
@@ -1503,10 +1513,20 @@ export const revokeUserSession = (opts: AdminOptions) =>
 				);
 			}
 
-			await ctx.context.internalAdapter.deleteSession(ctx.body.sessionToken);
-			const remaining = await ctx.context.internalAdapter.findSession(
-				ctx.body.sessionToken,
-			);
+			let sessionToken: string | undefined;
+			if ("sessionToken" in ctx.body) {
+				sessionToken = ctx.body.sessionToken;
+			} else {
+				const { userId, sessionId } = ctx.body;
+				const sessions = await ctx.context.internalAdapter.listSessions(userId);
+				sessionToken = sessions.find((s) => s.id === sessionId)?.token;
+			}
+			// Same answer as for a token that matches no session.
+			if (!sessionToken) return ctx.json({ success: true });
+
+			await ctx.context.internalAdapter.deleteSession(sessionToken);
+			const remaining =
+				await ctx.context.internalAdapter.findSession(sessionToken);
 			return ctx.json({
 				success: !remaining,
 			});
