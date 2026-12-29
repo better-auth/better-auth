@@ -2,7 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { OAuthProvider } from "@better-auth/core/oauth2";
-import { SocialProviderListEnum } from "@better-auth/core/social-providers";
+import { SocialProviderListEnum } from "@better-auth/core/social-providers/internal";
 import * as z from "zod";
 import { getAwaitableValue } from "../../context/helpers";
 import { generateRandomString } from "../../crypto";
