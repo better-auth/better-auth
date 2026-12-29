@@ -473,6 +473,31 @@ describe("getProtocolFromSource", () => {
 
 		expect(getProtocolFromSource(request, "auto")).toBe("http");
 	});
+
+	it("should use http for loopback hosts from headers only", () => {
+		for (const host of [
+			"127.0.0.1",
+			"127.0.0.1:3000",
+			"localhost:3000",
+			"[::1]:3000",
+		]) {
+			expect(
+				getProtocolFromSource(new Headers({ host }), "auto"),
+			).toBe("http");
+		}
+	});
+
+	it("should not treat hostnames starting with 127. as loopback", () => {
+		for (const host of [
+			"127.example.com",
+			"127.0.0.1.example.com",
+			"127.999.1.1",
+		]) {
+			expect(
+				getProtocolFromSource(new Headers({ host }), "auto"),
+			).toBe("https");
+		}
+	});
 });
 
 describe("isDynamicBaseURLConfig", () => {
@@ -538,6 +563,16 @@ describe("resolveDynamicBaseURL", () => {
 		const result = resolveDynamicBaseURL(config, request, "/api/auth");
 
 		expect(result).toBe("https://preview-abc123.myapp.com/api/auth");
+	});
+
+	it("should resolve a 127.-prefixed public host over https", () => {
+		const result = resolveDynamicBaseURL(
+			{ allowedHosts: ["*.example.com"] },
+			new Headers({ host: "127.example.com" }),
+			"/api/auth",
+		);
+
+		expect(result).toBe("https://127.example.com/api/auth");
 	});
 
 	it("should throw for disallowed host without fallback", () => {
