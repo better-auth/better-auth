@@ -5,6 +5,7 @@ import * as z from "zod";
 import { deleteSessionCookie, setSessionCookie } from "../../cookies";
 import { parseSessionInput, parseSessionOutput } from "../../db/schema";
 import type { AdditionalSessionFieldsInput } from "../../types";
+import { getNow } from "../../utils/date";
 import { isStateful, sessionMiddleware } from "./session";
 
 const updateSessionBodySchema = z.record(
@@ -73,11 +74,12 @@ export const updateSession = <O extends BetterAuthOptions>() =>
 				});
 			}
 
+			const now = getNow(ctx.context.options);
 			const updatedSession = await ctx.context.internalAdapter.updateSession(
 				session.session.token,
 				{
 					...additionalFields,
-					updatedAt: new Date(),
+					updatedAt: now,
 				},
 			);
 
@@ -96,7 +98,7 @@ export const updateSession = <O extends BetterAuthOptions>() =>
 			const newSession = updatedSession ?? {
 				...session.session,
 				...additionalFields,
-				updatedAt: new Date(),
+				updatedAt: now,
 			};
 
 			await setSessionCookie(ctx, {

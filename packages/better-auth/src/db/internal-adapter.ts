@@ -27,7 +27,7 @@ import { getIP } from "@better-auth/core/utils/ip";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { createHash } from "@better-auth/utils/hash";
 import type { Account, Session, User, Verification } from "../types";
-import { getDate } from "../utils/date";
+import { getDate, getNow } from "../utils/date";
 import {
 	assertValidUserInfo,
 	assertValidUserInfoSource,
@@ -106,16 +106,17 @@ export const createInternalAdapter = (
 		where: Where[],
 		afterEnd?: () => Promise<void>,
 	) => {
+		const now = getNow(options);
 		const liveSessions: Where[] = [
 			...where,
-			{ field: "expiresAt", value: new Date(), operator: "gt" },
+			{ field: "expiresAt", value: now, operator: "gt" },
 		];
 		return deleteManyWithHooks(liveSessions, "session", {
 			fn: async () => {
 				await (await getCurrentAdapter(adapter)).updateMany({
 					model: "session",
 					where: liveSessions,
-					update: { expiresAt: new Date() },
+					update: { expiresAt: getNow(options) },
 				});
 				await afterEnd?.();
 			},
@@ -129,7 +130,7 @@ export const createInternalAdapter = (
 		const listRaw = await secondaryStorage.get(`active-sessions-${user.id}`);
 		if (!listRaw) return;
 
-		const now = Date.now();
+		const now = getNow(options).getTime();
 		const list =
 			safeJSONParse<{ token: string; expiresAt: number }[]>(listRaw) || [];
 		const validSessions = list.filter((s) => s.expiresAt > now);
@@ -245,7 +246,7 @@ export const createInternalAdapter = (
 		}
 
 		const currentSessionReferences = await getActiveSessionReferences(userId);
-		const now = Date.now();
+		const now = getNow(options).getTime();
 		const remainingSessionReferences = currentSessionReferences.filter(
 			(session) => session.expiresAt > now && !deletedTokens.has(session.token),
 		);
@@ -262,7 +263,7 @@ export const createInternalAdapter = (
 		// replacement session created by a later hook must remain active.
 		const references =
 			sessionReferences ?? (await getActiveSessionReferences(userId));
-		const revokedAt = Date.now();
+		const revokedAt = getNow(options).getTime();
 		await queueAfterTransactionHook(
 			() => deleteCachedUserSessions(userId, references, revokedAt),
 			{
@@ -446,7 +447,7 @@ export const createInternalAdapter = (
 		},
 		listSessions: async (
 			userId: string,
-			options?: { onlyActiveSessions?: boolean | undefined } | undefined,
+			listOptions?: { onlyActiveSessions?: boolean | undefined } | undefined,
 		) => {
 			if (databaseSessionFallbackEnabled) {
 				// The database holds every session, including ones whose cached copy
@@ -458,7 +459,7 @@ export const createInternalAdapter = (
 					model: "session",
 					where: [
 						{ field: "userId", value: userId },
-						{ field: "expiresAt", value: new Date(), operator: "gt" },
+						{ field: "expiresAt", value: getNow(options), operator: "gt" },
 					],
 				});
 				return sessions.map((session) =>
@@ -473,7 +474,7 @@ export const createInternalAdapter = (
 
 				const list: { token: string; expiresAt: number }[] =
 					safeJSONParse(currentList) || [];
-				const now = Date.now();
+				const now = getNow(options).getTime();
 
 				const seenTokens = new Set<string>();
 				const sessions: Session[] = [];
@@ -521,11 +522,11 @@ export const createInternalAdapter = (
 						field: "userId",
 						value: userId,
 					},
-					...(options?.onlyActiveSessions
+					...(listOptions?.onlyActiveSessions
 						? [
 								{
 									field: "expiresAt",
-									value: new Date(),
+									value: getNow(options),
 									operator: "gt",
 								} satisfies Where,
 							]
@@ -640,6 +641,7 @@ export const createInternalAdapter = (
 
 			// we're parsing default values for session additional fields
 			const defaultAdditionalFields = getSessionDefaultFields(options);
+			const now = getNow(options);
 			const data = {
 				...(sessionId ? { id: sessionId } : {}),
 				ipAddress: headers ? getIP(headers, options) || "" : "",
@@ -651,13 +653,13 @@ export const createInternalAdapter = (
 				 * The cookie will be set to expire at the end of the session
 				 */
 				expiresAt: dontRememberMe
-					? getDate(60 * 60 * 24, "sec") // 1 day
-					: getDate(sessionExpiration, "sec"),
+					? getDate(60 * 60 * 24, "sec", now) // 1 day
+					: getDate(sessionExpiration, "sec", now),
 				userId,
 				token: generateId(32),
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
-				createdAt: rest.createdAt ?? new Date(),
-				updatedAt: new Date(),
+				createdAt: rest.createdAt ?? now,
+				updatedAt: now,
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
@@ -668,7 +670,7 @@ export const createInternalAdapter = (
 				);
 
 				let list: { token: string; expiresAt: number }[] = [];
-				const now = Date.now();
+				const now = getNow(options).getTime();
 				if (currentList) {
 					list = safeJSONParse(currentList) || [];
 					list = list.filter(
@@ -813,7 +815,7 @@ export const createInternalAdapter = (
 		},
 		findSessions: async (
 			sessionTokens: string[],
-			options?:
+			findOptions?:
 				| {
 						onlyActiveSessions?: boolean | undefined;
 				  }
@@ -831,6 +833,7 @@ export const createInternalAdapter = (
 				user: User | null;
 			}[] = [];
 			const revokedBeforeByUser = new Map<string, number>();
+			const now = getNow(options);
 			if (secondaryStorage) {
 				for (const sessionToken of uniqueTokens) {
 					const sessionStringified = await secondaryStorage.get(sessionToken);
@@ -850,7 +853,7 @@ export const createInternalAdapter = (
 							)
 								continue;
 							const expiresAt = new Date(s.session.expiresAt);
-							if (options?.onlyActiveSessions && expiresAt <= new Date()) {
+							if (findOptions?.onlyActiveSessions && expiresAt <= now) {
 								continue;
 							}
 							cachedSessions.push({
@@ -897,11 +900,11 @@ export const createInternalAdapter = (
 							value: databaseTokens,
 							operator: "in",
 						},
-						...(options?.onlyActiveSessions
+						...(findOptions?.onlyActiveSessions
 							? [
 									{
 										field: "expiresAt",
-										value: new Date(),
+										value: now,
 										operator: "gt",
 									} satisfies Where,
 								]
@@ -962,7 +965,7 @@ export const createInternalAdapter = (
 									mergedSession,
 								);
 
-								const now = Date.now();
+								const now = getNow(options).getTime();
 								const expiresMs = new Date(updatedSession.expiresAt).getTime();
 								const sessionTTL = getTTLSeconds(expiresMs, now);
 
@@ -1025,7 +1028,7 @@ export const createInternalAdapter = (
 					if (currentList) {
 						const list: { token: string; expiresAt: number }[] =
 							safeJSONParse(currentList) || [];
-						const now = Date.now();
+						const now = getNow(options).getTime();
 
 						const filtered = list.filter(
 							(session) => session.expiresAt > now && session.token !== token,

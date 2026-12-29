@@ -11,6 +11,7 @@ import { deleteSessionCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput } from "../../types";
+import { getNow } from "../../utils/date";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -592,7 +593,7 @@ export const deleteUser = createAuthEndpoint(
 		if (!ctx.body.password && ctx.context.sessionConfig.freshAge !== 0) {
 			const createdAt = new Date(session.session.createdAt).getTime();
 			const freshAge = ctx.context.sessionConfig.freshAge * 1000;
-			if (Date.now() - createdAt >= freshAge) {
+			if (getNow(ctx.context.options).getTime() - createdAt >= freshAge) {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.SESSION_EXPIRED);
 			}
 		}

@@ -534,6 +534,18 @@ export type BetterAuthAdvancedOptions = {
 	 * @default false
 	 */
 	skipTrailingSlashes?: boolean;
+	/**
+	 * Custom clock used for session timestamps, expiry checks, and renewal.
+	 *
+	 * Useful in tests to advance time without faking global timers.
+	 *
+	 * @default () => new Date()
+	 */
+	clock?:
+		| {
+				now: () => Date;
+		  }
+		| undefined;
 };
 
 export type BetterAuthOptions = {
