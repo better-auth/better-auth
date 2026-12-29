@@ -2,11 +2,11 @@ import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { parseStringBoolean } from "@better-auth/core/oauth2";
-import type { GoogleProfile } from "@better-auth/core/social-providers";
+import type { GoogleProfile } from "@better-auth/core/social-providers/google";
 import {
 	isGoogleHostedDomainAllowed,
 	verifyGoogleIdToken,
-} from "@better-auth/core/social-providers";
+} from "@better-auth/core/social-providers/google";
 import * as z from "zod";
 import { APIError } from "../../api";
 import {

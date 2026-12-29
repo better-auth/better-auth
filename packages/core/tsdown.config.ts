@@ -22,6 +22,8 @@ export default defineConfig({
 		"./src/oauth2/internal.ts",
 		"./src/api/index.ts",
 		"./src/social-providers/index.ts",
+		"./src/social-providers/google.ts",
+		"./src/social-providers/internal.ts",
 		"./src/utils/*.ts",
 		"!./src/utils/*.test.ts",
 		"./src/error/index.ts",

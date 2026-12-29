@@ -111,3 +111,74 @@ it("bundles the Kysely adapter with Kysely 0.29", async () => {
 		},
 	});
 });
+
+const socialProviderModule = /\/social-providers\/([\w-]+)\.mjs$/;
+
+/**
+ * Built-in social provider modules kept in the output, split by whether the
+ * entry chunk loads them statically or only through a dynamic `import()`.
+ */
+async function bundledSocialProviders(entry: string) {
+	const { metafile } = await bundle(entry, {
+		format: "esm",
+		splitting: true,
+		outdir: "dist",
+		platform: "node",
+	});
+	const outputs = metafile.outputs;
+	const providersIn = (paths: Iterable<string>) => {
+		const providers = new Set<string>();
+		for (const path of paths) {
+			for (const [input, { bytesInOutput }] of Object.entries(
+				outputs[path]!.inputs,
+			)) {
+				const name = input.match(socialProviderModule)?.[1];
+				if (
+					bytesInOutput > 0 &&
+					name &&
+					name !== "index" &&
+					name !== "internal"
+				) {
+					providers.add(name);
+				}
+			}
+		}
+		return [...providers].sort();
+	};
+	const entryOutput = Object.keys(outputs).find(
+		(path) => outputs[path]!.entryPoint === `src/${entry}.ts`,
+	);
+	assert.ok(entryOutput, `missing output for src/${entry}.ts`);
+	const eager = new Set<string>();
+	const pending = [entryOutput];
+	for (let path = pending.pop(); path; path = pending.pop()) {
+		if (eager.has(path)) continue;
+		eager.add(path);
+		for (const imported of outputs[path]!.imports) {
+			if (imported.kind === "import-statement" && !imported.external) {
+				pending.push(imported.path);
+			}
+		}
+	}
+	return { eager: providersIn(eager), all: providersIn(Object.keys(outputs)) };
+}
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10503
+ */
+it("loads only configured social providers", async () => {
+	const { eager, all } = await bundledSocialProviders("social-providers");
+	assert.deepStrictEqual(eager, []);
+	assert.ok(
+		["discord", "github", "google"].every((name) => all.includes(name)),
+		"Configured providers should be bundled as lazily loaded chunks",
+	);
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10503
+ */
+it("loads only the Google provider for the One Tap plugin", async () => {
+	const { eager } = await bundledSocialProviders("one-tap");
+	assert.deepStrictEqual(eager, ["google"]);
+});
