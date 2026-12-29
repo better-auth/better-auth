@@ -35,6 +35,7 @@ import {
 	getActiveMemberRole,
 	leaveOrganization,
 	listMembers,
+	listUserMemberships,
 	removeMember,
 	updateMemberRole,
 } from "./routes/crud-members";
@@ -158,6 +159,7 @@ export type OrganizationEndpoints<O extends OrganizationOptions> = {
 	leaveOrganization: ReturnType<typeof leaveOrganization<O>>;
 	listUserInvitations: ReturnType<typeof listUserInvitations<O>>;
 	listMembers: ReturnType<typeof listMembers<O>>;
+	listUserMemberships: ReturnType<typeof listUserMemberships<O>>;
 	getActiveMemberRole: ReturnType<typeof getActiveMemberRole<O>>;
 	hasPermission: ReturnType<typeof createHasPermission<O>>;
 };
@@ -764,6 +766,22 @@ export function organization<O extends OrganizationOptions>(options?: O) {
 		 * `authClient.organization.listMembers`
 		 */
 		listMembers: listMembers(opts),
+		/**
+		 * List the organizations a user belongs to, with the user's role in each.
+		 *
+		 * **Server-only:** callable as `auth.api.listUserMemberships` from trusted
+		 * server code. It is not registered as an HTTP route and has no client
+		 * method, so it runs no session or permission check of its own; the caller
+		 * is responsible for authorizing the request.
+		 *
+		 * ### API Methods
+		 *
+		 * **server:**
+		 * `auth.api.listUserMemberships`
+		 *
+		 * @see [Read our docs to learn more.](https://better-auth.com/docs/plugins/organization#list-user-memberships)
+		 */
+		listUserMemberships: listUserMemberships(opts),
 		/**
 		 * ### Endpoint
 		 *

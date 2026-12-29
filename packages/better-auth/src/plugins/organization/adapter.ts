@@ -780,6 +780,64 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 			return organizations;
 		},
+		listUserMemberships: async (data: {
+			userId: string;
+			limit?: number | undefined;
+			offset?: number | undefined;
+		}) => {
+			const adapter = await getCurrentAdapter(baseAdapter);
+			const where = [{ field: "userId", value: data.userId }];
+			const [members, total] = await Promise.all([
+				adapter.findMany<InferMember<O, false>>({
+					model: "member",
+					where,
+					limit: data.limit,
+					offset: data.offset,
+					// Pages need a unique sort key to neither repeat nor skip a row.
+					sortBy: { field: "id", direction: "asc" },
+				}),
+				adapter.count({ model: "member", where }),
+			]);
+			// An empty `in` list is a syntax error on Postgres and MSSQL.
+			if (members.length === 0) {
+				return { memberships: [], total };
+			}
+			const organizations = await adapter.findMany<InferOrganization<O, false>>(
+				{
+					model: "organization",
+					where: [
+						{
+							field: "id",
+							value: members.map((member) => member.organizationId),
+							operator: "in",
+						},
+					],
+					// Without a limit, `defaultFindManyLimit` could drop organizations.
+					limit: members.length,
+				},
+			);
+			const organizationsById = new Map<string, InferOrganization<O, false>>(
+				organizations.map((organization) => [organization.id, organization]),
+			);
+			const memberships = members.flatMap((member) => {
+				const organization = organizationsById.get(member.organizationId);
+				// The organization can be deleted between the two reads.
+				if (!organization) return [];
+				return [
+					{
+						...(filterOutputFields(member, memberAdditionalFields) as Omit<
+							InferMember<O>,
+							"user"
+						>),
+						organization: filterOutputFields(
+							organization,
+							orgAdditionalFields,
+						) as InferOrganization<O>,
+					},
+				];
+			});
+			return { memberships, total };
+		},
 		createTeam: async (data: TeamInput) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
 			const team = await adapter.create<

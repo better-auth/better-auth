@@ -1041,6 +1041,42 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 		},
 	);
 
+const listUserMembershipsQuerySchema = z.object({
+	userId: z.string().meta({
+		description: 'The ID of the user to list memberships for. Eg: "user-id"',
+	}),
+	limit: z
+		.number()
+		.int()
+		.positive()
+		.meta({
+			description: "The number of memberships to return",
+		})
+		.optional(),
+	offset: z
+		.number()
+		.int()
+		.nonnegative()
+		.meta({
+			description: "The offset to start from",
+		})
+		.optional(),
+});
+
+export const listUserMemberships = <O extends OrganizationOptions>(
+	options: O,
+) =>
+	createAuthEndpoint.serverOnly(
+		{
+			method: "GET",
+			query: listUserMembershipsQuerySchema,
+		},
+		async (ctx) => {
+			const adapter = getOrgAdapter<O>(ctx.context, options);
+			return ctx.json(await adapter.listUserMemberships(ctx.query));
+		},
+	);
+
 const getActiveMemberRoleQuerySchema = z
 	.object({
 		userId: z

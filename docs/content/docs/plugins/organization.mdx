@@ -1118,6 +1118,36 @@ To list all members of an organization you can use the `listMembers` function.
   ```
 </APIMethod>
 
+### List User Memberships
+
+To list the organizations a user belongs to, with the user's role in each one, you can use the `listUserMemberships` function. It takes a user ID instead of a session and can only be invoked on the server.
+
+<APIMethod path="/organization/list-user-memberships" method="GET" isServerOnly resultVariable="{ memberships, total }">
+  ```ts
+  type listUserMemberships = {
+      /**
+       * The ID of the user to list memberships for.
+       */
+      userId: string = "user-id"
+      /**
+       * The number of memberships to return. Defaults to `advanced.database.defaultFindManyLimit`, or 100.
+       */
+      limit?: number = 100
+      /**
+       * The offset to start from.
+       */
+      offset?: number = 0
+  }
+  ```
+</APIMethod>
+
+Each membership has the member's fields, such as `role`, and an `organization` object. If a member has more than one role, `role` is a comma-separated string. `total` is the number of memberships the user has across all pages. The list is empty if the user has no memberships.
+
+<Callout type="warn">
+  This function doesn't check who is calling it. Make sure the caller is allowed
+  to see the user's memberships before you return them.
+</Callout>
+
 ### Remove Member
 
 To remove you can use `organization.removeMember`
