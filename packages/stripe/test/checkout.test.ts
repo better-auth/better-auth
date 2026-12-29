@@ -159,6 +159,106 @@ describe("stripe checkout", () => {
 			expect(items).toContainEqual(
 				expect.objectContaining({ price: "price_pro_security" }),
 			);
+
+			const saved = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "stripeSubscriptionId", value: "sub_lineitem" }],
+			});
+			expect(saved?.seats).toBe(1);
+		});
+
+		test("should save explicit seats on immediate multi-item upgrade", async ({
+			stripeMock,
+			memory,
+		}) => {
+			vi.clearAllMocks();
+
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{
+					database: memory,
+					plugins: [stripe(buildLineItemOptions(stripeMock))],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [stripeClient({ subscription: true })],
+					},
+				},
+			);
+			const ctx = await auth.$context;
+
+			const userRes = await client.signUp.email(
+				{ ...testUser, email: "lineitem-seats@email.com" },
+				{ throw: true },
+			);
+
+			const headers = new Headers();
+			await client.signIn.email(
+				{ ...testUser, email: "lineitem-seats@email.com" },
+				{ throw: true, onSuccess: sessionSetter(headers) },
+			);
+
+			await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userRes.user.id,
+					status: "active",
+					stripeSubscriptionId: "sub_lineitem_seats",
+					stripeCustomerId: "cus_mock123",
+				},
+			});
+
+			await ctx.adapter.update({
+				model: "user",
+				update: { stripeCustomerId: "cus_mock123" },
+				where: [{ field: "id", value: userRes.user.id }],
+			});
+
+			stripeMock.subscriptions.list.mockResolvedValueOnce({
+				data: [
+					{
+						id: "sub_lineitem_seats",
+						status: "active",
+						items: {
+							data: [
+								{
+									id: "si_base",
+									price: { id: "price_starter_base" },
+									quantity: 1,
+								},
+								{
+									id: "si_events",
+									price: { id: "price_starter_events" },
+									quantity: undefined,
+								},
+								{
+									id: "si_security",
+									price: { id: "price_starter_security" },
+									quantity: undefined,
+								},
+							],
+						},
+					},
+				],
+			});
+
+			stripeMock.subscriptions.update.mockResolvedValueOnce({
+				id: "sub_lineitem_seats",
+				status: "active",
+			});
+
+			await client.subscription.upgrade({
+				plan: "pro",
+				seats: 5,
+				fetchOptions: { headers },
+			});
+
+			const saved = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "stripeSubscriptionId", value: "sub_lineitem_seats" }],
+			});
+			expect(saved?.seats).toBe(5);
 		});
 
 		test("should swap line item prices in scheduled phase", async ({
