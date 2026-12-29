@@ -96,6 +96,7 @@ export const github = (options: GithubOptions) => {
 				code,
 				codeVerifier,
 				redirectURI,
+				headers: { "User-Agent": "better-auth" },
 				options,
 			});
 
@@ -130,6 +131,7 @@ export const github = (options: GithubOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
+						headers: { "User-Agent": "better-auth" },
 						tokenEndpoint,
 					});
 				},
