@@ -91,9 +91,9 @@ Allows an admin to create a new user.
        */
       email: string = "user@example.com"
       /**
-       * The password of the user. 
+       * The password of the user. If not provided, the user is created without a credential account. 
        */
-      password: string = "some-secure-password"
+      password?: string = "some-secure-password"
       /**
        * The name of the user. 
        */
@@ -204,7 +204,7 @@ const users = await authClient.admin.listUsers({
     }
 });
 
-const totalUsers = users.total;
+const totalUsers = users.data?.total ?? 0;
 const totalPages = Math.ceil(totalUsers / pageSize)
 ```
 
@@ -248,7 +248,7 @@ Changes the role of a user.
       /**
        * The user id which you want to set the role for.
        */
-      userId?: string = "user-id"
+      userId: string = "user-id"
       /**
        * The role to set, this can be a string or an array of strings. 
        */
@@ -498,6 +498,7 @@ The plugin provides an easy way to define your own set of permissions for each r
 
     export const statement = {
         project: ["create", "share", "update", "delete"], // <-- Permissions available for created roles
+        user: ["ban"], // <-- Built-in permission used by `myCustomRole`
     } as const;
 
     export const ac = createAccessControl(statement);
@@ -544,7 +545,7 @@ The plugin provides an easy way to define your own set of permissions for each r
     ```ts title="auth.ts"
     import { betterAuth } from "better-auth"
     import { admin as adminPlugin } from "better-auth/plugins"
-    import { ac, admin, user } from "@/auth/permissions"
+    import { ac, admin, user, myCustomRole } from "@/auth/permissions"
 
     export const auth = betterAuth({
         plugins: [

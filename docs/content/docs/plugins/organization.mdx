@@ -1938,7 +1938,7 @@ List all teams that a user is a part of. Defaults to the current user and return
 
 List the members of the given team.
 
-<APIMethod path="/organization/list-team-members" method="POST" forceAsQuery requireSession>
+<APIMethod path="/organization/list-team-members" method="GET" requireSession>
   ```ts
   type listTeamMembers = {
       /**
