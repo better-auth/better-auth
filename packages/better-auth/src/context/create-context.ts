@@ -15,7 +15,7 @@ import { createLogger, env, isProduction, isTest } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { OAuthProvider } from "@better-auth/core/oauth2";
 import type { SocialProviders } from "@better-auth/core/social-providers";
-import { socialProviders } from "@better-auth/core/social-providers";
+import { socialProviderLoaders } from "@better-auth/core/social-providers/internal";
 import { generateId } from "@better-auth/core/utils/id";
 import { findInvalidTrustedProxies } from "@better-auth/core/utils/ip";
 import { createTelemetry } from "@better-auth/telemetry";
@@ -244,7 +244,8 @@ Most of the features of Better Auth will not work correctly.`,
 						`Social provider ${key} is missing clientId or clientSecret`,
 					);
 				}
-				const provider = socialProviders[key](config as never);
+				const createProvider = await socialProviderLoaders[key]();
+				const provider = createProvider(config as never);
 				(provider as OAuthProvider).disableImplicitSignUp =
 					config.disableImplicitSignUp;
 				return provider as OAuthProvider;

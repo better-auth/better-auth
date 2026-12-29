@@ -1,4 +1,4 @@
-import * as z from "zod";
+import type * as z from "zod";
 import type { AwaitableFunction } from "../types";
 import { apple } from "./apple";
 import { atlassian } from "./atlassian";
@@ -12,6 +12,7 @@ import { github } from "./github";
 import { gitlab } from "./gitlab";
 import { google } from "./google";
 import { huggingface } from "./huggingface";
+import type { SocialProviderList, SocialProviderListEnum } from "./internal";
 import { kakao } from "./kakao";
 import { kick } from "./kick";
 import { line } from "./line";
@@ -76,14 +77,11 @@ export const socialProviders = {
 	wechat,
 };
 
-export const socialProviderList = Object.keys(socialProviders) as [
-	"github",
-	...(keyof typeof socialProviders)[],
-];
-
-export const SocialProviderListEnum = z
-	.enum(socialProviderList)
-	.or(z.string()) as z.ZodType<SocialProviderList[number] | (string & {})>;
+export {
+	type SocialProviderList,
+	SocialProviderListEnum,
+	socialProviderList,
+} from "./internal";
 
 export type SocialProvider = z.infer<typeof SocialProviderListEnum>;
 
@@ -131,5 +129,3 @@ export * from "./vercel";
 export * from "./vk";
 export * from "./wechat";
 export * from "./zoom";
-
-export type SocialProviderList = typeof socialProviderList;

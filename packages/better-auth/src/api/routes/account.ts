@@ -9,7 +9,7 @@ import {
 	supportsIdTokenSignIn,
 	verifyProviderIdToken,
 } from "@better-auth/core/oauth2";
-import { SocialProviderListEnum } from "@better-auth/core/social-providers";
+import { SocialProviderListEnum } from "@better-auth/core/social-providers/internal";
 
 import * as z from "zod";
 import { getAwaitableValue } from "../../context/helpers";

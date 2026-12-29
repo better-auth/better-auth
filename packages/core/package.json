@@ -84,6 +84,16 @@
       "types": "./dist/social-providers/index.d.mts",
       "default": "./dist/social-providers/index.mjs"
     },
+    "./social-providers/internal/google": {
+      "dev-source": "./src/social-providers/google.ts",
+      "types": "./dist/social-providers/google.d.mts",
+      "default": "./dist/social-providers/google.mjs"
+    },
+    "./social-providers/internal": {
+      "dev-source": "./src/social-providers/internal.ts",
+      "types": "./dist/social-providers/internal.d.mts",
+      "default": "./dist/social-providers/internal.mjs"
+    },
     "./db": {
       "dev-source": "./src/db/index.ts",
       "types": "./dist/db/index.d.mts",
@@ -155,6 +165,12 @@
       ],
       "social-providers": [
         "dist/social-providers/index.d.mts"
+      ],
+      "social-providers/internal/google": [
+        "dist/social-providers/google.d.mts"
+      ],
+      "social-providers/internal": [
+        "dist/social-providers/internal.d.mts"
       ],
       "db": [
         "dist/db/index.d.mts"
