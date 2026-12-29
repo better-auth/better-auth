@@ -4,6 +4,7 @@ import type {
 	BetterAuthPlugin,
 } from "@better-auth/core";
 import type { DBFieldAttribute } from "@better-auth/core/db";
+import { registerPluginDateHints } from "../../client/parser";
 import { PACKAGE_VERSION } from "../../version";
 
 export const inferAdditionalFields = <
@@ -80,11 +81,30 @@ export const inferAdditionalFields = <
 				}
 			: never;
 
-	return {
+	const plugin = {
 		id: "additional-fields-client",
 		version: PACKAGE_VERSION,
 		$InferServerPlugin: {} as Plugin extends BetterAuthPlugin
 			? Plugin
 			: undefined,
 	} satisfies BetterAuthClientPlugin;
+
+	if (schema && typeof schema === "object") {
+		const dateFields = new Set<string>();
+		const nonDateFields = new Set<string>();
+		for (const table of [schema.user, schema.session]) {
+			if (!table || typeof table !== "object") continue;
+			for (const [key, attr] of Object.entries(table)) {
+				if (!attr || typeof attr !== "object" || !("type" in attr)) continue;
+				if (attr.type === "date") {
+					dateFields.add(key);
+				} else {
+					nonDateFields.add(key);
+				}
+			}
+		}
+		registerPluginDateHints(plugin, { dateFields, nonDateFields });
+	}
+
+	return plugin;
 };
