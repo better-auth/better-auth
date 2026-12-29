@@ -1160,3 +1160,82 @@ it("preserves external table references in generated migrations", async () => {
 		'"externalUserId" text not null references "external_user" ("id")',
 	);
 });
+
+it("uses varchar(255) on mysql and mssql for foreign keys referencing non-id columns", async () => {
+	const { MysqlAdapter, MysqlQueryCompiler } = await import("kysely");
+	const createStubDialect = (adapter: () => any, compiler: () => any): Dialect => ({
+		createAdapter: adapter,
+		createDriver: () => new DummyDriver(),
+		createIntrospector: () => ({
+			async getSchemas() {
+				return [];
+			},
+			async getTables() {
+				return [];
+			},
+			async getMetadata() {
+				return { tables: [] };
+			},
+		}),
+		createQueryCompiler: compiler,
+	});
+
+	const plugins = [
+		{
+			id: "oauth",
+			schema: {
+				oauthClient: {
+					fields: {
+						clientId: { type: "string" as const, unique: true, required: true },
+					},
+				},
+				oauthConsent: {
+					fields: {
+						clientId: {
+							type: "string" as const,
+							required: true,
+							references: { model: "oauthClient", field: "clientId" },
+						},
+						userId: {
+							type: "string" as const,
+							required: true,
+							references: { model: "user", field: "id" },
+						},
+					},
+				},
+			},
+		},
+	];
+
+	const mysqlSql = await (
+		await getMigrations({
+			database: {
+				dialect: createStubDialect(
+					() => new MysqlAdapter(),
+					() => new MysqlQueryCompiler(),
+				),
+				type: "mysql",
+			},
+			plugins,
+		})
+	).compileMigrations();
+
+	expect(mysqlSql).toContain("`clientId` varchar(255) not null");
+	expect(mysqlSql).toContain("`userId` varchar(36) not null");
+
+	const mssqlSql = await (
+		await getMigrations({
+			database: {
+				dialect: createStubDialect(
+					() => new MssqlAdapter(),
+					() => new MssqlQueryCompiler(),
+				),
+				type: "mssql",
+			},
+			plugins,
+		})
+	).compileMigrations();
+
+	expect(mssqlSql).toContain('"clientId" varchar(255) not null');
+	expect(mssqlSql).toContain('"userId" varchar(36) not null');
+});
