@@ -569,11 +569,14 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				}
 			}
 
-			const activeSubscriptions = await client.subscriptions
+			const customerSubscriptions = await client.subscriptions
 				.list({
 					customer: customerId,
 				})
-				.then((res) => res.data.filter((sub) => isActiveOrTrialing(sub)));
+				.then((res) => res.data);
+			const activeSubscriptions = customerSubscriptions.filter((sub) =>
+				isActiveOrTrialing(sub),
+			);
 
 			const activeSubscription = activeSubscriptions.find((sub) => {
 				// If we have a specific subscription to update, match by ID
@@ -592,6 +595,37 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				}
 				return false;
 			});
+
+			// A past_due subscription still belongs to the customer: Stripe keeps
+			// retrying its invoice, and it becomes active again if a retry succeeds.
+			// Starting a checkout now would leave two subscriptions that both bill.
+			// Stripe's status is checked too, in case the local row is stale.
+			if (!activeSubscription) {
+				const knownStripeIds = [
+					subscriptionToUpdate?.stripeSubscriptionId,
+					ctx.body.subscriptionId,
+					activeOrTrialingSubscription?.stripeSubscriptionId,
+				].filter(Boolean);
+				const pastDueInStripe = customerSubscriptions.some(
+					(sub) => sub.status === "past_due" && knownStripeIds.includes(sub.id),
+				);
+				const pastDueLocally =
+					subscriptionToUpdate?.status === "past_due" ||
+					(!subscriptionToUpdate &&
+						!!(await ctx.context.adapter.findOne<Subscription>({
+							model: "subscription",
+							where: [
+								{ field: "referenceId", value: referenceId },
+								{ field: "status", value: "past_due" },
+							],
+						})));
+				if (pastDueInStripe || pastDueLocally) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						STRIPE_ERROR_CODES.SUBSCRIPTION_PAST_DUE,
+					);
+				}
+			}
 
 			// Get the current price ID from the active Stripe subscription
 			const resolvedPlan = activeSubscription
