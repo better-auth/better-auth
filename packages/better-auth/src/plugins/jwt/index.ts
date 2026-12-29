@@ -9,7 +9,7 @@ import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
-import { getJwksAdapter, getKeyAlg } from "./adapter";
+import { getJwksAdapter, getKeyAlg, isKeyWithinGracePeriod } from "./adapter";
 import { createCookieCacheSigner } from "./cookie-cache";
 import { schema } from "./schema";
 import { getJwtToken, signJWT } from "./sign";
@@ -216,16 +216,9 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 					}
 
 					const now = Date.now();
-					const DEFAULT_GRACE_PERIOD = 60 * 60 * 24 * 30;
-					const gracePeriod =
-						(options?.jwks?.gracePeriod ?? DEFAULT_GRACE_PERIOD) * 1000;
-
-					const keys = keySets.filter((key) => {
-						if (!key.expiresAt) {
-							return true;
-						}
-						return key.expiresAt.getTime() + gracePeriod > now;
-					});
+					const keys = keySets.filter((key) =>
+						isKeyWithinGracePeriod(key, options, now),
+					);
 
 					return ctx.json({
 						keys: keys.map((keySet) => {

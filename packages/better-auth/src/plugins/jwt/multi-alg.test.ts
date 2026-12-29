@@ -626,6 +626,9 @@ describe("pre-1.7 keys keep their own algorithm", () => {
 		await expireLegacyKey(gracePeriod + 1);
 		const { keys } = await auth.api.getJwks();
 		expect(keys.map((key) => key.kid)).toEqual([header.kid]);
+		await expect(
+			auth.api.verifyJWT({ body: { token: oldToken } }),
+		).resolves.toEqual({ payload: null });
 	});
 });
 
