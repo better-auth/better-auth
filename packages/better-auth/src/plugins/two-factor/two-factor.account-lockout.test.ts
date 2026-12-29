@@ -4,8 +4,7 @@ import type {
 } from "@better-auth/core";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { createAdapterFactory } from "@better-auth/core/db/adapter";
-import { createOTP } from "@better-auth/utils/otp";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../adapters/memory-adapter";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
@@ -13,8 +12,13 @@ import { getTestInstance } from "../../test-utils/test-instance";
 import type { User } from "../../types";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
+import { createTotpCodes } from "./test-utils";
 import type { TwoFactorOptions, TwoFactorTable } from "./types";
 import { recordTwoFactorFailure } from "./verify-two-factor";
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /**
  * Account-level lockout caps consecutive failed second-factor verifications per
@@ -111,8 +115,9 @@ async function setup(
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
+	const nextTotp = createTotpCodes(secret);
 	await auth.api.verifyTOTP({
-		body: { code: await createOTP(secret).totp() },
+		body: { code: await nextTotp() },
 		headers,
 	});
 
@@ -139,7 +144,7 @@ async function setup(
 		});
 	}
 	function correctTotp() {
-		return createOTP(secret).totp();
+		return nextTotp();
 	}
 	async function failOtpOnce(): Promise<Response> {
 		const challengeHeaders = await startChallenge();

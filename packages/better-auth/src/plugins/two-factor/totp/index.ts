@@ -23,6 +23,7 @@ import {
 	resetTwoFactorFailures,
 	verifyTwoFactor,
 } from "../verify-two-factor";
+import { claimTOTPSteps, findTOTPSteps } from "./single-use";
 
 export type TOTPOptions = {
 	/**
@@ -318,10 +319,20 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					key: ctx.context.secretConfig,
 					data: twoFactor.secret,
 				});
-				status = await createOTP(decrypted, {
-					period: opts.period,
-					digits: opts.digits,
-				}).verify(ctx.body.code);
+				const otpOptions = { period: opts.period, digits: opts.digits };
+				const steps = await findTOTPSteps(
+					createOTP(decrypted, otpOptions),
+					ctx.body.code,
+					otpOptions.period,
+				);
+				// A code whose step was already used fails like a wrong code.
+				status =
+					steps.length > 0 &&
+					(await claimTOTPSteps(ctx, {
+						twoFactorId: twoFactor.id,
+						steps,
+						period: otpOptions.period,
+					}));
 			} catch (error) {
 				// A server error before the code is checked must not spend the slot.
 				await attempt?.restore();

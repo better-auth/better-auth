@@ -1,5 +1,4 @@
-import { createOTP } from "@better-auth/utils/otp";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -7,7 +6,12 @@ import type { User } from "../../types";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
 import { DEFAULT_TWO_FACTOR_ALLOWED_ATTEMPTS } from "./constant";
+import { createTotpCodes } from "./test-utils";
 import type { TwoFactorTable } from "./types";
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /**
  * A single 2FA sign-in challenge must grant only a bounded number of guesses.
@@ -43,8 +47,9 @@ async function setupTwoFactorChallenge() {
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
+	const nextTotp = createTotpCodes(secret);
 	await auth.api.verifyTOTP({
-		body: { code: await createOTP(secret).totp() },
+		body: { code: await nextTotp() },
 		headers,
 	});
 
@@ -62,13 +67,14 @@ async function setupTwoFactorChallenge() {
 		db,
 		userId,
 		secret,
+		nextTotp,
 		backupCodes: enrollment.backupCodes,
 		startChallenge,
 	};
 }
 
 describe("two-factor security: TOTP enforces a per-challenge attempt cap", async () => {
-	const { auth, db, userId, secret, startChallenge } =
+	const { auth, db, userId, nextTotp, startChallenge } =
 		await setupTwoFactorChallenge();
 
 	function verifyTotp(challengeHeaders: Headers, code: string) {
@@ -90,10 +96,7 @@ describe("two-factor security: TOTP enforces a per-challenge attempt cap", async
 		}
 
 		// Budget spent: even the correct code is locked out.
-		const locked = await verifyTotp(
-			challengeHeaders,
-			await createOTP(secret).totp(),
-		);
+		const locked = await verifyTotp(challengeHeaders, await nextTotp());
 		expect(locked.status).toBe(400);
 		const lockedJson = (await locked.json()) as { message: string };
 		expect(lockedJson.message).toBe(
@@ -157,10 +160,7 @@ describe("two-factor security: TOTP enforces a per-challenge attempt cap", async
 			where: [{ field: "userId", value: userId }],
 			update: { secret: validSecret },
 		});
-		const ok = await verifyTotp(
-			challengeHeaders,
-			await createOTP(secret).totp(),
-		);
+		const ok = await verifyTotp(challengeHeaders, await nextTotp());
 		expect(ok.status).toBe(200);
 	});
 });

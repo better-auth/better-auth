@@ -294,6 +294,10 @@ export default function UserCard({ password }: { password: string }){
 
 After the user has entered their 2FA code, you can verify it using `twoFactor.verifyTotp` method. `Better Auth` follows standard practice by accepting TOTP codes from one period before and one after the current code, ensuring users can authenticate even with minor time delays on their end.
 
+Each code verifies only once, as [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238#section-5.2) requires, including when the same code is sent in concurrent requests. Once a code is accepted, the same code fails with `INVALID_CODE` on any later sign-in, step-up check, or enrollment, even within its time window. The code also stays used if the request that accepted it fails afterwards for another reason. The user can enter the next code from their authenticator app. If your app verifies a code and then needs the result again, keep the first result instead of verifying the code a second time.
+
+The concurrent guarantee rests on the claim being atomic. That holds with the default ID generation and with secondary storage. If you set `advanced.database.generateId` to `"serial"` or a custom function, the database assigns each claim row its own ID, so the first concurrent claim is settled by an earliest-row check after the insert instead of a unique ID. A reused code still fails on later requests, but two first-time requests sent at the same moment are not covered by a database-enforced claim in that setup. Keep the default ID generation, or use secondary storage, if you need the strict concurrent guarantee.
+
 <APIMethod path="/two-factor/verify-totp" method="POST" requireHeaders headersComment="Pass the current request headers so Better Auth can read and set the 2FA/session cookies.">
   ```ts
   type verifyTOTP = {
