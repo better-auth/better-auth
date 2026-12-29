@@ -171,6 +171,44 @@ export interface SAMLConfig {
 	identifierFormat?: string | undefined;
 	privateKey?: string | undefined;
 	mapping?: SAMLMapping | undefined;
+	/**
+	 * Shapes the AuthnRequest sent to the IdP. Omit to send the default
+	 * request with a `<NameIDPolicy>` and no `<RequestedAuthnContext>`.
+	 */
+	authnRequest?: SAMLAuthnRequestOptions | undefined;
+}
+
+/** Options for the SAML AuthnRequest an SP-initiated sign-in sends. */
+export interface SAMLAuthnRequestOptions {
+	/**
+	 * Send `<NameIDPolicy>`. Set to `false` for IdPs that choose the NameID
+	 * format themselves and reject a request that names one.
+	 * @default true
+	 */
+	nameIDPolicy?: boolean | undefined;
+	/**
+	 * Send `ForceAuthn="true"` on every request to this provider, so the IdP
+	 * authenticates the user again instead of reusing its own session.
+	 * The `forceAuthn` sign-in option requests it for a single sign-in.
+	 * @default false
+	 */
+	forceAuthn?: boolean | undefined;
+	/**
+	 * Request an authentication context, such as an assurance level.
+	 * Rendered as `<RequestedAuthnContext>` with one
+	 * `<AuthnContextClassRef>` per entry.
+	 */
+	requestedAuthnContext?:
+		| {
+				/**
+				 * How the IdP compares its authentication with the listed classes.
+				 * When omitted, the IdP applies `exact`.
+				 */
+				comparison?: "exact" | "minimum" | "maximum" | "better" | undefined;
+				/** Authentication context class URIs, in order of preference. */
+				authnContextClassRefs: string[];
+		  }
+		| undefined;
 }
 
 /** Stored AuthnRequest record for InResponseTo validation */

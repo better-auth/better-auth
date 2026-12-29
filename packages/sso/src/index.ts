@@ -52,6 +52,7 @@ export {
 import type {
 	InferSSOProvider,
 	OIDCConfig,
+	SAMLAuthnRequestOptions,
 	SAMLConfig,
 	SAMLIdentityProviderMetadata,
 	SAMLSessionRecord,
@@ -73,6 +74,7 @@ import { PACKAGE_VERSION } from "./version";
 
 export type {
 	OIDCConfig,
+	SAMLAuthnRequestOptions,
 	SAMLConfig,
 	SAMLIdentityProviderMetadata,
 	SSOOIDCUserResolutionInput,

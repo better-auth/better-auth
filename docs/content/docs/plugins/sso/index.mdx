@@ -214,6 +214,7 @@ Other sign-in fields:
 * `loginHint` is sent to OIDC providers as [`login_hint`](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest), and falls back to `email`. SAML ignores it.
 * `providerType` picks the protocol when a provider has both configurations, and OIDC is the default. Requesting a protocol the provider does not have returns 400.
 * `additionalParams` adds parameters to the OIDC authorization request. Reserved parameters such as `state`, `client_id`, and `redirect_uri` are rejected, and SAML providers reject it with 400.
+* `forceAuthn: true` asks a SAML IdP to authenticate the user again instead of reusing its own session, by sending `ForceAuthn="true"` in the AuthnRequest. OIDC providers reject it with 400; pass `additionalParams: { prompt: "login" }` instead. See [AuthnRequest options](/docs/plugins/sso/saml#authnrequest-options).
 * To create a new user even when `disableImplicitSignUp` is on, pass `requestSignUp: true`. Any caller can set it, and SAML ignores it. To refuse users you have not provisioned, see [Block new users](/docs/plugins/sso/provisioning#block-new-users).
 
 <APIMethod path="/sign-in/sso" method="POST">
@@ -263,6 +264,10 @@ Other sign-in fields:
        * Create a new user even when `disableImplicitSignUp` is on. OIDC only.
        */
       requestSignUp?: boolean = true
+      /**
+       * Ask the IdP to authenticate the user again (`ForceAuthn="true"`). SAML only.
+       */
+      forceAuthn?: boolean = true
       /**
        * Protocol to use when the provider has both configurations. Defaults to `oidc`.
        */
