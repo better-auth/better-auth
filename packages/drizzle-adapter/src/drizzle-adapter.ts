@@ -195,6 +195,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			getFieldName,
 			getDefaultFieldName,
 			getDefaultModelName,
+			getFieldAttributes,
 			options,
 			schema: baSchema,
 		}) => {
@@ -372,6 +373,40 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					}
 					return field;
 				};
+				const buildNullCondition = (
+					field: string,
+					w: Where,
+					operator: "eq" | "ne",
+				) => {
+					const col = schemaModel[field];
+					const isLegacyJsonNull =
+						config.provider !== "pg" &&
+						getFieldAttributes({ model: modelKey, field: w.field })?.type ===
+							"json";
+					if (!isLegacyJsonNull) {
+						return operator === "eq" ? isNull(col) : isNotNull(col);
+					}
+					// Match both SQL NULL and legacy serialized JSON null written before
+					// the adapter factory stopped serializing null. On MySQL/MariaDB
+					// `json` columns, cast to CHAR so JSON null and Drizzle's legacy
+					// double-encoded `"null"` both match without `CAST(... AS JSON)`.
+					if (config.provider === "mysql" && col?.dataType === "json") {
+						return operator === "eq"
+							? or(
+									isNull(col),
+									sql`CAST(${col} AS CHAR) = 'null'`,
+									sql`CAST(${col} AS CHAR) = '"null"'`,
+								)!
+							: and(
+									isNotNull(col),
+									sql`CAST(${col} AS CHAR) <> 'null'`,
+									sql`CAST(${col} AS CHAR) <> '"null"'`,
+								)!;
+					}
+					return operator === "eq"
+						? or(isNull(col), eq(col, "null"))!
+						: and(isNotNull(col), ne(col, "null"))!;
+				};
 				if (!where) return [];
 				if (where.length === 1) {
 					const w = where[0];
@@ -480,7 +515,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 
 					if (w.operator === "ne") {
 						if (w.value === null) {
-							return [isNotNull(schemaModel[field])];
+							return [buildNullCondition(field, w, "ne")];
 						}
 						if (isInsensitive && typeof w.value === "string") {
 							return [insensitiveNe(schemaModel[field], w.value)];
@@ -499,7 +534,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					// eq operator
 
 					if (w.value === null) {
-						return [isNull(schemaModel[field])];
+						return [buildNullCondition(field, w, "eq")];
 					}
 					if (isInsensitive && typeof w.value === "string") {
 						return [insensitiveEq(schemaModel[field], w.value)];
@@ -608,7 +643,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						}
 						if (w.operator === "ne") {
 							if (w.value === null) {
-								return isNotNull(schemaModel[field]);
+								return buildNullCondition(field, w, "ne");
 							}
 							if (isInsensitive && typeof w.value === "string") {
 								return insensitiveNe(schemaModel[field], w.value);
@@ -619,7 +654,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						// eq operator
 
 						if (w.value === null) {
-							return isNull(schemaModel[field]);
+							return buildNullCondition(field, w, "eq");
 						}
 
 						if (isInsensitive && typeof w.value === "string") {
@@ -726,7 +761,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						}
 						if (w.operator === "ne") {
 							if (w.value === null) {
-								return isNotNull(schemaModel[field]);
+								return buildNullCondition(field, w, "ne");
 							}
 							if (isInsensitive && typeof w.value === "string") {
 								return insensitiveNe(schemaModel[field], w.value);
@@ -737,7 +772,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						// eq operator
 
 						if (w.value === null) {
-							return isNull(schemaModel[field]);
+							return buildNullCondition(field, w, "eq");
 						}
 
 						if (isInsensitive && typeof w.value === "string") {

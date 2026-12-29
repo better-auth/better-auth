@@ -525,9 +525,17 @@ export const mongodbAdapter = (
 							(Array.isArray(value) &&
 								value.every((v) => typeof v === "string")));
 
+					const isLegacyJsonNullField =
+						value === null && fieldAttributes?.type === "json";
+
 					switch (operator.toLowerCase()) {
 						case "eq":
-							if (isInsensitive && typeof value === "string") {
+							if (isLegacyJsonNullField) {
+								// Match missing fields, BSON null, and legacy serialized `"null"`.
+								condition = {
+									$or: [{ [field]: null }, { [field]: "null" }],
+								};
+							} else if (isInsensitive && typeof value === "string") {
 								condition = insensitiveEq(field, value);
 							} else {
 								condition = {
@@ -614,7 +622,16 @@ export const mongodbAdapter = (
 							};
 							break;
 						case "ne":
-							if (isInsensitive && typeof value === "string") {
+							if (isLegacyJsonNullField) {
+								// Use explicit `$ne` composition so missing fields stay excluded
+								// (preserving `{ [field]: { $ne: null } }` semantics).
+								condition = {
+									$and: [
+										{ [field]: { $ne: null } },
+										{ [field]: { $ne: "null" } },
+									],
+								};
+							} else if (isInsensitive && typeof value === "string") {
 								condition = insensitiveNe(field, value);
 							} else {
 								condition = {
