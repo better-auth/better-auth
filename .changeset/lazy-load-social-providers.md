@@ -3,4 +3,4 @@
 "better-auth": minor
 ---
 
-Bundles now load only the social providers you configure. Each built-in provider is split into its own chunk and imported when `socialProviders` lists it, so unused providers no longer add to your server bundle's startup code. The `socialProviders` option is unchanged.
+Server bundles no longer load every built-in social provider at startup. When your bundler has code splitting enabled, providers you do not use stay in separate chunks that are never loaded. The `socialProviders` option is unchanged.

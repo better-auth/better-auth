@@ -84,7 +84,7 @@
       "types": "./dist/social-providers/index.d.mts",
       "default": "./dist/social-providers/index.mjs"
     },
-    "./social-providers/google": {
+    "./social-providers/internal/google": {
       "dev-source": "./src/social-providers/google.ts",
       "types": "./dist/social-providers/google.d.mts",
       "default": "./dist/social-providers/google.mjs"
@@ -166,7 +166,7 @@
       "social-providers": [
         "dist/social-providers/index.d.mts"
       ],
-      "social-providers/google": [
+      "social-providers/internal/google": [
         "dist/social-providers/google.d.mts"
       ],
       "social-providers/internal": [
