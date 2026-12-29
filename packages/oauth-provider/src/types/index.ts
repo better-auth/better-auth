@@ -3071,6 +3071,12 @@ export interface OAuthAuthorizationQuery {
 	 */
 	redirect_uri: string;
 	/**
+	 * Requested response mode. An explicit `"fragment"` delivers authorization
+	 * errors in the URL fragment; `"query"` and an omitted value deliver them
+	 * in the query.
+	 */
+	response_mode?: "query" | "fragment";
+	/**
 	 * The scope of the request. Must be a space-separated list of case sensitive strings.
 	 *
 	 * - "openid" is required for most requests to obtain user id (ie sub)

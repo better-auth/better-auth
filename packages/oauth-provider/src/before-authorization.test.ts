@@ -292,18 +292,101 @@ describe("beforeAuthorization", async () => {
 	});
 
 	/**
-	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1
+	 * @see https://github.com/better-auth/better-auth/issues/12870
 	 */
-	it("delivers the error in the query whatever response_mode asks", async () => {
-		policy = () => {
-			throw new APIError("BAD_REQUEST", { error: "access_denied" });
-		};
-		const location = await authorize(
-			await requestParams({ response_mode: "fragment" }),
-		);
-		expect(location.hash).toBe("");
-		expect(location.searchParams.get("error")).toBe("access_denied");
-		expect(location.searchParams.get("state")).toBe("policy-state");
+	describe("error response mode", () => {
+		beforeEach(() => {
+			policy = () => {
+				throw new APIError("BAD_REQUEST", {
+					error: "interaction_required",
+				});
+			};
+		});
+
+		it("delivers a refusal in the fragment when response_mode=fragment", async () => {
+			const state = "policy state/&=x";
+			const location = await authorize(
+				await requestParams({ response_mode: "fragment", state }),
+			);
+			expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+			expect(location.search).toBe("");
+			const fragment = new URLSearchParams(location.hash.slice(1));
+			expect(fragment.get("error")).toBe("interaction_required");
+			expect(fragment.get("error_description")).toBe(
+				"the authorization request was refused",
+			);
+			expect(fragment.get("state")).toBe(state);
+			expect(fragment.get("iss")).toBe(baseURL);
+		});
+
+		it("delivers a refusal in the fragment for a pushed request", async () => {
+			const requestUri = await push(
+				await requestParams({ response_mode: "fragment" }),
+			);
+			const location = await authorize({
+				client_id: client.client_id,
+				request_uri: requestUri,
+			});
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.pushed).toBe(true);
+			expect(calls[0]!.query.response_mode).toBe("fragment");
+			expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+			expect(location.search).toBe("");
+			const fragment = new URLSearchParams(location.hash.slice(1));
+			expect(fragment.get("error")).toBe("interaction_required");
+			expect(fragment.get("state")).toBe("policy-state");
+			expect(fragment.get("iss")).toBe(baseURL);
+		});
+
+		it("keeps a refusal in the query when response_mode is omitted", async () => {
+			const location = await authorize(await requestParams());
+			expect(location.hash).toBe("");
+			expect(location.searchParams.get("error")).toBe("interaction_required");
+			expect(location.searchParams.get("state")).toBe("policy-state");
+			expect(location.searchParams.get("iss")).toBe(baseURL);
+		});
+
+		it("keeps a refusal in the query when response_mode=query", async () => {
+			const location = await authorize(
+				await requestParams({ response_mode: "query" }),
+			);
+			expect(location.hash).toBe("");
+			expect(location.searchParams.get("error")).toBe("interaction_required");
+			expect(location.searchParams.get("state")).toBe("policy-state");
+			expect(location.searchParams.get("iss")).toBe(baseURL);
+		});
+
+		it("rejects an unsupported response_mode before running the policy", async () => {
+			const location = await authorize(
+				await requestParams({ response_mode: "form_post" }),
+			);
+			expect(calls).toHaveLength(0);
+			expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+			expect(location.hash).toBe("");
+			expect(location.searchParams.get("error")).toBe("invalid_request");
+			expect(location.searchParams.get("error_description")).toBe(
+				"response_mode must be one of: query, fragment",
+			);
+			expect(location.searchParams.get("state")).toBe("policy-state");
+			expect(location.searchParams.get("iss")).toBe(baseURL);
+		});
+
+		it("delivers a non-policy authorization error in the fragment when response_mode=fragment", async () => {
+			policy = () => undefined;
+			const location = await authorize(
+				await requestParams({ response_mode: "fragment", prompt: "none" }),
+				new Headers(),
+			);
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.query.response_mode).toBe("fragment");
+			expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+			expect(location.search).toBe("");
+			const fragment = new URLSearchParams(location.hash.slice(1));
+			expect(fragment.get("error")).toBe("login_required");
+			expect(fragment.get("error_description")).toBe("authentication required");
+			expect(fragment.get("state")).toBe("policy-state");
+			expect(fragment.get("iss")).toBe(baseURL);
+		});
 	});
 
 	it("passes other APIErrors through unchanged", async () => {

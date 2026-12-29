@@ -159,9 +159,10 @@ export function formatErrorURL(
  * caller's intent, so we default to query — the safer channel for
  * unrecognized shapes.
  */
-function deriveResponseMode(
-	raw: Record<string, unknown>,
-): "query" | "fragment" {
+function deriveResponseMode(raw: {
+	response_mode?: unknown;
+	response_type?: unknown;
+}): "query" | "fragment" {
 	const responseMode =
 		typeof raw.response_mode === "string" ? raw.response_mode : undefined;
 	if (responseMode === "fragment") return "fragment";
@@ -228,6 +229,7 @@ function redirectWithAuthorizationError(
 					description,
 					query.state,
 					getIssuer(ctx, opts),
+					deriveResponseMode(query),
 				)
 			: getErrorURL(ctx, error, description),
 	);
@@ -768,9 +770,10 @@ async function evaluateBeforeAuthorization(
 
 /**
  * Applies `beforeAuthorization` at `/oauth2/authorize`. A refusal goes to the
- * client's redirect URI in the query, as every error after validation does,
- * before anything is consumed. A request the policy sends to sign in gets the `login` prompt,
- * which the sign-in clears as it does for a client's own.
+ * client's redirect URI before anything is consumed; its channel follows the
+ * request's response mode, as every error after validation does. A request the
+ * policy sends to sign in gets the `login` prompt, which the sign-in clears as
+ * it does for a client's own.
  */
 async function runBeforeAuthorization(
 	ctx: GenericEndpointContext,

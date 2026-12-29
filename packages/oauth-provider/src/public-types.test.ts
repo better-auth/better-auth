@@ -189,6 +189,10 @@ describe("public oauth-provider types", () => {
 		expectTypeOf<Input>().not.toHaveProperty("request");
 		expectTypeOf<Input["query"]>().not.toHaveProperty("request_uri");
 		expectTypeOf<Input["query"]>().toHaveProperty("acr_values");
+		expectTypeOf<Input["query"]>().toHaveProperty("response_mode");
+		expectTypeOf<Input["query"]["response_mode"]>().toEqualTypeOf<
+			"query" | "fragment" | undefined
+		>();
 		expectTypeOf<Input["pushed"]>().toEqualTypeOf<boolean>();
 	});
 });
