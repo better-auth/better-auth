@@ -186,6 +186,16 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		options?.schema?.invitation?.additionalFields;
 	const teamAdditionalFields = options?.schema?.team?.additionalFields;
 	return {
+		findOrganizationIdBySlug: async (slug: string) => {
+			const adapter = await getCurrentAdapter(baseAdapter);
+			const organization = await adapter.findOne<{ id: string; slug: string }>({
+				model: "organization",
+				where: [{ field: "slug", value: slug }],
+				select: ["id", "slug"],
+			});
+			// A case-insensitive database collation can match a different slug.
+			return organization?.slug === slug ? { id: organization.id } : null;
+		},
 		findOrganizationBySlug: async (
 			slug: string,
 		): Promise<InferOrganization<O> | null> => {

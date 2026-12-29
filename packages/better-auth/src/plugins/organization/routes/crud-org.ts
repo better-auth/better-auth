@@ -306,6 +306,21 @@ export const createOrganization = <O extends OrganizationOptions>(
 	);
 };
 
+export const resolveOrganizationSlug = <O extends OrganizationOptions>(
+	options: O,
+) =>
+	createAuthEndpoint.serverOnly(
+		{
+			method: "GET",
+			query: baseOrganizationSchema.pick({ slug: true }),
+			use: [orgMiddleware],
+		},
+		async (ctx) => {
+			const adapter = getOrgAdapter(ctx.context, options);
+			return ctx.json(await adapter.findOrganizationIdBySlug(ctx.query.slug));
+		},
+	);
+
 const checkOrganizationSlugBodySchema = z.object({
 	slug: z.string().meta({
 		description: 'The organization slug to check. Eg: "my-org"',

@@ -45,6 +45,7 @@ import {
 	getFullOrganization,
 	getOrganization,
 	listOrganizations,
+	resolveOrganizationSlug,
 	setActiveOrganization,
 	updateOrganization,
 } from "./routes/crud-org";
@@ -151,6 +152,7 @@ export type OrganizationEndpoints<O extends OrganizationOptions> = {
 	rejectInvitation: ReturnType<typeof rejectInvitation<O>>;
 	listInvitations: ReturnType<typeof listInvitations<O>>;
 	getActiveMember: ReturnType<typeof getActiveMember<O>>;
+	resolveOrganizationSlug: ReturnType<typeof resolveOrganizationSlug<O>>;
 	checkOrganizationSlug: ReturnType<typeof checkOrganizationSlug<O>>;
 	addMember: ReturnType<typeof addMember<O>>;
 	removeMember: ReturnType<typeof removeMember<O>>;
@@ -684,6 +686,15 @@ export function organization<O extends OrganizationOptions>(options?: O) {
 		 * @see [Read our docs to learn more.](https://better-auth.com/docs/plugins/organization#api-method-organization-check-slug)
 		 */
 		checkOrganizationSlug: checkOrganizationSlug(opts),
+		/**
+		 * Resolve an exact slug to an organization ID or null.
+		 *
+		 * **Server-only:** `auth.api.resolveOrganizationSlug` requires no session.
+		 * The caller must authorize access to the organization separately.
+		 *
+		 * @see [Read our docs to learn more.](https://better-auth.com/docs/plugins/organization#resolve-an-organization-slug)
+		 */
+		resolveOrganizationSlug: resolveOrganizationSlug(opts),
 		/**
 		 * Add a member to an organization directly, bypassing the invitation flow.
 		 *
