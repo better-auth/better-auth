@@ -1,5 +1,28 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { OAuthOptions, Scope } from "./types";
 import { getAuthEndpointUrl } from "./utils";
+
+type DpopOptions = Pick<OAuthOptions<Scope[]>, "dpop">;
+
+/**
+ * The configured proof validation settings. Tokens bound before `dpop: false`
+ * was set are still verified, with the default settings.
+ */
+export function getDpopProofSettings(opts: DpopOptions) {
+	return opts.dpop === false ? undefined : opts.dpop;
+}
+
+/**
+ * The `dpop_bound_access_tokens` value to store for a client. With
+ * `dpop: false` a request for bound tokens is registered as `false`, which
+ * RFC 7591 §3.2.1 allows and the registration response reports.
+ */
+export function resolveDpopBoundAccessTokens(
+	opts: DpopOptions,
+	requested: boolean | undefined,
+): boolean | undefined {
+	return opts.dpop === false && requested ? false : requested;
+}
 
 export function getDpopProofJwt(
 	ctx: Pick<GenericEndpointContext, "headers">,

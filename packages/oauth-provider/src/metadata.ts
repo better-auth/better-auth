@@ -6,6 +6,7 @@ import {
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { LEVEL_0_ACR } from "./authentication-context";
 import { validateIssuerUrl } from "./authorize";
+import { getDpopProofSettings } from "./dpop";
 import {
 	applyOAuthProviderMetadataExtensions,
 	assertAdvertisedAuthMethodsSupported,
@@ -39,6 +40,7 @@ export function authServerMetadata(
 		endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		jwt_disabled?: boolean;
 		dpop_signing_alg_values_supported?: JWSAlgorithms[];
+		dpop_disabled?: boolean;
 	},
 ) {
 	const baseURL = ctx.context.baseURL;
@@ -107,9 +109,10 @@ export function authServerMetadata(
 		],
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
-		dpop_signing_alg_values_supported:
-			overrides?.dpop_signing_alg_values_supported ??
-			([...DPOP_SIGNING_ALGORITHMS] as JWSAlgorithms[]),
+		dpop_signing_alg_values_supported: overrides?.dpop_disabled
+			? undefined
+			: (overrides?.dpop_signing_alg_values_supported ??
+				([...DPOP_SIGNING_ALGORITHMS] as JWSAlgorithms[])),
 		backchannel_logout_supported: backchannelSupported,
 		backchannel_logout_session_supported: backchannelSupported,
 	};
@@ -152,7 +155,9 @@ function buildAuthServerMetadata(
 			getSupportedAuthMethods(opts, { includeNone: publicClientSupported }),
 		endpoint_auth_methods_supported: getSupportedAuthMethods(opts),
 		jwt_disabled: opts.disableJwtPlugin,
-		dpop_signing_alg_values_supported: opts.dpop?.signingAlgorithms,
+		dpop_signing_alg_values_supported:
+			getDpopProofSettings(opts)?.signingAlgorithms,
+		dpop_disabled: opts.dpop === false,
 	});
 	return { jwtPluginOptions, clientDiscoveries, authMetadata };
 }

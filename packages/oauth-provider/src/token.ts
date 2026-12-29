@@ -26,7 +26,7 @@ import {
 } from "./authentication-context";
 import { resolveAccessTokenClaims } from "./claims";
 import { getRequestedUserInfoClaims } from "./claims-request";
-import { getDpopProofJwt, getEndpointUrl } from "./dpop";
+import { getDpopProofJwt, getDpopProofSettings, getEndpointUrl } from "./dpop";
 import {
 	collectExtensionIdTokenClaims,
 	getExtensionGrantHandler,
@@ -879,6 +879,18 @@ async function resolveDpopTokenBinding(
 ): Promise<Confirmation | undefined> {
 	const authCodeDpopJkt = params.verificationValue?.query.dpop_jkt;
 	const refreshJkt = getConfirmationJkt(params.refreshToken?.confirmation);
+	// `dpop: false` stops new bindings only. A refresh token that is already
+	// bound still needs its key, so a stolen one stays useless.
+	if (opts.dpop === false && !refreshJkt) {
+		if (params.grantIssuance.dpopBoundAccessTokensRequired) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_target",
+				error_description:
+					"requested resource requires DPoP-bound access tokens, but DPoP is disabled",
+			});
+		}
+		return undefined;
+	}
 	const expectedJkt = refreshJkt ?? authCodeDpopJkt;
 	const dpopProofJwt = getDpopProofJwt(ctx);
 	const dpopRequired =
@@ -894,6 +906,7 @@ async function resolveDpopTokenBinding(
 		return undefined;
 	}
 
+	const proofSettings = getDpopProofSettings(opts);
 	try {
 		const proof = await verifyDpopProof({
 			proofJwt: dpopProofJwt,
@@ -902,8 +915,8 @@ async function resolveDpopTokenBinding(
 			// own endpoint that issues tokens out-of-grant.
 			url: getEndpointUrl(ctx, ctx.path ?? "/oauth2/token"),
 			expectedJkt,
-			proofMaxAgeSeconds: opts.dpop?.proofMaxAgeSeconds,
-			signingAlgorithms: opts.dpop?.signingAlgorithms,
+			proofMaxAgeSeconds: proofSettings?.proofMaxAgeSeconds,
+			signingAlgorithms: proofSettings?.signingAlgorithms,
 			replayStore: params.replayStore ?? createDpopReplayStore(ctx.context),
 		});
 		return { jkt: proof.jkt };

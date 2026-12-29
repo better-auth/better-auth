@@ -287,10 +287,12 @@ export const oauthProviderResourceClient = <
 						authorization_servers: authorizationServer
 							? [authorizationServer]
 							: undefined,
-						dpop_signing_alg_values_supported: [
-							...(oauthProviderOptions?.dpop?.signingAlgorithms ??
-								DPOP_SIGNING_ALGORITHMS),
-						],
+						...(oauthProviderOptions?.dpop !== false && {
+							dpop_signing_alg_values_supported: [
+								...(oauthProviderOptions?.dpop?.signingAlgorithms ??
+									DPOP_SIGNING_ALGORITHMS),
+							],
+						}),
 						...overrides,
 					};
 				}) as ProtectedResourceMetadataOutput<T>,

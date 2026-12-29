@@ -178,6 +178,19 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		throw new BetterAuthError("requireOpenId requires openid in scopes");
 	}
 
+	if (options.dpop === false) {
+		for (const resource of options.resources ?? []) {
+			if (
+				typeof resource !== "string" &&
+				resource.dpopBoundAccessTokensRequired
+			) {
+				throw new BetterAuthError(
+					`resource ${resource.identifier} sets dpopBoundAccessTokensRequired, but dpop is false`,
+				);
+			}
+		}
+	}
+
 	const configuredResourceIdentifiers = new Set(
 		(options.resources ?? []).map((resource) =>
 			typeof resource === "string" ? resource : resource.identifier,

@@ -3,7 +3,7 @@ import { APIError, getSessionFromCtx } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
 import { assertValidClientJwks } from "../client-jwks";
-import { getEndpointUrl } from "../dpop";
+import { getEndpointUrl, resolveDpopBoundAccessTokens } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "../register";
 import type {
@@ -327,7 +327,13 @@ export async function updateClientEndpoint(
 
 	// Clear obsolete auth material when switching auth methods
 	const schemaUpdates: Record<string, unknown> = {
-		...oauthToSchema(updates),
+		...oauthToSchema({
+			...updates,
+			dpop_bound_access_tokens: resolveDpopBoundAccessTokens(
+				opts,
+				updates.dpop_bound_access_tokens,
+			),
+		}),
 	};
 	if (
 		!finalGrantTypes.includes("client_credentials") ||
