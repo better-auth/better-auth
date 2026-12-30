@@ -310,6 +310,16 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		);
 	}
 
+	if (
+		opts.refreshTokenAbsoluteExpiresIn !== undefined &&
+		(!Number.isSafeInteger(opts.refreshTokenAbsoluteExpiresIn) ||
+			opts.refreshTokenAbsoluteExpiresIn <= 0)
+	) {
+		throw new BetterAuthError(
+			"refreshTokenAbsoluteExpiresIn must be a positive integer number of seconds",
+		);
+	}
+
 	const dpopNonceExpiresIn = opts.dpop?.nonce?.expiresIn;
 	if (
 		dpopNonceExpiresIn !== undefined &&

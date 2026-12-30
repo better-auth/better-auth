@@ -1861,6 +1861,21 @@ export interface OAuthOptions<
 	 */
 	refreshTokenExpiresIn?: number;
 	/**
+	 * The longest time in seconds that a refresh token and its rotations can
+	 * stay valid, counted from when the user authenticated (`auth_time`).
+	 *
+	 * Each refresh still starts a new {@link OAuthOptions.refreshTokenExpiresIn}
+	 * window, but never past this limit. After it, a refresh fails with
+	 * `invalid_grant`. A grant that starts after the limit, from an older
+	 * session, gets no refresh token.
+	 *
+	 * A grant without a recorded authentication time counts from its first
+	 * refresh token, and a refresh does not extend it.
+	 *
+	 * @default undefined (no limit)
+	 */
+	refreshTokenAbsoluteExpiresIn?: number;
+	/**
 	 * Seconds that a rotated refresh token can be reused to receive the same
 	 * token response for the same effective scopes, requested resources, and
 	 * sender constraint.

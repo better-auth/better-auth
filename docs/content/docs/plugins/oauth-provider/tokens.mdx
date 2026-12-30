@@ -161,16 +161,17 @@ Deleting a resource makes introspection report its tokens as inactive, while `di
 
 All values are in seconds.
 
-| Option                    | Default             | Applies to                                                                                                   |
-| ------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `accessTokenExpiresIn`    | `3600` (1 hour)     | Access tokens issued for a user, or a [function](#per-grant-access-token-lifetime) that decides it per grant |
-| `m2mAccessTokenExpiresIn` | `3600` (1 hour)     | Access tokens from `client_credentials`                                                                      |
-| `idTokenExpiresIn`        | `36000` (10 hours)  | ID tokens                                                                                                    |
-| `refreshTokenExpiresIn`   | `2592000` (30 days) | Refresh tokens                                                                                               |
-| `codeExpiresIn`           | `600` (10 minutes)  | Authorization codes                                                                                          |
-| `assertionMaxLifetime`    | `300` (5 minutes)   | `private_key_jwt` client assertions                                                                          |
+| Option                          | Default             | Applies to                                                                                                   |
+| ------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `accessTokenExpiresIn`          | `3600` (1 hour)     | Access tokens issued for a user, or a [function](#per-grant-access-token-lifetime) that decides it per grant |
+| `m2mAccessTokenExpiresIn`       | `3600` (1 hour)     | Access tokens from `client_credentials`                                                                      |
+| `idTokenExpiresIn`              | `36000` (10 hours)  | ID tokens                                                                                                    |
+| `refreshTokenExpiresIn`         | `2592000` (30 days) | Refresh tokens                                                                                               |
+| `refreshTokenAbsoluteExpiresIn` | No limit            | Refresh tokens and their rotations, counted from [sign-in](#absolute-refresh-token-lifetime)                 |
+| `codeExpiresIn`                 | `600` (10 minutes)  | Authorization codes                                                                                          |
+| `assertionMaxLifetime`          | `300` (5 minutes)   | `private_key_jwt` client assertions                                                                          |
 
-A refresh token's lifetime restarts at each refresh: the replacement token gets a new `refreshTokenExpiresIn` window. A client that refreshes regularly therefore keeps its grant indefinitely. To end a grant, [revoke](#revocation) the refresh token. Deleting the user's [consent](/docs/plugins/oauth-provider/sign-in-flow#manage-consents) also ends the grants issued under it. See [Revoke tokens with a consent](#revoke-tokens-with-a-consent).
+A refresh token's lifetime restarts at each refresh: the replacement token gets a new `refreshTokenExpiresIn` window. A client that refreshes regularly therefore keeps its grant indefinitely, unless you set an [absolute lifetime](#absolute-refresh-token-lifetime). To end a grant, [revoke](#revocation) the refresh token. Deleting the user's [consent](/docs/plugins/oauth-provider/sign-in-flow#manage-consents) also ends the grants issued under it. See [Revoke tokens with a consent](#revoke-tokens-with-a-consent).
 
 To shorten access tokens that carry high-privilege scopes, set `scopeExpirations`. A resource's `accessTokenTtl` and `refreshTokenTtl` can also shorten these lifetimes, but not extend them. When several limits apply, the earliest expiry wins. For example, with the config below, a token with both `read:payments` and `write:payments` expires after 5 minutes.
 
@@ -200,6 +201,23 @@ oauthProvider({
 * **A result above `accessTokenMaxExpiresIn` is lowered to it.** The default is 3600. To let the function return more, set `accessTokenMaxExpiresIn`, for example `accessTokenMaxExpiresIn: 86400`. Every window that has to outlast a token, such as the [grant revocation entry](#grant-revocation-entries) and the record of a [redeemed code](#authorization-code-reuse), lasts that long, whatever the function returns for a grant.
 * **`client_credentials` tokens are unaffected.** They use `m2mAccessTokenExpiresIn`.
 * **`scopeExpirations` and a resource's `accessTokenTtl` still apply.** The earliest expiry wins.
+
+### Absolute refresh token lifetime
+
+To make users sign in again after a fixed time, however often the client refreshes, set `refreshTokenAbsoluteExpiresIn`. There is no limit by default.
+
+```ts title="auth.ts"
+oauthProvider({
+  refreshTokenExpiresIn: 60 * 60 * 24 * 7, // ends after 7 days without a refresh
+  refreshTokenAbsoluteExpiresIn: 60 * 60 * 24 * 30, // ends 30 days after sign-in // [!code highlight]
+})
+```
+
+* **The limit counts from when the user authenticated**, the same time as the `auth_time` claim, not from when the client was authorized. A refresh token expires at the earlier of the two limits.
+* **After the limit, a refresh fails with `invalid_grant`.** The client must start a new authorization request.
+* **A session older than the limit gives no refresh token.** The client still gets an access token. To get a refresh token, the user must sign in again, for example with `prompt=login` or `max_age` in the authorization request.
+* **Existing refresh tokens are covered too.** The limit is checked at the next refresh. A refresh token with no recorded authentication time keeps its current expiry instead of starting a new window.
+* **Access tokens keep their own lifetime.** One issued just before the limit can outlast it by up to `accessTokenExpiresIn`.
 
 ## Authorization code reuse
 

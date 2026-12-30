@@ -1976,6 +1976,33 @@ async function resolveAccessTokenExpiresIn(
 	return resolved;
 }
 
+/**
+ * Caps a refresh token expiry, in epoch seconds, at
+ * `refreshTokenAbsoluteExpiresIn` after the user authenticated.
+ *
+ * Without an authentication time, the first refresh token counts from its
+ * issuance and a rotated one keeps its parent's expiry, so the chain still ends.
+ */
+function capRefreshTokenExpiry(
+	opts: OAuthOptions<Scope[]>,
+	params: {
+		expiresAtSeconds: number;
+		iat: number;
+		authTime?: Date;
+		parent?: OAuthRefreshToken<Scope[]>;
+	},
+) {
+	const absoluteLifetime = opts.refreshTokenAbsoluteExpiresIn;
+	if (absoluteLifetime === undefined) return params.expiresAtSeconds;
+	const { authTime, parent } = params;
+	const limit =
+		!authTime && parent
+			? Math.floor(new Date(parent.expiresAt).getTime() / 1000)
+			: (authTime ? Math.floor(authTime.getTime() / 1000) : params.iat) +
+				absoluteLifetime;
+	return Math.min(params.expiresAtSeconds, limit);
+}
+
 async function createUserTokens(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -2092,7 +2119,22 @@ async function createUserTokens(
 	const audienceClaim = grantIssuance.audienceClaim;
 	const effectiveScopes = grantIssuance.effectiveScopes;
 	const exp = grantIssuance.accessTokenExpiresAtSeconds;
-	const refreshTokenExp = grantIssuance.refreshTokenExpiresAtSeconds;
+	const refreshTokenExp = capRefreshTokenExpiry(opts, {
+		expiresAtSeconds: grantIssuance.refreshTokenExpiresAtSeconds,
+		iat,
+		authTime,
+		parent: existingRefreshToken,
+	});
+	/**
+	 * Past the absolute lifetime, a refresh ends here, before rotation. This
+	 * also covers tokens stored before the limit was set or lowered.
+	 */
+	if (existingRefreshToken && refreshTokenExp <= iat) {
+		throw new APIError("BAD_REQUEST", {
+			error_description: "invalid refresh token",
+			error: "invalid_grant",
+		});
+	}
 	// Only mint a refresh token when the client may use refresh tokens.
 	// Otherwise an `offline_access` scope alone would hand a refresh token to a
 	// pure machine-to-machine client that was never authorized for one.
@@ -2100,8 +2142,11 @@ async function createUserTokens(
 	// `act`, so a refresh would turn delegated access into impersonation.
 	// Refreshed tokens carry neither `act` nor authorization details. An
 	// issuance without an ID token gets none either: a refresh would issue one.
+	// A grant from a session older than the absolute lifetime gets none, since
+	// the token would be born expired.
 	const isRefreshToken =
 		user &&
+		refreshTokenExp > iat &&
 		!params.act &&
 		params.idToken !== false &&
 		!params.authorizationDetails?.length &&
