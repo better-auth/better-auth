@@ -693,4 +693,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/refgrow.png",
 		},
 	},
+	{
+		name: "better-auth-panel",
+		url: "https://github.com/Tranthanh98/better-auth-dashboard",
+		description:
+			"Admin dashboard that runs inside your own app. Manage users, organizations and sessions, with an optional audit log and analytics stored in your own database.",
+		author: {
+			name: "Thanh Tran",
+			github: "Tranthanh98",
+			avatar: "https://github.com/Tranthanh98.png",
+		},
+	},
 ];
