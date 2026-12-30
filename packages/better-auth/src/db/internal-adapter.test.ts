@@ -740,24 +740,27 @@ describe("internal adapter test", async () => {
 			it.each([
 				["the database", false],
 				["secondary storage", true],
-			])("are removed from %s when a newer one is consumed", async (_l, kv) => {
-				const internalAdapter = await setup(kv);
-				const consumed =
-					await internalAdapter.consumeVerificationValue(identifier);
+			])(
+				"are removed from %s when a newer one is consumed",
+				async (_label, secondary) => {
+					const internalAdapter = await setup(secondary);
+					const consumed =
+						await internalAdapter.consumeVerificationValue(identifier);
 
-				expect(consumed?.value).toBe("new");
-				expect(
-					await internalAdapter.consumeVerificationValue(identifier),
-				).toBeNull();
-			});
+					expect(consumed?.value).toBe("new");
+					expect(
+						await internalAdapter.consumeVerificationValue(identifier),
+					).toBeNull();
+				},
+			);
 
 			it.each([
 				["the database", false],
 				["secondary storage", true],
 			])(
 				"are removed from %s when the identifier is deleted",
-				async (_l, kv) => {
-					const internalAdapter = await setup(kv);
+				async (_label, secondary) => {
+					const internalAdapter = await setup(secondary);
 					await internalAdapter.deleteVerificationByIdentifier(identifier);
 
 					expect(
