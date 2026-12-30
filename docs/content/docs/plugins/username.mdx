@@ -362,6 +362,43 @@ const authClient = createAuthClient({
 })
 ```
 
+### Require Username
+
+By default, `username` is optional at sign-up. Set `requireUsername` to `true` to reject email sign-ups without one, with the `USERNAME_IS_REQUIRED` error code. `updateUser` then also rejects `username: null`, so users can change their username but not remove it. A `displayUsername` that is also a valid username still counts as the username.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth"
+import { username } from "better-auth/plugins"
+
+const auth = betterAuth({
+    emailAndPassword: {
+        enabled: true,
+    },
+    plugins: [
+        username({
+            requireUsername: true
+        })
+    ]
+})
+```
+
+Pass the same option to the client plugin so `signUp.email` requires `username` in TypeScript:
+
+```ts title="auth-client.ts"
+import { createAuthClient } from "better-auth/client"
+import { usernameClient } from "better-auth/client/plugins"
+
+const authClient = createAuthClient({
+    plugins: [
+        usernameClient({ requireUsername: true })
+    ]
+})
+```
+
+<Callout type="info">
+  The option does not backfill usernames. Users created in other ways, such as social sign-in, magic link, or the admin plugin, can still have no username, so the database column stays optional and existing users are unaffected. If your app needs every user to have one, ask those users to set it with `updateUser` after they sign in.
+</Callout>
+
 ### Immutable Username
 
 By default, users can update their username. Set `immutableUsername` to `true` to prevent users from changing their username after it has been set.

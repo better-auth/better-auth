@@ -109,6 +109,16 @@ export type UsernameOptions = {
 	 * @default true
 	 */
 	displayUsername?: boolean | undefined;
+	/**
+	 * Whether a username is required to sign up with email and password. When
+	 * enabled, `/update-user` also rejects clearing it with `null`.
+	 *
+	 * Users created in other ways, such as social sign-in, can still have no
+	 * username, so the `username` column stays optional.
+	 *
+	 * @default false
+	 */
+	requireUsername?: boolean | undefined;
 };
 
 function defaultUsernameValidator(username: string) {
@@ -659,6 +669,19 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 					handler: createAuthMiddleware(async (ctx) => {
 						const username = ctx.body?.username;
 
+						// `/update-user` may omit the username, but must not clear it.
+						if (
+							options?.requireUsername &&
+							(ctx.path === "/sign-up/email"
+								? typeof username !== "string"
+								: username === null)
+						) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								ERROR_CODES.USERNAME_IS_REQUIRED,
+							);
+						}
+
 						if (username !== undefined && typeof username === "string") {
 							const validationError = await validateUsernameValue(username);
 							if (validationError) {
@@ -737,6 +760,26 @@ export type UsernamePluginWithoutDisplayUsername = ReturnType<
 	typeof usernameImpl<false>
 >;
 
+/**
+ * Type-only marker that makes `username` required in the sign-up input.
+ */
+export type RequiredUsernameSignUp = {
+	$Infer: {
+		SignUpEmailInput: {
+			username: string;
+		};
+	};
+};
+
+export function username(
+	options: UsernameOptions & {
+		requireUsername: true;
+		displayUsername: false;
+	},
+): UsernamePluginWithoutDisplayUsername & RequiredUsernameSignUp;
+export function username(
+	options: UsernameOptions & { requireUsername: true },
+): UsernamePlugin & RequiredUsernameSignUp;
 export function username(
 	options: UsernameOptions & { displayUsername: false },
 ): UsernamePluginWithoutDisplayUsername;

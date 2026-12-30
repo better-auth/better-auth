@@ -10,4 +10,5 @@ export const USERNAME_ERROR_CODES = defineErrorCodes({
 	INVALID_USERNAME: "Username is invalid",
 	INVALID_DISPLAY_USERNAME: "Display username is invalid",
 	USERNAME_IS_IMMUTABLE: "Username cannot be updated",
+	USERNAME_IS_REQUIRED: "Username is required",
 });

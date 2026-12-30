@@ -1,5 +1,5 @@
 import { UnsecuredJWT } from "jose";
-import { assert, describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { memoryAdapter } from "../../adapters/memory-adapter";
 import { betterAuth } from "../../auth/full";
 import { parseSetCookieHeader } from "../../cookies";
@@ -1530,3 +1530,149 @@ describe.each(["bearer listed first", "username listed first"])(
 		});
 	},
 );
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10915
+ */
+describe("username required at sign-up", async () => {
+	const { auth, client, db } = await getTestInstance(
+		{
+			plugins: [username({ requireUsername: true })],
+		},
+		{
+			disableTestUser: true,
+			clientOptions: {
+				plugins: [usernameClient({ requireUsername: true })],
+			},
+		},
+	);
+
+	it("should reject a sign-up without a username", async () => {
+		const res = await client.signUp.email(
+			// @ts-expect-error username is required
+			{
+				email: "no-username@example.com",
+				password: "new-password",
+				name: "No Username",
+			},
+		);
+
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe(
+			USERNAME_ERROR_CODES.USERNAME_IS_REQUIRED.code,
+		);
+		const user = await db.findOne({
+			model: "user",
+			where: [{ field: "email", value: "no-username@example.com" }],
+		});
+		expect(user).toBeNull();
+	});
+
+	it("should reject a null username on the server API", async () => {
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "null-username@example.com",
+					password: "new-password",
+					name: "Null Username",
+					// @ts-expect-error username cannot be null
+					username: null,
+				},
+			}),
+		).rejects.toMatchObject({
+			body: { code: USERNAME_ERROR_CODES.USERNAME_IS_REQUIRED.code },
+		});
+	});
+
+	it("should sign up with a username", async () => {
+		const res = await auth.api.signUpEmail({
+			body: {
+				email: "with-username@example.com",
+				password: "new-password",
+				name: "With Username",
+				username: "With_Username",
+			},
+		});
+
+		expect(res.user).toMatchObject({ username: "with_username" });
+	});
+
+	it("should reject clearing the username on update", async () => {
+		const email = "keeps-username@example.com";
+		const { headers } = await auth.api.signUpEmail({
+			body: {
+				email,
+				password: "new-password",
+				name: "Keeps Username",
+				username: "keeps_username",
+			},
+			returnHeaders: true,
+		});
+		const session = new Headers({
+			cookie: headers.getSetCookie().join("; "),
+		});
+
+		await expect(
+			auth.api.updateUser({ body: { username: null }, headers: session }),
+		).rejects.toMatchObject({
+			body: { code: USERNAME_ERROR_CODES.USERNAME_IS_REQUIRED.code },
+		});
+		await auth.api.updateUser({ body: { name: "Renamed" }, headers: session });
+
+		const user = await db.findOne({
+			model: "user",
+			where: [{ field: "email", value: email }],
+		});
+		expect(user).toMatchObject({
+			name: "Renamed",
+			username: "keeps_username",
+		});
+	});
+
+	it("should accept a displayUsername that is a valid username", async () => {
+		const res = await client.$fetch<{ user: { username: string } }>(
+			"/sign-up/email",
+			{
+				method: "POST",
+				body: {
+					email: "display-only@example.com",
+					password: "new-password",
+					name: "Display Only",
+					displayUsername: "Display_Only",
+				},
+			},
+		);
+
+		expect(res.data?.user.username).toBe("display_only");
+	});
+
+	it("should keep the username optional for users created without sign-up", async () => {
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{ email: "oauth@example.com", name: "OAuth User" },
+			{ method: "oauth" },
+		);
+
+		expect(user.id).toBeDefined();
+		expectTypeOf<typeof auth.$Infer.Session.user.username>().toEqualTypeOf<
+			string | null | undefined
+		>();
+	});
+
+	it("should require the username type only when the option is set", () => {
+		const optional = () =>
+			betterAuth({ plugins: [username()] }).api.signUpEmail({
+				body: { email: "a@example.com", password: "password", name: "A" },
+			});
+		const withoutDisplayUsername = () =>
+			betterAuth({
+				plugins: [username({ requireUsername: true, displayUsername: false })],
+			}).api.signUpEmail({
+				// @ts-expect-error username is required
+				body: { email: "a@example.com", password: "password", name: "A" },
+			});
+
+		expectTypeOf(optional).toBeFunction();
+		expectTypeOf(withoutDisplayUsername).toBeFunction();
+	});
+});

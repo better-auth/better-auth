@@ -12,6 +12,7 @@ import { setSessionCookie } from "../../cookies";
 import { parseUserInput } from "../../db";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
+import type { InferSignUpEmailInputFromPlugins } from "../../types/models";
 import { isAPIError } from "../../utils/is-api-error";
 import {
 	assertPasswordNotTooLong,
@@ -54,7 +55,8 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						image?: string | undefined;
 						callbackURL?: string | undefined;
 						rememberMe?: boolean | undefined;
-					} & AdditionalUserFieldsInput<O>,
+					} & AdditionalUserFieldsInput<O> &
+						InferSignUpEmailInputFromPlugins<O>,
 					returned: {} as {
 						token: string | null;
 						user: User<O["user"], O["plugins"]>;
