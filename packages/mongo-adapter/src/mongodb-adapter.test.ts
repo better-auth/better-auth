@@ -1,3 +1,4 @@
+import type { BetterAuthOptions } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import type { Db } from "mongodb";
 import {
@@ -1253,5 +1254,71 @@ describe("field-level indexes", () => {
 		expect(insertOne).toHaveBeenCalledTimes(4);
 		expect(warnLog).toHaveBeenCalledOnce();
 		expect(errorLog).not.toHaveBeenCalled();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/7540
+ */
+describe("json fields", () => {
+	const options = {
+		user: { additionalFields: { metadata: { type: "json" } } },
+	} satisfies BetterAuthOptions;
+	const metadata = { role: "admin", tags: ["a", "b"] };
+
+	async function createUser(supportsJSON?: boolean) {
+		const insertOne = vi.fn(async (doc: Record<string, unknown>) => ({
+			insertedId: new ObjectId(),
+		}));
+		const db = {
+			collection: vi.fn(() => ({ insertOne, createIndex: vi.fn() })),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, {
+			transaction: false,
+			supportsJSON,
+		})(options);
+
+		const user = await adapter.create<Record<string, unknown>>({
+			model: "user",
+			data: { email: "a@example.com", metadata },
+		});
+
+		return { user, stored: insertOne.mock.calls[0]?.[0] };
+	}
+
+	it("stores a string by default", async () => {
+		const { user, stored } = await createUser();
+
+		expect(stored?.metadata).toBe(JSON.stringify(metadata));
+		expect(user.metadata).toEqual(metadata);
+	});
+
+	it("stores a native document with supportsJSON", async () => {
+		const { user, stored } = await createUser(true);
+
+		expect(stored?.metadata).toEqual(metadata);
+		expect(user.metadata).toEqual(metadata);
+	});
+
+	it("does not parse previously stored strings with supportsJSON", async () => {
+		const stored = JSON.stringify(metadata);
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: vi.fn(() => ({
+					toArray: async () => [{ _id: new ObjectId(), metadata: stored }],
+				})),
+			})),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, {
+			transaction: false,
+			supportsJSON: true,
+		})(options);
+
+		const user = await adapter.findOne<Record<string, unknown>>({
+			model: "user",
+			where: [{ field: "email", value: "a@example.com" }],
+		});
+
+		expect(user?.metadata).toBe(stored);
 	});
 });

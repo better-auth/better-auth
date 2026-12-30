@@ -117,6 +117,15 @@ export interface MongoDBAdapterConfig {
 	 *   you must explicitly set `transaction: false`.
 	 */
 	transaction?: boolean | undefined;
+	/**
+	 * Store `json` fields as native documents and arrays instead of JSON strings.
+	 *
+	 * Values already stored as strings are not converted: they are read back as
+	 * strings until you migrate them.
+	 *
+	 * @default false
+	 */
+	supportsJSON?: boolean | undefined;
 }
 
 /** MongoDB server code for an equivalent index that exists under another name. */
@@ -1055,6 +1064,7 @@ export const mongodbAdapter = (
 				_id: "id",
 			},
 			supportsArrays: true,
+			supportsJSON: config?.supportsJSON ?? false,
 			supportsNumericIds: false,
 			transaction:
 				config?.client && (config?.transaction ?? true)

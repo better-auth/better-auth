@@ -107,6 +107,47 @@ If the adapter cannot create a field index, it logs an error that names the inde
 
 After a network error or a replica set election, the adapter tries again on a later request.
 
+## JSON fields
+
+By default, the adapter stores fields of type `json` as JSON strings. Set `supportsJSON` to store them as native documents and arrays, which you can query and index by their nested keys:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { MongoClient } from "mongodb";
+import { mongodbAdapter } from "@better-auth/mongo-adapter";
+
+const client = new MongoClient("mongodb://localhost:27017/database");
+const db = client.db();
+
+export const auth = betterAuth({
+  database: mongodbAdapter(db, {
+    client,
+    supportsJSON: true, // [!code highlight]
+  }),
+});
+```
+
+This applies to your additional fields and to the `json` fields that plugins declare.
+
+<Callout type="warn">
+  Turning on `supportsJSON` does not convert existing documents. Values stored as strings are returned as strings, and filters that pass an object or array do not match them.
+</Callout>
+
+If your database already has data, stop writes, convert each `json` field, then deploy with `supportsJSON` enabled. This example converts `user.metadata`:
+
+```ts
+const users = db.collection("user");
+
+for await (const user of users.find({ metadata: { $type: "string" } })) {
+  await users.updateOne(
+    { _id: user._id },
+    { $set: { metadata: JSON.parse(user.metadata) } },
+  );
+}
+```
+
+`JSON.parse` leaves dates nested inside the value as strings. The default setting returns them as `Date` objects, so convert them in the same script if your code relies on that.
+
 ## Joins
 
 Database joins are useful when Better-Auth needs to fetch related data from multiple tables in a single query.
