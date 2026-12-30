@@ -6,6 +6,7 @@ import {
 } from "@better-auth/core/context";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
+import { appendQueryParams } from "@better-auth/core/utils/url";
 import { createHash } from "@better-auth/utils/hash";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
@@ -17,7 +18,7 @@ import { APIError } from "better-call";
 import type { JWTPayload } from "jose";
 import { compactVerify, createLocalJWKSet, decodeJwt } from "jose";
 import type { OAuthRedirectResult } from "./authorize";
-import { handleRedirect } from "./authorize";
+import { handleRedirect, signQueryParams } from "./authorize";
 import { getAcceptedIssuers, getIssuer } from "./issuer";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
@@ -559,7 +560,24 @@ function logoutConfirmationCookiePath(ctx: GenericEndpointContext): string {
 	}
 }
 
-function logoutConfirmationPage(ctx: GenericEndpointContext): Response {
+async function logoutConfirmationPage(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	clientId?: string,
+): Promise<OAuthRedirectResult | Response> {
+	if (opts.logoutPage) {
+		// The page only needs to know who asked. The redirect target and `state`
+		// stay in the confirmation cookie.
+		const query = await signQueryParams(
+			ctx,
+			new URLSearchParams(clientId ? { client_id: clientId } : {}),
+			LOGOUT_CONFIRMATION_TTL_SECONDS,
+		);
+		return handleRedirect(
+			ctx,
+			appendQueryParams(opts.logoutPage, new URLSearchParams(query)),
+		);
+	}
 	const action = logoutConfirmationPath(ctx);
 	return logoutPage(
 		"Confirm logout",
@@ -1012,13 +1030,15 @@ async function getConfirmedLogoutRedirect(
 
 async function confirmationRequired(
 	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
 	currentSession: CurrentBrowserSession | null,
 	confirmation: LogoutConfirmationContext = {},
-): Promise<Response> {
+	clientId?: string,
+): Promise<OAuthRedirectResult | Response> {
 	if (!currentSession) {
 		if (isBrowserNavigation(ctx)) {
 			await setLogoutConfirmationState(ctx, undefined, confirmation);
-			return logoutConfirmationPage(ctx);
+			return logoutConfirmationPage(ctx, opts, clientId);
 		}
 		return logoutProtocolError(
 			ctx,
@@ -1040,7 +1060,7 @@ async function confirmationRequired(
 		currentSession.session.id,
 		confirmation,
 	);
-	return logoutConfirmationPage(ctx);
+	return logoutConfirmationPage(ctx, opts, clientId);
 }
 
 const UNREGISTERED_REDIRECT_NOTE =
@@ -1178,7 +1198,13 @@ export async function rpInitiatedLogoutEndpoint(
 			}
 			confirmation = getLogoutConfirmationContext(client, request);
 		}
-		return confirmationRequired(ctx, currentSession, confirmation);
+		return confirmationRequired(
+			ctx,
+			opts,
+			currentSession,
+			confirmation,
+			request.client_id,
+		);
 	}
 
 	const client = await resolveHintClient(
@@ -1189,7 +1215,7 @@ export async function rpInitiatedLogoutEndpoint(
 	);
 	if (!client) {
 		if (currentSession && isBrowserNavigation(ctx)) {
-			return confirmationRequired(ctx, currentSession);
+			return confirmationRequired(ctx, opts, currentSession);
 		}
 		return logoutProtocolError(
 			ctx,
@@ -1225,8 +1251,10 @@ export async function rpInitiatedLogoutEndpoint(
 		if (currentSession && isBrowserNavigation(ctx)) {
 			return confirmationRequired(
 				ctx,
+				opts,
 				currentSession,
 				request.client_id ? getLogoutConfirmationContext(client, request) : {},
+				client.clientId,
 			);
 		}
 		return logoutProtocolError(
@@ -1243,8 +1271,10 @@ export async function rpInitiatedLogoutEndpoint(
 	if (currentSession && !matchesCurrentSession) {
 		return confirmationRequired(
 			ctx,
+			opts,
 			currentSession,
 			getLogoutConfirmationContext(client, request),
+			client.clientId,
 		);
 	}
 

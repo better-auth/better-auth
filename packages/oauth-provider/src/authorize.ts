@@ -1857,21 +1857,27 @@ async function signParams(
 	opts: OAuthOptions<Scope[]>,
 	flags?: { postLoginClearedForSession?: string },
 ) {
-	// Add expiration to query parameters
-	const issuedAt = Date.now();
-	const iat = Math.floor(issuedAt / 1000);
-	const exp = iat + getSignedQueryExpiresIn(opts);
 	const params = serializeAuthorizationQuery(
 		ctx.query as OAuthAuthorizationQuery,
 	);
-	params.set("exp", String(exp));
-	params.set(signedQueryIssuedAtParam, String(issuedAt));
 	params.delete("sig");
 	// Reserved marker: only server-issued consent redirects may sign this.
 	params.delete(postLoginClearedParam);
 	if (flags?.postLoginClearedForSession) {
 		params.set(postLoginClearedParam, flags.postLoginClearedForSession);
 	}
+	return signQueryParams(ctx, params, getSignedQueryExpiresIn(opts));
+}
+
+/** Adds an expiry and signature to the query of an interaction page URL. */
+export async function signQueryParams(
+	ctx: GenericEndpointContext,
+	params: URLSearchParams,
+	expiresIn: number,
+) {
+	const issuedAt = Date.now();
+	params.set("exp", String(Math.floor(issuedAt / 1000) + expiresIn));
+	params.set(signedQueryIssuedAtParam, String(issuedAt));
 	setSignedOAuthQueryParameterNames(params);
 
 	const signature = await makeSignature(

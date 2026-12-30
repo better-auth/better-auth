@@ -19,6 +19,10 @@ Required. Page the authorize endpoint redirects to when the user must sign in. S
 
 Required. Page the authorize endpoint redirects to when the user must consent. See [Consent page](/docs/plugins/oauth-provider/sign-in-flow#consent-page).
 
+`logoutPage` <span className="opacity-70">`string`</span>
+
+Page the end-session endpoint redirects to when the user must confirm a logout. Without it, Better Auth serves a built-in page. See [Custom confirmation page](/docs/plugins/oauth-provider/openid-connect#custom-confirmation-page).
+
 `signup` <span className="opacity-70">`object`</span>
 
 Settings for `prompt=create`. See [Sign-up account screen](/docs/plugins/oauth-provider/sign-in-flow#sign-up-account-screen).
