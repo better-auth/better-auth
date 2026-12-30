@@ -21,6 +21,7 @@ const baseResourceBodySchema = z.object({
 	name: z.string().optional(),
 	accessTokenTtl: z.number().int().positive().nullable().optional(),
 	refreshTokenTtl: z.number().int().positive().nullable().optional(),
+	refreshTokenAbsoluteTtl: z.number().int().positive().nullable().optional(),
 	accessTokenFormat: z.enum(ACCESS_TOKEN_FORMATS).nullable().optional(),
 	signingAlgorithm: z.enum(JWS_ALGORITHMS).nullable().optional(),
 	signingKeyId: z.string().nullable().optional(),

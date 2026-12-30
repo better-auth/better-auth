@@ -1298,12 +1298,31 @@ interface ResourceGrantIssuance {
 	effectiveScopes: string[];
 	accessTokenExpiresAtSeconds: number;
 	refreshTokenExpiresAtSeconds: number;
+	refreshTokenAbsoluteExpiresAtSeconds?: number;
 	refreshResources?: string[];
 	signingAlgorithm: ResolvedResourcePolicy["signingAlgorithm"];
 	signingKeyId: ResolvedResourcePolicy["signingKeyId"];
 	accessTokenFormat: ResolvedResourcePolicy["accessTokenFormat"];
 	resourceCustomClaims: Record<string, unknown>;
 	dpopBoundAccessTokensRequired: boolean;
+}
+
+function resolveRefreshTokenAbsoluteTtl(
+	globalAbsoluteTtl: number | undefined,
+	resourceAbsoluteTtl: number | null,
+): number | undefined {
+	const validGlobal =
+		globalAbsoluteTtl !== undefined && Number.isFinite(globalAbsoluteTtl)
+			? globalAbsoluteTtl
+			: undefined;
+	const validResource =
+		resourceAbsoluteTtl !== null && Number.isFinite(resourceAbsoluteTtl)
+			? resourceAbsoluteTtl
+			: undefined;
+	if (validGlobal !== undefined && validResource !== undefined) {
+		return Math.min(validGlobal, validResource);
+	}
+	return validResource ?? validGlobal;
 }
 
 async function resolveResourceGrantIssuance(
@@ -1315,6 +1334,7 @@ async function resolveResourceGrantIssuance(
 		resources?: string[];
 		originalResources?: string[];
 		refreshToken?: OAuthRefreshToken<Scope[]> & { id: string };
+		authTime?: Date;
 		iat: number;
 		scopeExpiresAtSeconds: number;
 	},
@@ -1333,6 +1353,27 @@ async function resolveResourceGrantIssuance(
 		resourcePolicy.refreshTokenTtl !== null
 			? Math.min(resourcePolicy.refreshTokenTtl, refreshTokenDefaultTtl)
 			: refreshTokenDefaultTtl;
+	const refreshTokenSlidingExpiresAtSeconds = params.iat + refreshTokenTtl;
+	const normalizedAuthTime = normalizeTimestampValue(params.authTime);
+	const authTimeSeconds =
+		normalizedAuthTime !== undefined
+			? Math.floor(normalizedAuthTime.getTime() / 1000)
+			: undefined;
+	const refreshTokenAbsoluteTtl = resolveRefreshTokenAbsoluteTtl(
+		opts.refreshTokenAbsoluteExpiresIn,
+		resourcePolicy.refreshTokenAbsoluteTtl,
+	);
+	const refreshTokenAbsoluteExpiresAtSeconds =
+		authTimeSeconds !== undefined && refreshTokenAbsoluteTtl !== undefined
+			? authTimeSeconds + refreshTokenAbsoluteTtl
+			: undefined;
+	const refreshTokenExpiresAtSeconds =
+		refreshTokenAbsoluteExpiresAtSeconds !== undefined
+			? Math.min(
+					refreshTokenSlidingExpiresAtSeconds,
+					refreshTokenAbsoluteExpiresAtSeconds,
+				)
+			: refreshTokenSlidingExpiresAtSeconds;
 
 	return {
 		audienceClaim: resourcePolicy.audienceClaim,
@@ -1341,7 +1382,8 @@ async function resolveResourceGrantIssuance(
 			params.scopeExpiresAtSeconds,
 			resourceExpiresAtSeconds,
 		),
-		refreshTokenExpiresAtSeconds: params.iat + refreshTokenTtl,
+		refreshTokenExpiresAtSeconds,
+		refreshTokenAbsoluteExpiresAtSeconds,
 		refreshResources:
 			params.refreshToken?.resources ??
 			params.originalResources ??
@@ -2086,9 +2128,21 @@ async function createUserTokens(
 		resources: params.resources,
 		originalResources: params.originalResources,
 		refreshToken: params.refreshToken,
+		authTime,
 		iat,
 		scopeExpiresAtSeconds: scopeExp,
 	});
+	if (
+		grantType === "refresh_token" &&
+		grantIssuance.refreshTokenAbsoluteExpiresAtSeconds !== undefined &&
+		(grantIssuance.refreshTokenAbsoluteExpiresAtSeconds <= iat ||
+			grantIssuance.refreshTokenExpiresAtSeconds <= iat)
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error_description: "invalid refresh token",
+			error: "invalid_grant",
+		});
+	}
 	const audienceClaim = grantIssuance.audienceClaim;
 	const effectiveScopes = grantIssuance.effectiveScopes;
 	const exp = grantIssuance.accessTokenExpiresAtSeconds;

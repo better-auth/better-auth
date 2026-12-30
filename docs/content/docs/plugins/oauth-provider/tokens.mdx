@@ -77,18 +77,19 @@ oauthProvider({
 
 A string uses the plugin defaults. An object sets per-resource policy:
 
-| Field                           | Effect                                                                                              |
-| ------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `name`                          | Label for admin screens.                                                                            |
-| `allowedScopes`                 | Requested scopes are narrowed to this list. If none remain, the request fails with `invalid_scope`. |
-| `accessTokenTtl`                | Access token lifetime in seconds. Defaults to `accessTokenExpiresIn`.                               |
-| `refreshTokenTtl`               | Refresh token lifetime in seconds. Defaults to `refreshTokenExpiresIn`.                             |
-| `accessTokenFormat`             | `"jwt"` or `"opaque"`. Defaults to `resourceDefaults.accessTokenFormat`, then `"jwt"`.              |
-| `signingAlgorithm`              | Access token signing algorithm. When unset, the JWT plugin selects the signing key.                 |
-| `signingKeyId`                  | Key ID to sign this resource's access tokens with.                                                  |
-| `customClaims`                  | Claims added to every access token for this resource. Reserved JWT claims are stripped.             |
-| `dpopBoundAccessTokensRequired` | Issue only [DPoP](#dpop)-bound tokens for this resource.                                            |
-| `disabled`                      | Stop issuing tokens for this resource. Tokens already issued still verify until they expire.        |
+| Field                           | Effect                                                                                                      |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `name`                          | Label for admin screens.                                                                                    |
+| `allowedScopes`                 | Requested scopes are narrowed to this list. If none remain, the request fails with `invalid_scope`.         |
+| `accessTokenTtl`                | Access token lifetime in seconds. Defaults to `accessTokenExpiresIn`.                                       |
+| `refreshTokenTtl`               | Refresh token lifetime in seconds. Defaults to `refreshTokenExpiresIn`.                                     |
+| `refreshTokenAbsoluteTtl`       | Maximum refresh token lifetime from authentication in seconds. Defaults to `refreshTokenAbsoluteExpiresIn`. |
+| `accessTokenFormat`             | `"jwt"` or `"opaque"`. Defaults to `resourceDefaults.accessTokenFormat`, then `"jwt"`.                      |
+| `signingAlgorithm`              | Access token signing algorithm. When unset, the JWT plugin selects the signing key.                         |
+| `signingKeyId`                  | Key ID to sign this resource's access tokens with.                                                          |
+| `customClaims`                  | Claims added to every access token for this resource. Reserved JWT claims are stripped.                     |
+| `dpopBoundAccessTokensRequired` | Issue only [DPoP](#dpop)-bound tokens for this resource.                                                    |
+| `disabled`                      | Stop issuing tokens for this resource. Tokens already issued still verify until they expire.                |
 
 In a request for several resources, a `signingAlgorithm` or `signingKeyId` set on one of them applies to the whole token, and resources without one do not conflict with it. The request fails with `invalid_request` only when two resources set different values, because one token carries one signature. To fix it, set the same value on both resources, or leave it unset on one of them.
 
@@ -161,18 +162,19 @@ Deleting a resource makes introspection report its tokens as inactive, while `di
 
 All values are in seconds.
 
-| Option                    | Default             | Applies to                                                                                                   |
-| ------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `accessTokenExpiresIn`    | `3600` (1 hour)     | Access tokens issued for a user, or a [function](#per-grant-access-token-lifetime) that decides it per grant |
-| `m2mAccessTokenExpiresIn` | `3600` (1 hour)     | Access tokens from `client_credentials`                                                                      |
-| `idTokenExpiresIn`        | `36000` (10 hours)  | ID tokens                                                                                                    |
-| `refreshTokenExpiresIn`   | `2592000` (30 days) | Refresh tokens                                                                                               |
-| `codeExpiresIn`           | `600` (10 minutes)  | Authorization codes                                                                                          |
-| `assertionMaxLifetime`    | `300` (5 minutes)   | `private_key_jwt` client assertions                                                                          |
+| Option                          | Default             | Applies to                                                                                                   |
+| ------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `accessTokenExpiresIn`          | `3600` (1 hour)     | Access tokens issued for a user, or a [function](#per-grant-access-token-lifetime) that decides it per grant |
+| `m2mAccessTokenExpiresIn`       | `3600` (1 hour)     | Access tokens from `client_credentials`                                                                      |
+| `idTokenExpiresIn`              | `36000` (10 hours)  | ID tokens                                                                                                    |
+| `refreshTokenExpiresIn`         | `2592000` (30 days) | Refresh tokens                                                                                               |
+| `refreshTokenAbsoluteExpiresIn` | None                | Maximum total lifetime of a refresh token grant from original authentication                                 |
+| `codeExpiresIn`                 | `600` (10 minutes)  | Authorization codes                                                                                          |
+| `assertionMaxLifetime`          | `300` (5 minutes)   | `private_key_jwt` client assertions                                                                          |
 
-A refresh token's lifetime restarts at each refresh: the replacement token gets a new `refreshTokenExpiresIn` window. A client that refreshes regularly therefore keeps its grant indefinitely. To end a grant, [revoke](#revocation) the refresh token. Deleting the user's [consent](/docs/plugins/oauth-provider/sign-in-flow#manage-consents) also ends the grants issued under it. See [Revoke tokens with a consent](#revoke-tokens-with-a-consent).
+A refresh token's lifetime restarts at each refresh: the replacement token gets a new `refreshTokenExpiresIn` window. Without an absolute limit, a client that refreshes regularly keeps its grant indefinitely. Set `refreshTokenAbsoluteExpiresIn` on the plugin, or `refreshTokenAbsoluteTtl` on a resource, to cap how long a grant can be refreshed after the user originally authenticated. Each issued or rotated refresh token then expires at the earlier of its sliding window and `authTime` plus the absolute limit. Once that deadline passes, `refresh_token` requests fail with `invalid_grant` and the user must authenticate again. Legacy refresh token rows stored without `authTime` fall back to the sliding window. To end a grant early, [revoke](#revocation) the refresh token. Deleting the user's [consent](/docs/plugins/oauth-provider/sign-in-flow#manage-consents) also ends the grants issued under it. See [Revoke tokens with a consent](#revoke-tokens-with-a-consent).
 
-To shorten access tokens that carry high-privilege scopes, set `scopeExpirations`. A resource's `accessTokenTtl` and `refreshTokenTtl` can also shorten these lifetimes, but not extend them. When several limits apply, the earliest expiry wins. For example, with the config below, a token with both `read:payments` and `write:payments` expires after 5 minutes.
+To shorten access tokens that carry high-privilege scopes, set `scopeExpirations`. A resource's `accessTokenTtl`, `refreshTokenTtl`, and `refreshTokenAbsoluteTtl` can also shorten these lifetimes, and multi-resource requests take the shortest value across requested resources. When several limits apply, the earliest expiry wins. For example, with the config below, a token with both `read:payments` and `write:payments` expires after 5 minutes.
 
 ```ts title="auth.ts"
 oauthProvider({

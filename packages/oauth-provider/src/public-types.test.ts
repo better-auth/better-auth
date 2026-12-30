@@ -8,6 +8,8 @@ import type {
 	OAuthClientAdministrativeResponse,
 	OAuthClientRegistrationResponse,
 	OAuthOptions,
+	OAuthResource,
+	OAuthResourceInput,
 	OAuthTokenRevokedEvent,
 	ResourceServerMetadata,
 	SchemaClient,
@@ -64,6 +66,15 @@ describe("public oauth-provider types", () => {
 			GrantType[] | undefined
 		>();
 		expectTypeOf<OAuthOptions["assertionClockTolerance"]>().toEqualTypeOf<
+			number | undefined
+		>();
+		expectTypeOf<OAuthOptions["refreshTokenAbsoluteExpiresIn"]>().toEqualTypeOf<
+			number | undefined
+		>();
+		expectTypeOf<OAuthResource["refreshTokenAbsoluteTtl"]>().toEqualTypeOf<
+			number | null | undefined
+		>();
+		expectTypeOf<OAuthResourceInput["refreshTokenAbsoluteTtl"]>().toEqualTypeOf<
 			number | undefined
 		>();
 		expectTypeOf<TokenEndpointAuthMethod>().toEqualTypeOf<

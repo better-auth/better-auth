@@ -270,7 +270,11 @@ ID token lifetime in seconds. Defaults to `36000`.
 
 `refreshTokenExpiresIn` <span className="opacity-70">`number`</span>
 
-Refresh token lifetime in seconds. Defaults to `2592000`. Each refresh starts a new window, so a regularly used grant does not expire.
+Refresh token lifetime in seconds. Defaults to `2592000`. Each refresh starts a new window, so a regularly used grant does not expire unless `refreshTokenAbsoluteExpiresIn` or a resource's `refreshTokenAbsoluteTtl` sets an absolute limit.
+
+`refreshTokenAbsoluteExpiresIn` <span className="opacity-70">`number`</span>
+
+Maximum lifetime in seconds of a refresh token grant, measured from the user's original authentication time `authTime`. Each issued or rotated refresh token expires at the earlier of its sliding window and `authTime` plus the absolute limit, and `refresh_token` requests at or past that deadline fail with `invalid_grant`. Unset by default. Legacy refresh token rows without `authTime` use the sliding lifetime. See [Lifetimes](/docs/plugins/oauth-provider/tokens#lifetimes).
 
 `codeExpiresIn` <span className="opacity-70">`number`</span>
 
@@ -926,6 +930,7 @@ export const oauthResourceTableFields = [
   { name: "name", type: "string", description: "Display name" },
   { name: "accessTokenTtl", type: "number", description: "Access token lifetime in seconds", isOptional: true },
   { name: "refreshTokenTtl", type: "number", description: "Refresh token lifetime in seconds", isOptional: true },
+  { name: "refreshTokenAbsoluteTtl", type: "number", description: "Maximum refresh token lifetime from authentication in seconds", isOptional: true },
   { name: "accessTokenFormat", type: "string", description: "`jwt` or `opaque`", isOptional: true },
   { name: "signingAlgorithm", type: "string", description: "JWS algorithm for access tokens", isOptional: true },
   { name: "signingKeyId", type: "string", description: "Signing key ID for access tokens", isOptional: true },
