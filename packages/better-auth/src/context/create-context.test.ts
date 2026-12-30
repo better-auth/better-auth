@@ -4,7 +4,7 @@ import { createAuthEndpoint } from "../api";
 import { getAdapter } from "../db/adapter-kysely";
 import { jwt } from "../plugins";
 import { getTestInstance } from "../test-utils/test-instance";
-import type { BetterAuthOptions } from "../types";
+import type { BetterAuthOptions, BetterAuthPlugin } from "../types";
 import { createAuthContext } from "./create-context";
 import { getAwaitableValue } from "./helpers";
 
@@ -1547,6 +1547,16 @@ describe("base context creation", () => {
 				'verification.storeIdentifier.overrides["email-otp"]',
 			],
 			[
+				"an undefined default",
+				{ default: undefined },
+				"verification.storeIdentifier.default",
+			],
+			[
+				"an undefined override",
+				{ default: "hashed", overrides: { "email-otp": undefined } },
+				'verification.storeIdentifier.overrides["email-otp"]',
+			],
+			[
 				"a non-function hash",
 				{ hash: "sha256" },
 				"verification.storeIdentifier",
@@ -1561,6 +1571,19 @@ describe("base context creation", () => {
 				).rejects.toThrow(`Unrecognized value for ${path}.`);
 			},
 		);
+
+		it("refuses to start when a plugin supplies a value it does not recognize", async () => {
+			const plugin = {
+				id: "test-plugin",
+				init: () => ({
+					options: { verification: { storeIdentifier: "hash" } },
+				}),
+			} as unknown as BetterAuthPlugin;
+
+			await expect(initBase({ plugins: [plugin] })).rejects.toThrow(
+				"Unrecognized value for verification.storeIdentifier.",
+			);
+		});
 
 		it.each([
 			["nothing", undefined],

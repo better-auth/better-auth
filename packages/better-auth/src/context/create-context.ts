@@ -160,15 +160,6 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 		);
 	}
 
-	const invalidStorageOptions = findInvalidStorageOptions(
-		options.verification?.storeIdentifier,
-	);
-	if (invalidStorageOptions.length) {
-		throw new BetterAuthError(
-			`Unrecognized value for ${invalidStorageOptions.join(", ")}. Use "plain", "hashed", or an object with a \`hash\` function.`,
-		);
-	}
-
 	if (
 		adapter.id === "memory" &&
 		options.advanced?.database?.generateId === false
@@ -449,6 +440,16 @@ Most of the features of Better Auth will not work correctly.`,
 	const initOrPromise = runPluginInit(ctx);
 	if (isPromise(initOrPromise)) {
 		await initOrPromise;
+	}
+
+	// Checked after `init`, because a plugin can supply this option too.
+	const invalidStorageOptions = findInvalidStorageOptions(
+		ctx.options.verification?.storeIdentifier,
+	);
+	if (invalidStorageOptions.length) {
+		throw new BetterAuthError(
+			`Unrecognized value for ${invalidStorageOptions.join(", ")}. Use "plain", "hashed", or an object with a \`hash\` function.`,
+		);
 	}
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);
