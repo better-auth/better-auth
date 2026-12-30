@@ -14,6 +14,7 @@ import {
 	TWO_FACTOR_COOKIE_NAME,
 } from "./constant";
 import { TWO_FACTOR_ERROR_CODES } from "./error-code";
+import { isTrustRevoked } from "./trust-revocation";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -133,8 +134,20 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 							identifier: trustIdentifier,
 							expiresAt: new Date(Date.now() + maxAge * 1000),
 						});
+					// A challenge issued before 2FA was last disabled was passed with a
+					// factor that is gone, so it can't leave a trusted device. Checking
+					// after the record exists closes the race with a disable: a
+					// revocation written after this check is newer than the record.
+					const revoked =
+						!!trustRecord &&
+						(await isTrustRevoked(ctx, user.id, consumed.createdAt));
+					if (revoked) {
+						await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+							trustIdentifier,
+						);
+					}
 					// A vetoed record leaves the device untrusted.
-					if (trustRecord) {
+					if (trustRecord && !revoked) {
 						await ctx.setSignedCookie(
 							trustDeviceCookie.name,
 							`${token}!${trustIdentifier}`,

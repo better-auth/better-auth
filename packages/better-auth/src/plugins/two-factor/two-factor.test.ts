@@ -15,6 +15,7 @@ import { anonymous } from "../anonymous";
 import { emailOTP } from "../email-otp";
 import { magicLink } from "../magic-link";
 import { TWO_FACTOR_ERROR_CODES, twoFactor, twoFactorClient } from ".";
+import { trustRevokedIdentifier } from "./trust-revocation";
 import type { TwoFactorTable, UserWithTwoFactor } from "./types";
 
 describe("two-factor enrollment session authority", () => {
@@ -3806,13 +3807,25 @@ describe("revoking trusted devices on disable, edge cases", () => {
 		};
 		const untrustedSession = async () =>
 			convertSetCookieToCookie((await passTwoFactor(false)).headers);
+		const userId = async () =>
+			(await (
+				await auth.$context
+			).internalAdapter.findUserByEmail(testUser.email))!.user.id;
+		const disable = async () =>
+			auth.api.disableTwoFactor({
+				body: { password: testUser.password },
+				headers: await untrustedSession(),
+			});
 		return {
 			...instance,
 			signIn,
 			enable,
+			disable,
 			signInTrusted,
 			trustBrowser,
 			untrustedSession,
+			userId,
+			lastOTP: () => OTP,
 		};
 	};
 
@@ -3936,6 +3949,151 @@ describe("revoking trusted devices on disable, edge cases", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("doesn't trust a device that passes 2FA while 2FA is being disabled", async () => {
+		let disableMidVerify: (() => Promise<void>) | null = null;
+		const t = await setup({
+			databaseHooks: {
+				session: {
+					create: {
+						async after() {
+							const run = disableMidVerify;
+							if (run) {
+								disableMidVerify = null;
+								await run();
+							}
+						},
+					},
+				},
+			},
+		});
+		await t.enable();
+		const browserB = await t.untrustedSession();
+		// Browser A starts a 2FA challenge with the factor in place.
+		const challenge = convertSetCookieToCookie((await t.signIn()).headers);
+		await t.auth.api.sendTwoFactorOTP({ headers: challenge, body: {} });
+
+		// A's code is accepted, then 2FA is disabled from browser B before A's
+		// trust record is written.
+		disableMidVerify = async () => {
+			await t.auth.api.disableTwoFactor({
+				body: { password: t.testUser.password },
+				headers: browserB,
+			});
+			// Let the clock move past the revocation.
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		};
+		const res = await t.auth.api.verifyTwoFactorOTP({
+			headers: challenge,
+			body: { code: t.lastOTP(), trustDevice: true },
+			asResponse: true,
+		});
+		expect(res.status).toBe(200);
+		expect(disableMidVerify).toBeNull();
+		const cookie = parseSetCookieHeader(
+			res.headers.get("Set-Cookie") || "",
+		).get(TRUST_COOKIE)?.value;
+
+		await t.enable();
+		expect(cookie && (await t.signInTrusted(cookie)).trusted).toBeFalsy();
+	});
+
+	it("revokes trust when the marker is stored under the other identifier mode", async () => {
+		const t = await setup({ verification: { storeIdentifier: "hashed" } });
+		await t.enable();
+		const browserA = await t.trustBrowser();
+		// A marker written while identifiers were stored in plain text.
+		await t.db.create({
+			model: "verification",
+			data: {
+				identifier: await trustRevokedIdentifier(await t.userId()),
+				value: String(Date.now() - 60_000),
+				expiresAt: new Date(Date.now() + 365 * DAY * 1000),
+				createdAt: new Date(Date.now() - 60_000),
+				updatedAt: new Date(Date.now() - 60_000),
+			},
+		});
+
+		await expect(t.disable()).resolves.toEqual({ status: true });
+		await t.enable();
+		expect((await t.signInTrusted(browserA)).trusted).toBe(false);
+	});
+
+	it("disables 2FA when the last marker has expired", async () => {
+		const t = await setup();
+		await t.enable();
+		await t.disable();
+		await t.enable();
+		const browserA = await t.trustBrowser();
+		await t.db.update({
+			model: "verification",
+			where: [
+				{
+					field: "identifier",
+					value: await trustRevokedIdentifier(await t.userId()),
+				},
+			],
+			update: { expiresAt: new Date(Date.now() - 1000) },
+		});
+
+		await expect(t.disable()).resolves.toEqual({ status: true });
+		await t.enable();
+		expect((await t.signInTrusted(browserA)).trusted).toBe(false);
+	});
+
+	it("keeps the later cutoff when two disables overlap", async () => {
+		let overlap: (() => Promise<void>) | null = null;
+		// Runs once, on the write of a revocation marker: a create names the
+		// marker, an update carries only the new cutoff.
+		const runOverlap = async (verification: {
+			identifier?: string;
+			value?: string;
+		}) => {
+			const run = overlap;
+			const isMarker = verification.identifier
+				? verification.identifier.startsWith("trust-device-revoked-")
+				: /^\d+$/.test(verification.value ?? "");
+			if (run && isMarker) {
+				overlap = null;
+				await run();
+			}
+		};
+		const t = await setup({
+			databaseHooks: {
+				verification: {
+					create: {
+						async before(verification) {
+							await runOverlap(verification);
+						},
+					},
+					update: {
+						async before(verification) {
+							await runOverlap(verification);
+						},
+					},
+				},
+			},
+		});
+		await t.enable();
+		await t.disable();
+		await t.enable();
+		const ctx = await t.auth.$context;
+		const identifier = await trustRevokedIdentifier(await t.userId());
+		let laterCutoff = 0;
+		// A second disable starts and finishes while the first is writing.
+		overlap = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			await t.disable();
+			laterCutoff = Number(
+				(await ctx.internalAdapter.findVerificationValue(identifier))!.value,
+			);
+		};
+
+		await t.disable();
+		expect(laterCutoff).toBeGreaterThan(0);
+		const marker = await ctx.internalAdapter.findVerificationValue(identifier);
+		expect(Number(marker!.value)).toBeGreaterThanOrEqual(laterCutoff);
 	});
 
 	it("keeps the revocation identifier short for long user ids", async () => {

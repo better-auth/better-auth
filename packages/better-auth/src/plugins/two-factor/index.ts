@@ -7,7 +7,6 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
-import { createHash } from "@better-auth/utils/hash";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
@@ -35,6 +34,7 @@ import { otp2fa } from "./otp";
 import { schema } from "./schema";
 import { replaceSession } from "./session";
 import { totp2fa } from "./totp";
+import { isTrustRevoked, revokeTrustedDevices } from "./trust-revocation";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -60,72 +60,6 @@ const signInTwoFactorStates = new WeakMap<
 	GenericEndpointContext["context"],
 	ReturnType<typeof readSignInTwoFactorState>
 >();
-
-/**
- * Identifier of the record that marks when two-factor was last disabled for a
- * user. A trusted device whose trust record is older than this was trusted
- * under a factor that has since been removed, so it has to pass 2FA again.
- *
- * A marker is used instead of deleting every trust record of the user,
- * because trust records may live in secondary storage or have hashed
- * identifiers, where they can't be listed by user.
- */
-const trustRevokedIdentifier = async (userId: string) =>
-	// Hash the user id so the identifier stays short for long custom ids.
-	`trust-device-revoked-${await createHash("SHA-256", "base64urlnopad").digest(userId)}`;
-
-/**
- * How long a revocation marker lives at least. Trust records keep the expiry
- * they were issued with, so after `trustDeviceMaxAge` is lowered, records from
- * the old setting can outlive a marker that uses only the new one.
- */
-const TRUST_REVOCATION_MIN_AGE = 365 * 24 * 60 * 60;
-
-async function revokeTrustedDevices(
-	ctx: GenericEndpointContext,
-	userId: string,
-	trustDeviceMaxAge: number,
-) {
-	const identifier = await trustRevokedIdentifier(userId);
-	const data = {
-		value: String(Date.now()),
-		expiresAt: new Date(
-			Date.now() + Math.max(trustDeviceMaxAge, TRUST_REVOCATION_MIN_AGE) * 1000,
-		),
-	};
-	// Update an existing marker in place, so a vetoed write leaves it as it was.
-	const existing =
-		await ctx.context.internalAdapter.findVerificationValue(identifier);
-	const marker = existing
-		? await ctx.context.internalAdapter.updateVerificationByIdentifier(
-				identifier,
-				data,
-			)
-		: await ctx.context.internalAdapter.createVerificationValue({
-				identifier,
-				...data,
-			});
-	if (!marker) {
-		throw APIError.from(
-			"INTERNAL_SERVER_ERROR",
-			BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
-		);
-	}
-}
-
-async function isTrustRevoked(
-	ctx: GenericEndpointContext,
-	userId: string,
-	trustCreatedAt: Date | string,
-) {
-	const marker = await ctx.context.internalAdapter.findVerificationValue(
-		await trustRevokedIdentifier(userId),
-	);
-	if (!marker || !(new Date(marker.expiresAt) > new Date())) {
-		return false;
-	}
-	return new Date(trustCreatedAt).getTime() <= Number(marker.value);
-}
 
 async function readSignInTwoFactorState(
 	ctx: GenericEndpointContext,
