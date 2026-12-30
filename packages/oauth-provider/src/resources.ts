@@ -651,12 +651,39 @@ export async function getMinimumRefreshTokenAbsoluteTtl(
 		),
 	];
 	if (unique.length === 0) return null;
-	const rows = await Promise.all(
-		unique.map((identifier) => getResource(ctx, opts, identifier)),
-	);
+
+	await seedResourcesOnce(ctx.context, opts);
+
+	const rows: OAuthResource[] = [];
+	const uncached: string[] = [];
+	for (const identifier of unique) {
+		if (opts.cachedResources?.has(identifier)) {
+			const cached = resourceCache.get(identifier);
+			if (cached) {
+				rows.push(cached);
+				continue;
+			}
+		}
+		uncached.push(identifier);
+	}
+
+	if (uncached.length > 0) {
+		const dbRows = await ctx.context.adapter.findMany<OAuthResource>({
+			model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
+			where: [{ field: "identifier", operator: "in", value: uncached }],
+			limit: uncached.length,
+		});
+		for (const row of dbRows) {
+			if (opts.cachedResources?.has(row.identifier)) {
+				resourceCache.set(row.identifier, Object.assign({}, row));
+			}
+			rows.push(row);
+		}
+	}
+
 	let minTtl: number | null = null;
 	for (const row of rows) {
-		if (row?.refreshTokenAbsoluteTtl != null) {
+		if (row.refreshTokenAbsoluteTtl != null) {
 			minTtl =
 				minTtl === null
 					? row.refreshTokenAbsoluteTtl

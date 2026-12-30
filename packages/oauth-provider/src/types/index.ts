@@ -1870,7 +1870,8 @@ export interface OAuthOptions<
 	 * shortest limit wins. At or past that absolute deadline, token issuance and
 	 * `refresh_token` requests fail with `invalid_grant`. When no global or
 	 * per-resource absolute limit applies, refresh tokens use only the sliding
-	 * `refreshTokenExpiresIn` window.
+	 * `refreshTokenExpiresIn` window. Legacy refresh-token rows stored without
+	 * `authTime` are not clamped and fall back to the sliding window.
 	 */
 	refreshTokenAbsoluteExpiresIn?: number;
 	/**
