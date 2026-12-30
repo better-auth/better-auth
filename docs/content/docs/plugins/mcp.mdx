@@ -339,6 +339,10 @@ export const mcpOauthOptionsType = {
     type: "number",
     default: 2592000,
   },
+  refreshTokenAbsoluteExpiresIn: {
+    description: "Longest time in seconds that a refresh token and its rotations can stay valid, counted from when the user authenticated. No limit by default.",
+    type: "number",
+  },
   refreshTokenReuseInterval: {
     description: "Seconds that a rotated refresh token can be reused to receive the same token response. OAuth Provider defaults to strict handling at 0; MCP defaults to 30 for every client configured through the plugin. Set 0 on MCP to disable the overlap window.",
     type: "number",

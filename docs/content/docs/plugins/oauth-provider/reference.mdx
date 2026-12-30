@@ -270,7 +270,11 @@ ID token lifetime in seconds. Defaults to `36000`.
 
 `refreshTokenExpiresIn` <span className="opacity-70">`number`</span>
 
-Refresh token lifetime in seconds. Defaults to `2592000`. Each refresh starts a new window, so a regularly used grant does not expire.
+Refresh token lifetime in seconds. Defaults to `2592000`. Each refresh starts a new window, so a regularly used grant does not expire unless `refreshTokenAbsoluteExpiresIn` is set.
+
+`refreshTokenAbsoluteExpiresIn` <span className="opacity-70">`number`</span>
+
+The longest time in seconds that a refresh token and its rotations can stay valid, counted from when the user authenticated. No limit by default. It must be a positive whole number. See [Absolute refresh token lifetime](/docs/plugins/oauth-provider/tokens#absolute-refresh-token-lifetime).
 
 `codeExpiresIn` <span className="opacity-70">`number`</span>
 
