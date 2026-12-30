@@ -718,6 +718,16 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							if (!newLocation) {
 								return;
 							}
+							if (
+								!ctx.context.isTrustedOrigin(newLocation, {
+									allowRelativePaths: true,
+								})
+							) {
+								ctx.context.logger.warn(
+									"OAuth proxy: untrusted callbackURL rejected during redirect unwrap",
+								);
+								return;
+							}
 							ctx.setHeader("location", newLocation);
 							return;
 						}
