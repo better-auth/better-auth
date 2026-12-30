@@ -1,6 +1,10 @@
 import type { BetterAuthClientPlugin } from "@better-auth/core";
 import { PACKAGE_VERSION } from "../../version";
-import type { UsernamePlugin, UsernamePluginWithoutDisplayUsername } from ".";
+import type {
+	RequiredUsernameSignUp,
+	UsernamePlugin,
+	UsernamePluginWithoutDisplayUsername,
+} from ".";
 import { USERNAME_ERROR_CODES } from "./error-codes";
 
 export * from "./error-codes";
@@ -15,6 +19,15 @@ export type UsernameClientOptions = {
 	 * @default true
 	 */
 	displayUsername?: boolean | undefined;
+	/**
+	 * Whether the server requires a username to sign up.
+	 *
+	 * This must mirror the `requireUsername` option passed to the server
+	 * `username` plugin so `signUp.email` requires `username`.
+	 *
+	 * @default false
+	 */
+	requireUsername?: boolean | undefined;
 };
 
 export const usernameClient = <
@@ -25,9 +38,10 @@ export const usernameClient = <
 	return {
 		id: "username",
 		version: PACKAGE_VERSION,
-		$InferServerPlugin: {} as O["displayUsername"] extends false
+		$InferServerPlugin: {} as (O["displayUsername"] extends false
 			? UsernamePluginWithoutDisplayUsername
-			: UsernamePlugin,
+			: UsernamePlugin) &
+			(O["requireUsername"] extends true ? RequiredUsernameSignUp : {}),
 		atomListeners: [
 			{
 				matcher: (path) => path === "/sign-in/username",

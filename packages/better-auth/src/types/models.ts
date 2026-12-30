@@ -17,6 +17,9 @@ export type AdditionalSessionFieldsInput<Options extends BetterAuthOptions> =
 	InferDBFieldsFromPluginsInput<"session", Options["plugins"]> &
 		InferDBFieldsFromOptionsInput<Options["session"]>;
 
+export type InferSignUpEmailInputFromPlugins<O extends BetterAuthOptions> =
+	InferPluginTypes<O> extends { SignUpEmailInput: infer Input } ? Input : {};
+
 export type InferPluginTypes<O extends BetterAuthOptions> =
 	O["plugins"] extends readonly [unknown, ...unknown[]]
 		? InferPluginFieldFromTuple<O["plugins"], "$Infer">

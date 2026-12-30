@@ -112,6 +112,19 @@ export type PathToObject<
 		? { [K in CamelCase<Segment>]: Fn }
 		: never;
 
+type InferSignUpEmailInputFromClient<O extends BetterAuthClientOptions> =
+	O["plugins"] extends Array<infer Plugin>
+		? UnionToIntersection<
+				Plugin extends {
+					$InferServerPlugin: {
+						$Infer: { SignUpEmailInput: infer Input };
+					};
+				}
+					? Input
+					: {}
+			>
+		: {};
+
 export type InferSignUpEmailCtx<
 	ClientOpts extends BetterAuthClientOptions,
 	FetchOptions extends ClientFetchOption,
@@ -122,7 +135,10 @@ export type InferSignUpEmailCtx<
 	image?: string | undefined;
 	callbackURL?: string | undefined;
 	fetchOptions?: FetchOptions | undefined;
-} & UnionToIntersection<InferAdditionalFromClient<ClientOpts, "user", "input">>;
+} & UnionToIntersection<
+	InferAdditionalFromClient<ClientOpts, "user", "input">
+> &
+	InferSignUpEmailInputFromClient<ClientOpts>;
 
 export type InferUserUpdateCtx<
 	ClientOpts extends BetterAuthClientOptions,
