@@ -284,7 +284,7 @@ await auth.api.adminCreateOAuthClient({
 ```
 
 * It accepts GET query parameters, a form-encoded POST body, or a JSON POST body. `authClient.oauth2.endSession()` sends a JSON body when you pass the fields directly.
-* A valid `id_token_hint` for the current browser session ends it immediately. Without one, or with a hint for a different session, the user must confirm first. In a browser, Better Auth serves the confirmation page.
+* A valid `id_token_hint` for the current browser session ends it immediately. Without one, or with a hint for a different session, the user must confirm first. In a browser, Better Auth serves the confirmation page, or redirects to your [`logoutPage`](#custom-confirmation-page).
 * Better Auth [redirects after logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RedirectionAfterLogout) only when `post_logout_redirect_uri` exactly matches one of the client's registered `post_logout_redirect_uris`, and adds `state` only to that redirect. For example, `https://app.example.com/logout/` does not match a registered `https://app.example.com/logout`. Without a matching URI, a browser shows a logged-out page from Better Auth.
 * When clients registered for [front-channel logout](#front-channel-logout) must be notified, a browser gets the front-channel logout page instead. That page then redirects or shows the logged-out message.
 * An `id_token_hint` that fails validation gets one of these answers:
@@ -303,6 +303,30 @@ Enable this only for clients you trust. The client, or anyone holding an ID toke
 * An expired ID token is still accepted as a hint.
 
 Ending the session also triggers back-channel logout for every client that holds tokens for it.
+
+### Custom confirmation page
+
+To replace the built-in confirmation page, set `logoutPage`:
+
+```ts title="auth.ts"
+oauthProvider({
+  logoutPage: "/logout", // [!code highlight]
+});
+```
+
+When the user must confirm, `/oauth2/end-session` redirects the browser to this page instead. The query is signed like the one `consentPage` receives, expires after five minutes, and carries `client_id` when the request identifies a client. Nothing has ended yet. To confirm, submit a form to the confirmation endpoint:
+
+```html
+<form method="post" action="/api/auth/oauth2/end-session/confirm">
+  <button type="submit" name="action" value="confirm">Sign out</button>
+</form>
+```
+
+* Use a native form submission rather than `fetch`. The response can be the [front-channel logout](#front-channel-logout) page or a redirect to the client, and the browser must load it.
+* The endpoint requires the signed cookie set by `/oauth2/end-session`, so serve the page from the same site as Better Auth. A page on another origin of that site must also be listed in `trustedOrigins`.
+* Chromium applies the `form-action` directive of your Content Security Policy to the redirects that follow a form submission. A policy such as `form-action 'self'` on this page blocks the redirect to a client on another origin.
+
+The logged-out, front-channel logout, and error pages are still served by Better Auth.
 
 ### Registered clients
 

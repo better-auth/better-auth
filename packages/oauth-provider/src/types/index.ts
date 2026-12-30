@@ -2232,6 +2232,21 @@ export interface OAuthOptions<
 	 */
 	consentPage: string;
 	/**
+	 * A URL to your own logout confirmation page. Without it, the built-in page
+	 * is served.
+	 *
+	 * The end-session endpoint redirects here when the user must confirm, with a
+	 * signed query carrying the `client_id` when the request identifies a client.
+	 * The page confirms with a form POST of `action=confirm` to
+	 * `/oauth2/end-session/confirm`.
+	 *
+	 * @example
+	 * ```ts
+	 * logoutPage: "/logout"
+	 * ```
+	 */
+	logoutPage?: string;
+	/**
 	 * Sign Up page settings associated with `prompt: "create"`
 	 * @see https://openid.net/specs/openid-connect-prompt-create-1_0.html
 	 */

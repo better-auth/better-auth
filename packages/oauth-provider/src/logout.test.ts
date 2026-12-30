@@ -27,6 +27,7 @@ import {
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import type { OAuthClient } from "./types/oauth";
+import { verifyOAuthQueryParams } from "./utils";
 
 type MakeRequired<T, K extends keyof T> = Omit<T, K> & Required<Pick<T, K>>;
 
@@ -1351,5 +1352,105 @@ describe("oauth logout - disableJwtPlugin", async () => {
 		);
 		expect(logoutRedirectRes).toBe(logoutRedirectUri);
 		expect(logoutRes.error?.status).toBe(302);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11262
+ */
+describe("oauth logout with a custom logoutPage", async () => {
+	const baseUrl = "http://localhost:3007";
+	const endSessionEndpoint = `${baseUrl}/api/auth/oauth2/end-session`;
+	const logoutRedirectUri = "http://localhost:5000/logged-out";
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL: baseUrl,
+		advanced: { disableOriginCheck: false },
+		plugins: [
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				logoutPage: "/logout?theme=dark",
+			}),
+			jwt(),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const sessionCookie = headers.get("cookie") ?? "";
+	const client = await auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			redirect_uris: ["http://localhost:5000/callback"],
+			post_logout_redirect_uris: [logoutRedirectUri],
+			application_type: "native",
+			enable_end_session: true,
+			skip_consent: true,
+		},
+	});
+
+	async function visitEndSession(query: Record<string, string>) {
+		const url = new URL(endSessionEndpoint);
+		url.search = new URLSearchParams(query).toString();
+		return auth.handler(
+			new Request(url, {
+				headers: { accept: "text/html", cookie: sessionCookie },
+			}),
+		);
+	}
+
+	it("redirects the confirmation to logoutPage with a signed query", async () => {
+		const response = await visitEndSession({
+			client_id: client.client_id,
+			post_logout_redirect_uri: logoutRedirectUri,
+			state: "abc",
+		});
+		expect(response.status).toBe(302);
+		const location = new URL(response.headers.get("location") ?? "", baseUrl);
+		expect(location.pathname).toBe("/logout");
+		expect(location.searchParams.get("theme")).toBe("dark");
+		expect(location.searchParams.get("client_id")).toBe(client.client_id);
+		const context = await auth.$context;
+		location.searchParams.delete("theme");
+		await expect(
+			verifyOAuthQueryParams(location.search.slice(1), context.secret),
+		).resolves.toBe(true);
+	});
+
+	it("keeps the session until the page submits the confirmation", async () => {
+		const response = await visitEndSession({
+			client_id: client.client_id,
+			post_logout_redirect_uri: logoutRedirectUri,
+			state: "abc",
+		});
+		expect(response.headers.get("location")).toMatch(/^\/logout\?/);
+		const confirmationCookie = Array.from(
+			parseSetCookieHeader(response.headers.get("set-cookie") ?? "").entries(),
+		).find(([name]) => name.endsWith(".oauth_logout_confirmation"));
+		expect(confirmationCookie).toBeDefined();
+		await expect(
+			auth.api.getSession({ headers: { cookie: sessionCookie } }),
+		).resolves.not.toBeNull();
+
+		const confirm = (origin: string) =>
+			auth.handler(
+				new Request(`${endSessionEndpoint}/confirm`, {
+					method: "POST",
+					headers: {
+						accept: "text/html",
+						"content-type": "application/x-www-form-urlencoded",
+						origin,
+						cookie: `${sessionCookie}; ${confirmationCookie![0]}=${encodeURIComponent(confirmationCookie![1].value)}`,
+					},
+					body: new URLSearchParams({ action: "confirm" }),
+				}),
+			);
+		expect((await confirm("http://evil.example")).status).toBe(403);
+		const completed = await confirm(baseUrl);
+		expect(completed.status).toBe(302);
+		expect(completed.headers.get("location")).toBe(
+			`${logoutRedirectUri}?state=abc`,
+		);
+		await expect(
+			auth.api.getSession({ headers: { cookie: sessionCookie } }),
+		).resolves.toBeNull();
 	});
 });
