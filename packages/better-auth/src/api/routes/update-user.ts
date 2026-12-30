@@ -573,15 +573,14 @@ export const deleteUser = createAuthEndpoint(
 			}/delete-user/callback?token=${token}&callbackURL=${encodeURIComponent(
 				ctx.body.callbackURL || "/",
 			)}`;
-			await ctx.context.runInBackgroundOrAwait(
-				ctx.context.options.user.deleteUser.sendDeleteAccountVerification(
-					{
-						user: session.user,
-						url,
-						token,
-					},
-					ctx.request,
-				),
+			// Not `runInBackgroundOrAwait`: it only logs an error, and the user must see it.
+			await ctx.context.options.user.deleteUser.sendDeleteAccountVerification(
+				{
+					user: session.user,
+					url,
+					token,
+				},
+				ctx.request,
 			);
 			return ctx.json({
 				success: true,
