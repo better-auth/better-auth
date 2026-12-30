@@ -87,7 +87,7 @@ When a flow must synthesize an email, use `createPlaceholderEmail` with a stable
 - Bug fixes and new features MUST include tests
   - For bug fixes: after confirming the reproducible behavior violates the intended contract, write a failing test first, then implement the fix
 - Update docs (`docs/content/docs/`) when changing public API
-- Ensure typecheck passes for affected packages (`pnpm --filter <package> typecheck`, plus `pnpm exec tsc --noEmit -p <path/to/tsconfig.test.json>` if the package has a separate test tsconfig, or root `pnpm typecheck` for cross-package changes) before finishing
+- Ensure typecheck passes for affected packages (`pnpm --filter <package> typecheck`, or `pnpm exec tsc --noEmit -p <path/to/tsconfig.json>` for packages without that script, plus `pnpm exec tsc --noEmit -p <path/to/tsconfig.test.json>` if the package has a separate test tsconfig, or root `pnpm typecheck` for cross-package changes) before finishing
 - DO NOT COMMIT unless the user explicitly asks
 - Conventional Commits: `feat(scope):`, `fix(scope):`, `docs:`, `chore:`. Use `!` for breaking changes (e.g. `feat(auth)!:`)
 - Follow [Branch Targeting](CONTRIBUTING.md#branch-targeting) for the PR base and [Changesets](CONTRIBUTING.md#changesets) for the release impact.
