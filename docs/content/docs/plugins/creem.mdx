@@ -283,20 +283,34 @@ The plugin awaits every callback before it responds. Creem can deliver the same 
 creem({
     apiKey: process.env.CREEM_API_KEY!,
     webhookSecret: process.env.CREEM_WEBHOOK_SECRET!,
-    onGrantAccess: async ({ reason, product, metadata }) => {
+    onGrantAccess: async ({ id, reason, product, metadata }) => {
         const userId = metadata?.referenceId;
         if (typeof userId !== "string") return;
 
-        await setPlanAccess({ userId, productId: product.id, enabled: true, reason });
+        await setSubscriptionAccess({
+            subscriptionId: id,
+            userId,
+            productId: product.id,
+            enabled: true,
+            reason,
+        });
     },
-    onRevokeAccess: async ({ reason, product, metadata }) => {
+    onRevokeAccess: async ({ id, reason, product, metadata }) => {
         const userId = metadata?.referenceId;
         if (typeof userId !== "string") return;
 
-        await setPlanAccess({ userId, productId: product.id, enabled: false, reason });
+        await setSubscriptionAccess({
+            subscriptionId: id,
+            userId,
+            productId: product.id,
+            enabled: false,
+            reason,
+        });
     },
 });
 ```
+
+Store access per subscription, as above, and let a user in while any of their subscriptions is enabled. A customer can cancel and buy the same product again. If you store access per user and product only, the end of the old subscription removes the access that the new one gives.
 
 | Callback         | Reason                  | Webhook event           |
 | ---------------- | ----------------------- | ----------------------- |
