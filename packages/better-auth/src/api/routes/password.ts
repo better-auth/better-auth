@@ -2,7 +2,9 @@ import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
+import { createHMAC } from "@better-auth/utils/hmac";
 import * as z from "zod";
+import type { Verification } from "../../types";
 import { getDate } from "../../utils/date";
 import {
 	assertPasswordNotTooLong,
@@ -35,6 +37,51 @@ function redirectCallback(
 	if (query)
 		Object.entries(query).forEach(([k, v]) => url.searchParams.set(k, v));
 	return url.href;
+}
+
+// A reset link records the password it was issued to replace, so replacing
+// that password by any route voids every link issued before it.
+const resetLinkSchema = z
+	.object({
+		userId: z.string(),
+		passwordDigest: z.string(),
+	})
+	.strict();
+
+// Rows written before links recorded the password hold the bare user id.
+function parseResetLink(verification: Verification) {
+	const legacyLink = {
+		userId: verification.value,
+		passwordDigest: undefined,
+		issuedAt: verification.createdAt,
+	};
+	try {
+		const parsed = resetLinkSchema.safeParse(JSON.parse(verification.value));
+		return parsed.data ?? legacyLink;
+	} catch {
+		return legacyLink;
+	}
+}
+
+function digestPassword(ctx: AuthContext, password: string | null | undefined) {
+	return createHMAC("SHA-256", "base64urlnopad").sign(
+		ctx.secret,
+		password ?? "",
+	);
+}
+
+async function isResetLinkCurrent(
+	ctx: AuthContext,
+	link: ReturnType<typeof parseResetLink>,
+) {
+	const account = await ctx.internalAdapter.findCredentialAccount(link.userId);
+	// A legacy link has no digest, so it stands only if the password was not
+	// written after it was issued.
+	if (link.passwordDigest === undefined) {
+		return !account || link.issuedAt > account.updatedAt;
+	}
+	const passwordDigest = await digestPassword(ctx, account?.password);
+	return passwordDigest === link.passwordDigest;
 }
 
 export const requestPasswordReset = createAuthEndpoint(
@@ -129,9 +176,21 @@ export const requestPasswordReset = createAuthEndpoint(
 			"sec",
 		);
 		const verificationToken = generateId(24);
+		const credentialAccount = user.accounts.find(
+			(account) =>
+				account.providerId === "credential" &&
+				account.accountId === user.user.id,
+		);
+		const passwordDigest = await digestPassword(
+			ctx.context,
+			credentialAccount?.password,
+		);
 		const verification =
 			await ctx.context.internalAdapter.createVerificationValue({
-				value: user.user.id,
+				value: JSON.stringify({
+					userId: user.user.id,
+					passwordDigest,
+				}),
 				identifier: `reset-password:${verificationToken}`,
 				expiresAt,
 			});
@@ -239,6 +298,13 @@ export const requestPasswordResetCallback = createAuthEndpoint(
 				redirectError(ctx.context, callbackURL, { error: "INVALID_TOKEN" }),
 			);
 		}
+		const link = parseResetLink(verification);
+		const isCurrent = await isResetLinkCurrent(ctx.context, link);
+		if (!isCurrent) {
+			throw ctx.redirect(
+				redirectError(ctx.context, callbackURL, { error: "INVALID_TOKEN" }),
+			);
+		}
 
 		throw ctx.redirect(redirectCallback(ctx.context, callbackURL, { token }));
 	},
@@ -310,7 +376,8 @@ export const resetPassword = createAuthEndpoint(
 		if (!verification || verification.expiresAt < new Date()) {
 			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
 		}
-		const userId = verification.value;
+		const link = parseResetLink(verification);
+		const userId = link.userId;
 		const user = await ctx.context.internalAdapter.findUserById(userId);
 		if (!user) {
 			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
@@ -322,6 +389,11 @@ export const resetPassword = createAuthEndpoint(
 			const consumed =
 				await ctx.context.internalAdapter.consumeVerificationValue(id);
 			if (!consumed) {
+				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
+			}
+			// Compared inside the transaction so it sees the password this write replaces.
+			const isCurrent = await isResetLinkCurrent(ctx.context, link);
+			if (!isCurrent) {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
 			}
 		});
