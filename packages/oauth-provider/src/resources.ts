@@ -177,6 +177,15 @@ export interface ResolvedResourcePolicy {
 	 */
 	refreshTokenTtl: number | null;
 	/**
+	 * Effective absolute refresh-token TTL in seconds measured from `authTime`.
+	 * `null` means "no resource-specific override; caller should use
+	 * {@link OAuthOptions.refreshTokenAbsoluteExpiresIn} when configured."
+	 *
+	 * When multiple resources are requested, this is the **minimum** TTL
+	 * across all of them that declare one.
+	 */
+	refreshTokenAbsoluteTtl: number | null;
+	/**
 	 * Effective signing algorithm and key id for the issued token.
 	 *
 	 * The JWS Protected Header (RFC 7515 §4.1) carries exactly one `alg` and
@@ -359,6 +368,7 @@ export async function resolveResourcePolicy(
 			audienceClaim: undefined,
 			accessTokenTtl: null,
 			refreshTokenTtl: null,
+			refreshTokenAbsoluteTtl: null,
 			signingAlgorithm: null,
 			signingKeyId: null,
 			accessTokenFormat: "opaque",
@@ -440,6 +450,7 @@ export async function resolveResourcePolicy(
 	// TTL: minimum across resources that declare one. null means "no override".
 	let accessTokenTtl: number | null = null;
 	let refreshTokenTtl: number | null = null;
+	let refreshTokenAbsoluteTtl: number | null = null;
 	for (const row of resolved) {
 		if (row.accessTokenTtl != null) {
 			accessTokenTtl =
@@ -452,6 +463,12 @@ export async function resolveResourcePolicy(
 				refreshTokenTtl === null
 					? row.refreshTokenTtl
 					: Math.min(refreshTokenTtl, row.refreshTokenTtl);
+		}
+		if (row.refreshTokenAbsoluteTtl != null) {
+			refreshTokenAbsoluteTtl =
+				refreshTokenAbsoluteTtl === null
+					? row.refreshTokenAbsoluteTtl
+					: Math.min(refreshTokenAbsoluteTtl, row.refreshTokenAbsoluteTtl);
 		}
 	}
 
@@ -538,6 +555,7 @@ export async function resolveResourcePolicy(
 		audienceClaim: audClaim.length === 1 ? audClaim[0] : audClaim,
 		accessTokenTtl,
 		refreshTokenTtl,
+		refreshTokenAbsoluteTtl,
 		signingAlgorithm,
 		signingKeyId,
 		accessTokenFormat,
@@ -606,6 +624,73 @@ export async function isClientLinkedToAnyResource(
 		limit: 1,
 	});
 	return (links?.length ?? 0) > 0;
+}
+
+/**
+ * Resolves the minimum `refreshTokenAbsoluteTtl` across existing resource rows
+ * without running new-issuance gates (disabled, scope allowlist, client
+ * linkage). Used to preserve strict per-resource absolute refresh deadlines
+ * when a token or refresh request narrows `resource` to a subset of the
+ * grant's stored `refreshResources`.
+ *
+ * @internal
+ */
+export async function getMinimumRefreshTokenAbsoluteTtl(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	resourceIdentifiers: string[],
+): Promise<number | null> {
+	const userInfoResourceIdentifier = userInfoResource(
+		ctx.context.baseURL ?? "",
+	);
+	const unique = [
+		...new Set(
+			resourceIdentifiers.filter(
+				(id) => id.length > 0 && id !== userInfoResourceIdentifier,
+			),
+		),
+	];
+	if (unique.length === 0) return null;
+
+	await seedResourcesOnce(ctx.context, opts);
+
+	const rows: OAuthResource[] = [];
+	const uncached: string[] = [];
+	for (const identifier of unique) {
+		if (opts.cachedResources?.has(identifier)) {
+			const cached = resourceCache.get(identifier);
+			if (cached) {
+				rows.push(cached);
+				continue;
+			}
+		}
+		uncached.push(identifier);
+	}
+
+	if (uncached.length > 0) {
+		const dbRows = await ctx.context.adapter.findMany<OAuthResource>({
+			model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
+			where: [{ field: "identifier", operator: "in", value: uncached }],
+			limit: uncached.length,
+		});
+		for (const row of dbRows) {
+			if (opts.cachedResources?.has(row.identifier)) {
+				resourceCache.set(row.identifier, Object.assign({}, row));
+			}
+			rows.push(row);
+		}
+	}
+
+	let minTtl: number | null = null;
+	for (const row of rows) {
+		if (row.refreshTokenAbsoluteTtl != null) {
+			minTtl =
+				minTtl === null
+					? row.refreshTokenAbsoluteTtl
+					: Math.min(minTtl, row.refreshTokenAbsoluteTtl);
+		}
+	}
+	return minTtl;
 }
 
 /**
@@ -783,6 +868,7 @@ function buildSeedRow(input: OAuthResourceInput, now: Date) {
 		name: defaultName(input),
 		accessTokenTtl: input.accessTokenTtl ?? null,
 		refreshTokenTtl: input.refreshTokenTtl ?? null,
+		refreshTokenAbsoluteTtl: input.refreshTokenAbsoluteTtl ?? null,
 		accessTokenFormat: input.accessTokenFormat ?? null,
 		signingAlgorithm: input.signingAlgorithm ?? null,
 		signingKeyId: input.signingKeyId ?? null,
@@ -823,6 +909,8 @@ function buildSeedUpdate(
 		update.accessTokenTtl = input.accessTokenTtl;
 	if (input.refreshTokenTtl !== undefined)
 		update.refreshTokenTtl = input.refreshTokenTtl;
+	if (input.refreshTokenAbsoluteTtl !== undefined)
+		update.refreshTokenAbsoluteTtl = input.refreshTokenAbsoluteTtl;
 	if (input.accessTokenFormat !== undefined)
 		update.accessTokenFormat = input.accessTokenFormat;
 	if (input.signingAlgorithm !== undefined)

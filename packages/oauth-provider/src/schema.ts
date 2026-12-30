@@ -220,6 +220,10 @@ export const schema = {
 				type: "number",
 				required: false,
 			},
+			refreshTokenAbsoluteTtl: {
+				type: "number",
+				required: false,
+			},
 			// "jwt" or "opaque"; null inherits `resourceDefaults`, then "jwt".
 			accessTokenFormat: {
 				type: "string",

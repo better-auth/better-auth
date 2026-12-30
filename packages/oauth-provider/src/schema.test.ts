@@ -78,6 +78,7 @@ describe("oauth provider schema", () => {
 		const nullablePolicy = [
 			"accessTokenTtl",
 			"refreshTokenTtl",
+			"refreshTokenAbsoluteTtl",
 			"signingAlgorithm",
 			"signingKeyId",
 			"allowedScopes",

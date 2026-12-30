@@ -233,6 +233,15 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				`resources entry ${resource.identifier}: ${EMPTY_ALLOWED_SCOPES_MESSAGE}`,
 			);
 		}
+		if (
+			resource.refreshTokenAbsoluteTtl !== undefined &&
+			(!Number.isSafeInteger(resource.refreshTokenAbsoluteTtl) ||
+				resource.refreshTokenAbsoluteTtl <= 0)
+		) {
+			throw new BetterAuthError(
+				`resources entry ${resource.identifier}: refreshTokenAbsoluteTtl must be a positive integer number of seconds`,
+			);
+		}
 	}
 
 	// Discovery `claims_supported`: protocol claims that are always present, plus
@@ -307,6 +316,16 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 	) {
 		throw new BetterAuthError(
 			`accessTokenMaxExpiresIn must be a positive integer number of seconds, at most ${MAX_ACCESS_TOKEN_MAX_EXPIRES_IN}`,
+		);
+	}
+
+	if (
+		opts.refreshTokenAbsoluteExpiresIn !== undefined &&
+		(!Number.isSafeInteger(opts.refreshTokenAbsoluteExpiresIn) ||
+			opts.refreshTokenAbsoluteExpiresIn <= 0)
+	) {
+		throw new BetterAuthError(
+			"refreshTokenAbsoluteExpiresIn must be a positive integer number of seconds",
 		);
 	}
 

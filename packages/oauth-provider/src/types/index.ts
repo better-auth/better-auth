@@ -1861,6 +1861,20 @@ export interface OAuthOptions<
 	 */
 	refreshTokenExpiresIn?: number;
 	/**
+	 * Maximum lifetime in seconds of a refresh-token grant measured from the
+	 * user's original authentication `authTime`.
+	 *
+	 * Each issued or rotated refresh token expires at the earliest of its sliding
+	 * window, this global limit, and any applicable per-resource
+	 * `refreshTokenAbsoluteTtl` limit across the grant's resources, where the
+	 * shortest limit wins. At or past that absolute deadline, token issuance and
+	 * `refresh_token` requests fail with `invalid_grant`. When no global or
+	 * per-resource absolute limit applies, refresh tokens use only the sliding
+	 * `refreshTokenExpiresIn` window. Legacy refresh-token rows stored without
+	 * `authTime` are not clamped and fall back to the sliding window.
+	 */
+	refreshTokenAbsoluteExpiresIn?: number;
+	/**
 	 * Seconds that a rotated refresh token can be reused to receive the same
 	 * token response for the same effective scopes, requested resources, and
 	 * sender constraint.
@@ -3228,6 +3242,8 @@ export interface OAuthResource {
 	accessTokenTtl?: number | null;
 	/** Refresh token TTL in seconds; null inherits {@link OAuthOptions.refreshTokenExpiresIn} */
 	refreshTokenTtl?: number | null;
+	/** Maximum refresh token lifetime from `authTime` in seconds; null inherits {@link OAuthOptions.refreshTokenAbsoluteExpiresIn} */
+	refreshTokenAbsoluteTtl?: number | null;
 	/**
 	 * Format of access tokens issued for this resource; null inherits
 	 * {@link OAuthOptions.resourceDefaults}, then `"jwt"`.
@@ -3281,6 +3297,7 @@ export interface OAuthResourceInput {
 	name?: string;
 	accessTokenTtl?: number;
 	refreshTokenTtl?: number;
+	refreshTokenAbsoluteTtl?: number;
 	/**
 	 * Issue self-contained JWT access tokens (`"jwt"`) or opaque reference
 	 * tokens that resource servers check through introspection (`"opaque"`).
