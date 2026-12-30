@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { APIError } from "@better-auth/core/error";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import { inferAdditionalFields } from "../../client/plugins";
@@ -1248,6 +1249,59 @@ describe("delete user when the database skips the user delete", () => {
 		expect(accounts).toHaveLength(1);
 		const session = await client.getSession({ fetchOptions: { headers } });
 		expect(session.data?.user.id).toBe(user.id);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/8757
+ */
+describe("delete user when sendDeleteAccountVerification throws", () => {
+	const rateLimited = APIError.from("TOO_MANY_REQUESTS", {
+		code: "RATE_LIMIT_EXCEEDED",
+		message: "Too many requests. Please try again later.",
+	});
+
+	async function deleteUser(
+		error: Error,
+		advanced?: BetterAuthOptions["advanced"],
+	) {
+		const { client, signInWithTestUser } = await getTestInstance({
+			user: {
+				deleteUser: {
+					enabled: true,
+					sendDeleteAccountVerification: async () => {
+						throw error;
+					},
+				},
+			},
+			advanced,
+		});
+		const { headers } = await signInWithTestUser();
+		return client.deleteUser({ fetchOptions: { headers } });
+	}
+
+	it("returns an APIError with its status and code", async () => {
+		const res = await deleteUser(rateLimited);
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(429);
+		expect(res.error?.code).toBe("RATE_LIMIT_EXCEEDED");
+	});
+
+	it("returns a 500 for any other error", async () => {
+		const res = await deleteUser(new Error("mail server unavailable"));
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(500);
+	});
+
+	it("returns the error when a background task handler is set", async () => {
+		const res = await deleteUser(rateLimited, {
+			backgroundTasks: { handler: vi.fn() },
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(429);
 	});
 });
 
