@@ -233,6 +233,36 @@ describe("user code verification rate limiting", async () => {
 	});
 });
 
+describe("user code decision rate limiting", () => {
+	it.for([
+		{ path: "/device/approve", clientIP: "192.0.2.44" },
+		{ path: "/device/deny", clientIP: "192.0.2.45" },
+	])("returns 429 after five $path guesses", async ({ path, clientIP }) => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			rateLimit: {
+				enabled: true,
+			},
+			plugins: [deviceAuthorization()],
+		});
+		const { headers } = await signInWithTestUser();
+		headers.set("content-type", "application/json");
+		headers.set("x-forwarded-for", clientIP);
+		const statuses: number[] = [];
+		for (let attempt = 0; attempt < 6; attempt++) {
+			const response = await auth.handler(
+				new Request(`http://localhost:3000/api/auth${path}`, {
+					method: "POST",
+					headers,
+					body: JSON.stringify({ userCode: `INVALID${attempt}` }),
+				}),
+			);
+			statuses.push(response.status);
+		}
+
+		expect(statuses).toEqual([400, 400, 400, 400, 400, 429]);
+	});
+});
+
 describe("client validation", async () => {
 	const validClients = ["valid-client-1", "valid-client-2"];
 
