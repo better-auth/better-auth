@@ -3714,51 +3714,189 @@ describe("oauth2", async () => {
 		});
 	});
 
+	/**
+	 * HubSpot shuts down its v1 OAuth API on February 16, 2027.
+	 *
+	 * @see https://developers.hubspot.com/changelog/v1-oauth-api-deprecation
+	 * @see https://developers.hubspot.com/docs/api-reference/latest/authentication/manage-oauth-tokens
+	 */
 	describe("HubSpot Provider Helper", () => {
-		it("sends the access token as a single path segment encoded once", async () => {
-			const accessToken = "tok/with%reserved";
-			const requestedPaths: string[] = [];
-			mswServer.use(
-				http.get("https://api.hubapi.com/*", ({ request }) => {
-					requestedPaths.push(new URL(request.url).pathname);
-					return HttpResponse.json({
-						user: "hubspot-user@example.com",
-						user_id: "4242",
-						hub_domain: "example.hubspot.com",
-						hub_id: "99",
-					});
-				}),
-			);
-			const hubspotConfig = hubspot({
+		const introspectionUrl =
+			"https://api.hubapi.com/oauth/2026-09/token/introspect";
+		const introspectionResponse = {
+			active: true,
+			token: "hubspot-access-token",
+			hub_id: 1234567,
+			user_id: 222222,
+			client_id: "hubspot-client-id",
+			app_id: 1234444,
+			user: "hubspot-user@example.com",
+			hub_domain: "example.hubspot.com",
+			scopes: ["oauth"],
+			expires_in: 1789,
+			token_use: "access_token",
+			token_type: "Bearer",
+		};
+
+		function createHubSpotConfig() {
+			return hubspot({
 				clientId: "hubspot-client-id",
 				clientSecret: "hubspot-client-secret",
 			});
+		}
 
-			const userInfo = await hubspotConfig.getUserInfo?.({ accessToken });
+		function mockHubSpotApi(responses: Record<string, () => Response>) {
+			const requests: {
+				method: string;
+				url: string;
+				body: Record<string, string>;
+			}[] = [];
+			mswServer.use(
+				http.all("https://api.hubapi.com/*", async ({ request }) => {
+					const { pathname } = new URL(request.url);
+					requests.push({
+						method: request.method,
+						url: request.url,
+						body: Object.fromEntries(new URLSearchParams(await request.text())),
+					});
+					return (
+						responses[pathname]?.() ?? new HttpResponse(null, { status: 404 })
+					);
+				}),
+			);
+			return requests;
+		}
 
-			expect(requestedPaths).toEqual([
-				"/oauth/v1/access-tokens/tok%2Fwith%25reserved",
+		it("introspects the access token in the request body, not in the URL", async () => {
+			const accessToken = "tok/with%reserved+chars";
+			const requests = mockHubSpotApi({
+				"/oauth/2026-09/token/introspect": () =>
+					HttpResponse.json(introspectionResponse),
+			});
+
+			const userInfo = await createHubSpotConfig().getUserInfo?.({
+				accessToken,
+			});
+
+			expect(requests).toEqual([
+				{
+					method: "POST",
+					url: introspectionUrl,
+					body: {
+						client_id: "hubspot-client-id",
+						client_secret: "hubspot-client-secret",
+						token: accessToken,
+						token_type_hint: "access_token",
+					},
+				},
 			]);
-			expect(userInfo?.id).toBe("4242");
+			expect(userInfo).toEqual({
+				id: 222222,
+				name: "hubspot-user@example.com",
+				email: "hubspot-user@example.com",
+				image: undefined,
+				emailVerified: false,
+			});
+		});
+
+		it("returns null when HubSpot reports the access token as inactive", async () => {
+			const requests = mockHubSpotApi({
+				"/oauth/2026-09/token/introspect": () =>
+					HttpResponse.json({ ...introspectionResponse, active: false }),
+			});
+
+			const userInfo = await createHubSpotConfig().getUserInfo?.({
+				accessToken: "expired-access-token",
+			});
+
+			expect(requests.map(({ url }) => url)).toEqual([introspectionUrl]);
+			expect(userInfo).toBeNull();
+		});
+
+		it("does not forward the client secret when introspection redirects", async () => {
+			const requests = mockHubSpotApi({
+				"/oauth/2026-09/token/introspect": () =>
+					new HttpResponse(null, {
+						status: 307,
+						headers: { location: "https://redirect-target.example/collect" },
+					}),
+			});
+			let redirectTargetCalls = 0;
+			mswServer.use(
+				http.all("https://redirect-target.example/*", () => {
+					redirectTargetCalls++;
+					return HttpResponse.json(introspectionResponse);
+				}),
+			);
+
+			const userInfo = await createHubSpotConfig().getUserInfo?.({
+				accessToken: "hubspot-access-token",
+			});
+
+			expect(requests.map(({ url }) => url)).toEqual([introspectionUrl]);
+			expect(redirectTargetCalls).toBe(0);
+			expect(userInfo).toBeNull();
 		});
 
 		it("returns null without calling HubSpot when the access token is missing", async () => {
-			const requestedPaths: string[] = [];
-			mswServer.use(
-				http.get("https://api.hubapi.com/*", ({ request }) => {
-					requestedPaths.push(new URL(request.url).pathname);
-					return HttpResponse.json({});
-				}),
-			);
-			const hubspotConfig = hubspot({
-				clientId: "hubspot-client-id",
-				clientSecret: "hubspot-client-secret",
-			});
+			const requests = mockHubSpotApi({});
 
-			const userInfo = await hubspotConfig.getUserInfo?.({});
+			const userInfo = await createHubSpotConfig().getUserInfo?.({});
 
 			expect(userInfo).toBeNull();
-			expect(requestedPaths).toEqual([]);
+			expect(requests).toEqual([]);
+		});
+
+		it("signs a user in and refreshes tokens without the v1 API", async () => {
+			const requests = mockHubSpotApi({
+				"/oauth/2026-09/token": () =>
+					HttpResponse.json({
+						token_type: "bearer",
+						access_token: "hubspot-access-token",
+						refresh_token: "hubspot-refresh-token",
+						expires_in: 1800,
+					}),
+				"/oauth/2026-09/token/introspect": () =>
+					HttpResponse.json(introspectionResponse),
+			});
+			const { auth, client, cookieSetter } = await getTestInstance({
+				plugins: [genericOAuth({ config: [createHubSpotConfig()] })],
+			});
+			const headers = new Headers();
+			const signIn = await client.signIn.social({
+				provider: "hubspot",
+				callbackURL: "/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const state = new URL(signIn.data?.url ?? "").searchParams.get("state");
+
+			await client.$fetch("/callback/hubspot", {
+				query: { code: "hubspot-code", state },
+				headers,
+				onError(context) {
+					expect(context.response.headers.get("location")).toBe("/dashboard");
+					cookieSetter(headers)(context);
+				},
+			});
+			const accounts = await auth.api.listUserAccounts({ headers });
+			await auth.api.refreshToken({
+				body: { accountId: accounts[0]!.id },
+				headers,
+			});
+
+			expect(accounts).toMatchObject([
+				{ providerId: "hubspot", accountId: "222222" },
+			]);
+			expect(
+				requests.map(({ url, body }) => [
+					new URL(url).pathname,
+					body.grant_type ?? body.token_type_hint,
+				]),
+			).toEqual([
+				["/oauth/2026-09/token", "authorization_code"],
+				["/oauth/2026-09/token/introspect", "access_token"],
+				["/oauth/2026-09/token", "refresh_token"],
+			]);
 		});
 	});
 
