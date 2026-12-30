@@ -68,6 +68,7 @@ export { ko } from "./ko";
 export { nl } from "./nl";
 export { pl } from "./pl";
 export { pt } from "./pt";
+export { ro } from "./ro";
 export { ru } from "./ru";
 export { sv } from "./sv";
 export { th } from "./th";
