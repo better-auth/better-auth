@@ -201,6 +201,98 @@ describe("sign-up with custom fields", async () => {
 	});
 });
 
+describe("additionalFields type validation", () => {
+	it("should reject additionalFields whose value does not match declared type", async () => {
+		const { auth } = await getTestInstance({
+			user: {
+				additionalFields: {
+					plan: {
+						type: ["free", "team"],
+						required: true,
+						defaultValue: "free",
+					},
+					seats: {
+						type: "number",
+						required: false,
+					},
+					marketing: {
+						type: "boolean",
+						required: false,
+						defaultValue: false,
+					},
+					tags: {
+						type: "string[]",
+						required: false,
+					},
+				},
+			},
+		});
+
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "bad-enum@test.com",
+					password: "correct-horse-battery",
+					name: "T",
+					plan: "enterprise" as never,
+				},
+			}),
+		).rejects.toThrowError(expect.objectContaining({ statusCode: 400 }));
+
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "bad-num@test.com",
+					password: "correct-horse-battery",
+					name: "T",
+					plan: "free",
+					seats: "many" as never,
+				},
+			}),
+		).rejects.toThrowError(expect.objectContaining({ statusCode: 400 }));
+
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "bad-bool@test.com",
+					password: "correct-horse-battery",
+					name: "T",
+					plan: "free",
+					marketing: "yes" as never,
+				},
+			}),
+		).rejects.toThrowError(expect.objectContaining({ statusCode: 400 }));
+
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "bad-arr@test.com",
+					password: "correct-horse-battery",
+					name: "T",
+					plan: "free",
+					tags: [123] as never,
+				},
+			}),
+		).rejects.toThrowError(expect.objectContaining({ statusCode: 400 }));
+
+		const valid = await auth.api.signUpEmail({
+			body: {
+				email: "valid-types@test.com",
+				password: "correct-horse-battery",
+				name: "T",
+				plan: "team",
+				seats: 5,
+				marketing: true,
+				tags: ["alpha", "beta"],
+			},
+		});
+		expect(valid.user.plan).toBe("team");
+		expect(valid.user.seats).toBe(5);
+		expect(valid.user.marketing).toBe(true);
+		expect(valid.user.tags).toEqual(["alpha", "beta"]);
+	});
+});
+
 describe("sign-up input: false field with a function defaultValue", () => {
 	const approved = {
 		type: "boolean",
