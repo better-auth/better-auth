@@ -893,6 +893,19 @@ export const mongodbAdapter = (
 						}
 					}
 
+					if (sortBy) {
+						const sortField = getFieldName({
+							field: sortBy.field,
+							model: modelKey,
+						});
+						pipeline.push({
+							$sort: {
+								[sortField === "id" ? "_id" : sortField]:
+									sortBy.direction === "desc" ? -1 : 1,
+							},
+						});
+					}
+
 					if (select?.length && select.length > 0) {
 						const projection: any = {};
 						select.forEach((field) => {
@@ -907,19 +920,6 @@ export const mongodbAdapter = (
 						}
 
 						pipeline.push({ $project: projection });
-					}
-
-					if (sortBy) {
-						const sortField = getFieldName({
-							field: sortBy.field,
-							model: modelKey,
-						});
-						pipeline.push({
-							$sort: {
-								[sortField === "id" ? "_id" : sortField]:
-									sortBy.direction === "desc" ? -1 : 1,
-							},
-						});
 					}
 
 					if (offset) {
