@@ -99,6 +99,12 @@ A session created from an API key with `enableSessionForAPIKeys` is refused on t
 
 Expired verification rows are now also deleted when a single-use value, such as a magic link, an OTP, or an issued nonce, is used. Before, cleanup ran only when a value was looked up. A lookup that finds an expired row deletes the expired rows for that identifier. Deleting every expired row runs at most once a minute per server instance, after a lookup or a consumed single-use value. `verification.disableCleanup` turns off every one of these deletes.
 
+### Unrecognized `storeIdentifier` values stop startup
+
+Better Auth throws at startup when `verification.storeIdentifier`, its `default`, or one of its `overrides` holds a value it doesn't recognize. Before, identifiers that value applied to could be stored in plain text without notice. TypeScript already rejects these values, so this affects configs read from JSON or environment variables.
+
+**What to do:** set each value to `"plain"`, `"hashed"`, or an object with a `hash` function.
+
 ***
 
 ## Social and generic OAuth sign-in
@@ -745,10 +751,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 

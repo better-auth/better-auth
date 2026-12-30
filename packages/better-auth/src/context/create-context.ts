@@ -26,6 +26,7 @@ import { matchesOriginPattern } from "../auth/trusted-origins";
 import { createCookieGetter, getCookies } from "../cookies";
 import { hashPassword, verifyPassword } from "../crypto/password";
 import { createInternalAdapter } from "../db/internal-adapter";
+import { findInvalidStorageOptions } from "../db/verification-token-storage";
 import { DEFAULT_SECRET } from "../utils/constants";
 import { isPromise } from "../utils/is-promise";
 import { checkPassword } from "../utils/password";
@@ -439,6 +440,16 @@ Most of the features of Better Auth will not work correctly.`,
 	const initOrPromise = runPluginInit(ctx);
 	if (isPromise(initOrPromise)) {
 		await initOrPromise;
+	}
+
+	// Checked after `init`, because a plugin can supply this option too.
+	const invalidStorageOptions = findInvalidStorageOptions(
+		ctx.options.verification?.storeIdentifier,
+	);
+	if (invalidStorageOptions.length) {
+		throw new BetterAuthError(
+			`Unrecognized value for ${invalidStorageOptions.join(", ")}. Use "plain", "hashed", or an object with a \`hash\` function.`,
+		);
 	}
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);

@@ -4,7 +4,7 @@ import { createAuthEndpoint } from "../api";
 import { getAdapter } from "../db/adapter-kysely";
 import { jwt } from "../plugins";
 import { getTestInstance } from "../test-utils/test-instance";
-import type { BetterAuthOptions } from "../types";
+import type { BetterAuthOptions, BetterAuthPlugin } from "../types";
 import { createAuthContext } from "./create-context";
 import { getAwaitableValue } from "./helpers";
 
@@ -1530,6 +1530,83 @@ describe("base context creation", () => {
 			});
 
 			expect(ctx.authCookies).toBeDefined();
+		});
+	});
+
+	describe("verification identifier storage", () => {
+		it.each([
+			["a string", "hash", "verification.storeIdentifier"],
+			[
+				"a default",
+				{ default: "sha256" },
+				"verification.storeIdentifier.default",
+			],
+			[
+				"an override",
+				{ default: "hashed", overrides: { "email-otp": "Plain" } },
+				'verification.storeIdentifier.overrides["email-otp"]',
+			],
+			[
+				"an undefined default",
+				{ default: undefined },
+				"verification.storeIdentifier.default",
+			],
+			[
+				"an undefined override",
+				{ default: "hashed", overrides: { "email-otp": undefined } },
+				'verification.storeIdentifier.overrides["email-otp"]',
+			],
+			[
+				"overrides given as a list",
+				{ default: "hashed", overrides: ["hashed"] },
+				"verification.storeIdentifier.overrides",
+			],
+			[
+				"overrides given as a boolean",
+				{ default: "hashed", overrides: false },
+				"verification.storeIdentifier.overrides",
+			],
+			[
+				"a non-function hash",
+				{ hash: "sha256" },
+				"verification.storeIdentifier",
+			],
+		])(
+			"refuses to start with %s it does not recognize",
+			async (_label, value, path) => {
+				await expect(
+					initBase({
+						verification: { storeIdentifier: value },
+					} as unknown as BetterAuthOptions),
+				).rejects.toThrow(`Unrecognized value for ${path}.`);
+			},
+		);
+
+		it("refuses to start when a plugin supplies a value it does not recognize", async () => {
+			const plugin = {
+				id: "test-plugin",
+				init: () => ({
+					options: { verification: { storeIdentifier: "hash" } },
+				}),
+			} as unknown as BetterAuthPlugin;
+
+			await expect(initBase({ plugins: [plugin] })).rejects.toThrow(
+				"Unrecognized value for verification.storeIdentifier.",
+			);
+		});
+
+		it.each([
+			["nothing", undefined],
+			["plain", "plain"],
+			["hashed", "hashed"],
+			["a custom hasher", { hash: async (value: string) => value }],
+			["overrides", { default: "hashed", overrides: { "email-otp": "plain" } }],
+		])("starts with %s", async (_label, value) => {
+			const ctx = await initBase({
+				verification: { storeIdentifier: value },
+			} as BetterAuthOptions);
+
+			expect(ctx.options.verification?.storeIdentifier).toEqual(value);
 		});
 	});
 

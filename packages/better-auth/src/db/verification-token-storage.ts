@@ -52,3 +52,39 @@ export function getStorageOption(
 
 	return config;
 }
+
+function isStorageOption(option: unknown): boolean {
+	if (option === "plain" || option === "hashed") {
+		return true;
+	}
+	return (
+		typeof option === "object" &&
+		option !== null &&
+		"hash" in option &&
+		typeof option.hash === "function"
+	);
+}
+
+/**
+ * Lists the `verification.storeIdentifier` settings that hold an unrecognized
+ * value, by option path. TypeScript rejects these, but a config read from JSON
+ * or an environment variable can still carry one. `undefined` counts only
+ * inside `default` and `overrides`, since the option itself may be left out.
+ */
+export function findInvalidStorageOptions(config: unknown): string[] {
+	const path = "verification.storeIdentifier";
+	if (typeof config !== "object" || config === null || !("default" in config)) {
+		return config === undefined || isStorageOption(config) ? [] : [path];
+	}
+	const invalid = isStorageOption(config.default) ? [] : [`${path}.default`];
+	const overrides = ("overrides" in config ? config.overrides : null) ?? {};
+	if (typeof overrides !== "object" || Array.isArray(overrides)) {
+		return [...invalid, `${path}.overrides`];
+	}
+	for (const [prefix, option] of Object.entries(overrides)) {
+		if (!isStorageOption(option)) {
+			invalid.push(`${path}.overrides["${prefix}"]`);
+		}
+	}
+	return invalid;
+}
