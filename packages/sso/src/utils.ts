@@ -1,5 +1,5 @@
 import { X509Certificate } from "node:crypto";
-import { getHostname } from "tldts";
+import { getEmptyResult, parseImpl } from "tldts-core";
 
 const unsafeSAMLRedirectPathPrefix = /^\/(?:\/|\\|%2f|%5c)/i;
 
@@ -99,7 +99,10 @@ export function normalizePem(key: string | undefined): string | undefined {
 }
 
 function getHostnameFromDomain(domain: string): string | null {
-	return getHostname(domain) || null;
+	// `getHostname` from `tldts` without its public suffix list: step 0
+	// (hostname) returns before the suffix lookup runs.
+	const result = parseImpl(domain, 0, () => {}, undefined, getEmptyResult());
+	return result.hostname || null;
 }
 
 /**
