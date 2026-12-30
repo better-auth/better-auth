@@ -81,8 +81,10 @@ export function findInvalidStorageOptions(config: unknown): string[] {
 		return config === undefined || isStorageOption(config) ? [] : [path];
 	}
 	const invalid = isStorageOption(config.default) ? [] : [`${path}.default`];
-	const overrides =
-		"overrides" in config && config.overrides ? config.overrides : {};
+	const overrides = ("overrides" in config ? config.overrides : null) ?? {};
+	if (typeof overrides !== "object" || Array.isArray(overrides)) {
+		return [...invalid, `${path}.overrides`];
+	}
 	for (const [prefix, option] of Object.entries(overrides)) {
 		if (!isStorageOption(option)) {
 			invalid.push(`${path}.overrides["${prefix}"]`);

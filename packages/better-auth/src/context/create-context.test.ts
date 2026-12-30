@@ -1557,6 +1557,16 @@ describe("base context creation", () => {
 				'verification.storeIdentifier.overrides["email-otp"]',
 			],
 			[
+				"overrides given as a list",
+				{ default: "hashed", overrides: ["hashed"] },
+				"verification.storeIdentifier.overrides",
+			],
+			[
+				"overrides given as a boolean",
+				{ default: "hashed", overrides: false },
+				"verification.storeIdentifier.overrides",
+			],
+			[
 				"a non-function hash",
 				{ hash: "sha256" },
 				"verification.storeIdentifier",
