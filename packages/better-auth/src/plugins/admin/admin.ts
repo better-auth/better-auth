@@ -38,7 +38,19 @@ declare module "@better-auth/core" {
 	}
 }
 
-export const admin = <O extends AdminOptions>(options?: O | undefined) => {
+export const admin = <
+	O extends AdminOptions,
+	/**
+	 * The shape of `user.additionalFields` configured on the root
+	 * `betterAuth()` options, so `getUser`/`adminUpdateUser`/`listUsers`
+	 * return it in their types, e.g. `admin<AdminOptions, { bio: string }>()`.
+	 * The admin plugin has no type-level access to the root options, so this
+	 * can't be inferred automatically — pass it explicitly.
+	 */
+	AdditionalFields extends Record<string, unknown> = {},
+>(
+	options?: O | undefined,
+) => {
 	const opts = {
 		...(options || {}),
 		defaultRole: options?.defaultRole ?? "user",
@@ -151,10 +163,10 @@ export const admin = <O extends AdminOptions>(options?: O | undefined) => {
 		},
 		endpoints: {
 			setRole: setRole(opts),
-			getUser: getUser(opts),
+			getUser: getUser<AdditionalFields>(opts),
 			createUser: createUser(opts),
-			adminUpdateUser: adminUpdateUser(opts),
-			listUsers: listUsers(opts),
+			adminUpdateUser: adminUpdateUser<AdditionalFields>(opts),
+			listUsers: listUsers<AdditionalFields>(opts),
 			listUserSessions: listUserSessions(opts),
 			unbanUser: unbanUser(opts),
 			banUser: banUser(opts),

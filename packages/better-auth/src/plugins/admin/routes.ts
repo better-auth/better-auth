@@ -184,7 +184,11 @@ const getUserQuerySchema = z.object({
 	}),
 });
 
-export const getUser = (opts: AdminOptions) =>
+export const getUser = <
+	AdditionalFields extends Record<string, unknown> = {},
+>(
+	opts: AdminOptions,
+) =>
 	createAuthEndpoint(
 		"/admin/get-user",
 		{
@@ -241,7 +245,9 @@ export const getUser = (opts: AdminOptions) =>
 				throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 
-			return parseUserOutput(ctx.context.options, user) as UserWithRole;
+			return parseUserOutput(ctx.context.options, user) as UserWithRole<
+				AdditionalFields
+			>;
 		},
 	);
 
@@ -508,7 +514,11 @@ const adminUpdateUserBodySchema = z.object({
  *
  * @see [Read our docs to learn more.](https://better-auth.com/docs/plugins/admin#api-method-admin-update-user)
  */
-export const adminUpdateUser = (opts: AdminOptions) =>
+export const adminUpdateUser = <
+	AdditionalFields extends Record<string, unknown> = {},
+>(
+	opts: AdminOptions,
+) =>
 	createAuthEndpoint(
 		"/admin/update-user",
 		{
@@ -716,7 +726,9 @@ export const adminUpdateUser = (opts: AdminOptions) =>
 			}
 
 			return ctx.json(
-				parseUserOutput(ctx.context.options, updatedUser) as UserWithRole,
+				parseUserOutput(ctx.context.options, updatedUser) as UserWithRole<
+					AdditionalFields
+				>,
 			);
 		},
 	);
@@ -789,7 +801,11 @@ const listUsersQuerySchema = z.object({
 		.optional(),
 });
 
-export const listUsers = (opts: AdminOptions) =>
+export const listUsers = <
+	AdditionalFields extends Record<string, unknown> = {},
+>(
+	opts: AdminOptions,
+) =>
 	createAuthEndpoint(
 		"/admin/list-users",
 		{
@@ -887,14 +903,14 @@ export const listUsers = (opts: AdminOptions) =>
 				return ctx.json({
 					users: users.map((user) =>
 						parseUserOutput(ctx.context.options, user),
-					) as UserWithRole[],
+					) as UserWithRole<AdditionalFields>[],
 					total: total,
 					limit: Number(ctx.query?.limit) || undefined,
 					offset: Number(ctx.query?.offset) || undefined,
 				});
 			} catch {
 				return ctx.json({
-					users: [] as UserWithRole[],
+					users: [] as UserWithRole<AdditionalFields>[],
 					total: 0,
 				});
 			}
