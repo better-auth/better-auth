@@ -28,7 +28,8 @@
       "@better-auth/sso",
       "@better-auth/stripe",
       "@better-auth/telemetry",
-      "@better-auth/test-utils"
+      "@better-auth/test-utils",
+      "@better-auth/xaa"
     ]
   ],
   "linked": [],

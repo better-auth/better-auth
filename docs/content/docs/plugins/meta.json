@@ -23,6 +23,7 @@
     "mcp",
     "device-authorization",
     "cimd",
+    "xaa",
     "---Enterprise---",
     "sso",
     "scim",
