@@ -15,18 +15,20 @@ export interface HubSpotOptions extends BaseOAuthProviderOptions {
 }
 
 /**
- * HubSpot access token information response.
- * Based on: https://legacydocs.hubspot.com/docs/methods/oauth2/get-access-token-information
+ * HubSpot access token introspection response.
+ * Based on: https://developers.hubspot.com/docs/api-reference/latest/authentication/manage-oauth-tokens#retrieve-access-token-metadata
  *
+ * An unknown or expired token is answered with HTTP 200 and `{ active: false }`.
  * The API may return additional fields, but we only use the fields needed for user identification.
  */
 interface HubSpotProfile extends Record<string, any> {
+	active: boolean;
 	user: string;
-	user_id: string;
+	user_id: number;
 	hub_domain: string;
-	hub_id: string;
+	hub_id: number;
 	signed_access_token?: {
-		userId?: string;
+		userId?: number;
 		[key: string]: unknown;
 	};
 }
@@ -66,18 +68,24 @@ export function hubspot(
 		}
 
 		const { data: profile, error } = await betterFetch<HubSpotProfile>(
-			"https://api.hubapi.com/oauth/v1/access-tokens/:token",
+			"https://api.hubapi.com/oauth/2026-09/token/introspect",
 			{
-				params: {
-					token: tokens.accessToken,
-				},
+				method: "POST",
 				headers: {
-					"Content-Type": "application/json",
+					"Content-Type": "application/x-www-form-urlencoded",
 				},
+				body: new URLSearchParams({
+					client_id: options.clientId,
+					client_secret: options.clientSecret ?? "",
+					token: tokens.accessToken,
+					token_type_hint: "access_token",
+				}).toString(),
+				// The body carries the client secret, so never replay it to a redirect target.
+				redirect: "manual",
 			},
 		);
 
-		if (error || !profile) {
+		if (error || !profile?.active) {
 			return null;
 		}
 
@@ -103,7 +111,7 @@ export function hubspot(
 		providerId: "hubspot",
 		accountSubject: ({ profile }) => profile.id ?? "",
 		authorizationUrl: "https://app.hubspot.com/oauth/authorize",
-		tokenUrl: "https://api.hubapi.com/oauth/v1/token",
+		tokenUrl: "https://api.hubapi.com/oauth/2026-09/token",
 		clientId: options.clientId,
 		clientSecret: options.clientSecret,
 		tokenEndpointAuth: options.tokenEndpointAuth,
