@@ -28,22 +28,23 @@ describe("oauth-proxy callback redirect unwrap validation", () => {
 		const authContext = await auth.$context;
 		const afterHook = getCallbackAfterHook(plugin);
 
-		const setHeader = vi.fn();
 		const warn = vi
 			.spyOn(authContext.logger, "warn")
 			.mockImplementation(() => {});
 		const location = `https://myapp.com/api/auth/callback/google/oauth-proxy?callbackURL=${encodeURIComponent(untrustedCallbackURL)}`;
 
-		await afterHook.handler({
+		const { headers } = (await afterHook.handler({
 			path: "/callback/:id",
 			context: {
 				...authContext,
 				responseHeaders: new Headers({ location }),
 			},
-			setHeader,
-		} as unknown as Parameters<typeof afterHook.handler>[0]);
+			returnHeaders: true,
+		} as unknown as Parameters<typeof afterHook.handler>[0])) as unknown as {
+			headers: Headers;
+		};
 
-		expect(setHeader).not.toHaveBeenCalled();
+		expect(headers.get("location")).toBeNull();
 		expect(warn).toHaveBeenCalled();
 		warn.mockRestore();
 	});
@@ -60,18 +61,19 @@ describe("oauth-proxy callback redirect unwrap validation", () => {
 		const authContext = await auth.$context;
 		const afterHook = getCallbackAfterHook(plugin);
 
-		const setHeader = vi.fn();
 		const location = `https://myapp.com/api/auth/callback/google/oauth-proxy?callbackURL=${encodeURIComponent(trustedCallbackURL)}`;
 
-		await afterHook.handler({
+		const { headers } = (await afterHook.handler({
 			path: "/callback/:id",
 			context: {
 				...authContext,
 				responseHeaders: new Headers({ location }),
 			},
-			setHeader,
-		} as unknown as Parameters<typeof afterHook.handler>[0]);
+			returnHeaders: true,
+		} as unknown as Parameters<typeof afterHook.handler>[0])) as unknown as {
+			headers: Headers;
+		};
 
-		expect(setHeader).toHaveBeenCalledWith("location", trustedCallbackURL);
+		expect(headers.get("location")).toBe(trustedCallbackURL);
 	});
 });
