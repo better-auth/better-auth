@@ -2166,6 +2166,30 @@ describe("Prisma string defaultValue serialization", () => {
 		expect(schema.code).toContain(String.raw`@default("say \"hi\"\\done")`);
 		expect(schema.code).toContain(String.raw`@default("first\nsecond\tline")`);
 	});
+
+	it("escapes quotes, backslashes and control characters in JSON array defaults", async () => {
+		const defaultValue = ['say "hi"', "C:\\dir", "first\nsecond"];
+		const schema = await generatePrismaSchema({
+			file: "test.prisma",
+			adapter: {
+				id: "prisma",
+				options: {},
+			} as DBAdapter,
+			options: {
+				user: {
+					additionalFields: {
+						greetings: { type: "json", defaultValue },
+					},
+				},
+			},
+		});
+
+		const literal = schema.code?.match(
+			/greetings\s+Json\s+@default\((".*")\)/,
+		)?.[1];
+		expect(literal).toBeDefined();
+		expect(JSON.parse(JSON.parse(literal!))).toEqual(defaultValue);
+	});
 });
 
 describe("Enum field support in Drizzle schemas", () => {

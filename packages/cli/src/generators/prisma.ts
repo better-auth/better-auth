@@ -521,22 +521,10 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 
 				if (attr.defaultValue !== undefined) {
 					if (Array.isArray(attr.defaultValue)) {
-						// for json objects and array of object
-
+						// for json arrays
 						if (attr.type === "json") {
-							if (
-								Object.prototype.toString.call(attr.defaultValue[0]) ===
-								"[object Object]"
-							) {
-								fieldBuilder.attribute(
-									`default("${JSON.stringify(attr.defaultValue).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")`,
-								);
-								continue;
-							}
-							const jsonArray = [];
-							for (const value of attr.defaultValue) jsonArray.push(value);
 							fieldBuilder.attribute(
-								`default("${JSON.stringify(jsonArray).replace(/"/g, '\\"')}")`,
+								`default("${JSON.stringify(attr.defaultValue).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")`,
 							);
 							continue;
 						}
