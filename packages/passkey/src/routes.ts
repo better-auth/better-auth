@@ -42,6 +42,30 @@ import type {
 } from "./types";
 import { getExpectedOrigins, getRpID } from "./utils";
 
+/**
+ * Stored transports are a comma-separated list. A missing list is persisted as
+ * `""`, and `"".split(",")` is `[""]`, which is not a WebAuthn transport.
+ */
+const storedTransports = (
+	stored: string | null | undefined,
+): AuthenticatorTransportFuture[] | undefined => {
+	if (!stored) {
+		return undefined;
+	}
+	const transports = stored
+		.split(",")
+		.map((transport) => transport.trim())
+		.filter((transport) => transport.length > 0);
+	return transports.length > 0
+		? (transports as AuthenticatorTransportFuture[])
+		: undefined;
+};
+
+const credentialTransports = (stored: string | null | undefined) => {
+	const transports = storedTransports(stored);
+	return transports ? { transports } : {};
+};
+
 type PasskeyCeremony = "registration" | "authentication";
 
 /**
@@ -365,9 +389,7 @@ export const generatePasskeyRegistrationOptions = (
 				attestationType: "none",
 				excludeCredentials: userPasskeys.map((passkey) => ({
 					id: passkey.credentialID,
-					transports: passkey.transports?.split(
-						",",
-					) as AuthenticatorTransportFuture[],
+					...credentialTransports(passkey.transports),
 				})),
 				authenticatorSelection: {
 					residentKey: "preferred",
@@ -558,9 +580,7 @@ export const generatePasskeyAuthenticationOptions = (
 					? {
 							allowCredentials: userPasskeys.map((passkey) => ({
 								id: passkey.credentialID,
-								transports: passkey.transports?.split(
-									",",
-								) as AuthenticatorTransportFuture[],
+								...credentialTransports(passkey.transports),
 							})),
 						}
 					: {}),
@@ -1017,9 +1037,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 						id: passkey.credentialID,
 						publicKey: base64.decode(passkey.publicKey),
 						counter: passkey.counter,
-						transports: passkey.transports?.split(
-							",",
-						) as AuthenticatorTransportFuture[],
+						...credentialTransports(passkey.transports),
 					},
 					requireUserVerification:
 						options.authenticatorSelection?.userVerification === "required",
