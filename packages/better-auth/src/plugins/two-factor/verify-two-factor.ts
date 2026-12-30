@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { Verification } from "@better-auth/core/db";
 import { APIError } from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { getAuthoritativeSessionFromCtx } from "../../api";
@@ -73,24 +74,37 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 			ctx.context.authCookies.dontRememberToken.name,
 			ctx.context.secret,
 		);
+		let consumedChallenge: Verification | null = null;
+		const consumeChallenge = async (ctx: GenericEndpointContext) => {
+			if (consumedChallenge) {
+				return consumedChallenge;
+			}
+			// The 2FA challenge is single-use and time-bounded. Burn it
+			// atomically before mutating state or issuing a session so a stale
+			// (expired) replay, a revoked challenge, or two concurrent
+			// verifications of the same cookie cannot spend a backup code or
+			// each mint a session: the consume returns null for an expired or
+			// already-consumed row, and only the first racer wins it.
+			const consumed =
+				await ctx.context.internalAdapter.consumeVerificationValue(
+					signedTwoFactorCookie,
+				);
+			// Always clear the two-factor cookie once the server-side challenge
+			// row is gone (whether consumed, expired, or mismatched).
+			expireCookie(ctx, twoFactorCookie);
+			if (!consumed || consumed.value !== user.id) {
+				throw APIError.from(
+					"UNAUTHORIZED",
+					TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
+				);
+			}
+			consumedChallenge = consumed;
+			return consumed;
+		};
 		return {
+			consumeChallenge,
 			valid: async (ctx: GenericEndpointContext) => {
-				// The 2FA challenge is single-use and time-bounded. Burn it
-				// atomically before issuing a session so a stale (expired) replay
-				// or two concurrent verifications of the same cookie cannot each
-				// mint a session: the consume returns null for an expired or
-				// already-consumed row, and only the first racer wins it.
-				const consumed =
-					await ctx.context.internalAdapter.consumeVerificationValue(
-						signedTwoFactorCookie,
-					);
-				if (!consumed || consumed.value !== user.id) {
-					expireCookie(ctx, twoFactorCookie);
-					throw APIError.from(
-						"UNAUTHORIZED",
-						TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
-					);
-				}
+				const consumed = await consumeChallenge(ctx);
 				const session = await ctx.context.internalAdapter.createSession(
 					consumed.value,
 					!!dontRememberMe,
@@ -105,8 +119,6 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 					session,
 					user,
 				});
-				// Always clear the two factor cookie after successful verification
-				expireCookie(ctx, twoFactorCookie);
 				if (ctx.body.trustDevice) {
 					const plugin = ctx.context.getPlugin("two-factor");
 					const trustDeviceMaxAge = plugin!.options?.trustDeviceMaxAge;
@@ -211,6 +223,7 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 		};
 	}
 	return {
+		consumeChallenge: async (_ctx: GenericEndpointContext) => null,
 		valid: async (ctx: GenericEndpointContext) => {
 			return ctx.json({
 				token: session.session.token,
