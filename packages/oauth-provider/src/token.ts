@@ -52,7 +52,10 @@ import {
 	recordVerifiedDpopProof,
 } from "./request-authentication";
 import type { ResolvedResourcePolicy } from "./resources";
-import { resolveResourcePolicy } from "./resources";
+import {
+	getMinimumRefreshTokenAbsoluteTtl,
+	resolveResourcePolicy,
+} from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
 import {
 	authorizationCodeGrantId,
@@ -1312,11 +1315,15 @@ function resolveRefreshTokenAbsoluteTtl(
 	resourceAbsoluteTtl: number | null,
 ): number | undefined {
 	const validGlobal =
-		globalAbsoluteTtl !== undefined && Number.isFinite(globalAbsoluteTtl)
+		globalAbsoluteTtl !== undefined &&
+		Number.isFinite(globalAbsoluteTtl) &&
+		globalAbsoluteTtl > 0
 			? globalAbsoluteTtl
 			: undefined;
 	const validResource =
-		resourceAbsoluteTtl !== null && Number.isFinite(resourceAbsoluteTtl)
+		resourceAbsoluteTtl !== null &&
+		Number.isFinite(resourceAbsoluteTtl) &&
+		resourceAbsoluteTtl > 0
 			? resourceAbsoluteTtl
 			: undefined;
 	if (validGlobal !== undefined && validResource !== undefined) {
@@ -1344,6 +1351,25 @@ async function resolveResourceGrantIssuance(
 		clientId: params.clientId,
 		requestedScopes: params.requestedScopes,
 	});
+	const refreshResources =
+		params.refreshToken?.resources ??
+		params.originalResources ??
+		params.resources;
+	const requestedResourceSet = new Set(params.resources ?? []);
+	const extraRefreshResources = refreshResources?.filter(
+		(resource) => !requestedResourceSet.has(resource),
+	);
+	const extraRefreshAbsoluteTtl = extraRefreshResources?.length
+		? await getMinimumRefreshTokenAbsoluteTtl(ctx, opts, extraRefreshResources)
+		: null;
+	const effectiveResourceAbsoluteTtl =
+		resourcePolicy.refreshTokenAbsoluteTtl !== null &&
+		extraRefreshAbsoluteTtl !== null
+			? Math.min(
+					resourcePolicy.refreshTokenAbsoluteTtl,
+					extraRefreshAbsoluteTtl,
+				)
+			: (resourcePolicy.refreshTokenAbsoluteTtl ?? extraRefreshAbsoluteTtl);
 	const resourceExpiresAtSeconds =
 		resourcePolicy.accessTokenTtl !== null
 			? params.iat + resourcePolicy.accessTokenTtl
@@ -1361,7 +1387,7 @@ async function resolveResourceGrantIssuance(
 			: undefined;
 	const refreshTokenAbsoluteTtl = resolveRefreshTokenAbsoluteTtl(
 		opts.refreshTokenAbsoluteExpiresIn,
-		resourcePolicy.refreshTokenAbsoluteTtl,
+		effectiveResourceAbsoluteTtl,
 	);
 	const refreshTokenAbsoluteExpiresAtSeconds =
 		authTimeSeconds !== undefined && refreshTokenAbsoluteTtl !== undefined
@@ -1384,10 +1410,7 @@ async function resolveResourceGrantIssuance(
 		),
 		refreshTokenExpiresAtSeconds,
 		refreshTokenAbsoluteExpiresAtSeconds,
-		refreshResources:
-			params.refreshToken?.resources ??
-			params.originalResources ??
-			params.resources,
+		refreshResources,
 		signingAlgorithm: resourcePolicy.signingAlgorithm,
 		signingKeyId: resourcePolicy.signingKeyId,
 		accessTokenFormat: resourcePolicy.accessTokenFormat,
@@ -1942,14 +1965,29 @@ async function resolveRefreshTokenRotationReplayRequest(
 	},
 ) {
 	const iat = Math.floor(Date.now() / 1000);
+	const authTime =
+		params.refreshToken.authTime != null
+			? normalizeTimestampValue(params.refreshToken.authTime)
+			: undefined;
 	const grantIssuance = await resolveResourceGrantIssuance(ctx, opts, {
 		clientId: params.client.clientId,
 		requestedScopes: params.scopes,
 		resources: params.resources,
 		refreshToken: params.refreshToken,
+		authTime,
 		iat,
 		scopeExpiresAtSeconds: iat + maxAccessTokenExpiresIn(opts),
 	});
+	if (
+		grantIssuance.refreshTokenAbsoluteExpiresAtSeconds !== undefined &&
+		(grantIssuance.refreshTokenAbsoluteExpiresAtSeconds <= iat ||
+			grantIssuance.refreshTokenExpiresAtSeconds <= iat)
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error_description: "invalid refresh token",
+			error: "invalid_grant",
+		});
+	}
 	const confirmation = params.skipDpopVerification
 		? params.verifiedConfirmation
 		: await resolveDpopTokenBinding(ctx, opts, {
@@ -2132,17 +2170,6 @@ async function createUserTokens(
 		iat,
 		scopeExpiresAtSeconds: scopeExp,
 	});
-	if (
-		grantType === "refresh_token" &&
-		grantIssuance.refreshTokenAbsoluteExpiresAtSeconds !== undefined &&
-		(grantIssuance.refreshTokenAbsoluteExpiresAtSeconds <= iat ||
-			grantIssuance.refreshTokenExpiresAtSeconds <= iat)
-	) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "invalid refresh token",
-			error: "invalid_grant",
-		});
-	}
 	const audienceClaim = grantIssuance.audienceClaim;
 	const effectiveScopes = grantIssuance.effectiveScopes;
 	const exp = grantIssuance.accessTokenExpiresAtSeconds;
@@ -2162,6 +2189,20 @@ async function createUserTokens(
 		clientAllowsGrant(client, "refresh_token") &&
 		(existingRefreshToken?.scopes?.includes("offline_access") ||
 			scopes.includes("offline_access"));
+	if (
+		(grantType === "refresh_token" || isRefreshToken) &&
+		grantIssuance.refreshTokenAbsoluteExpiresAtSeconds !== undefined &&
+		(grantIssuance.refreshTokenAbsoluteExpiresAtSeconds <= iat ||
+			grantIssuance.refreshTokenExpiresAtSeconds <= iat)
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error_description:
+				grantType === "refresh_token"
+					? "invalid refresh token"
+					: "authentication is too old to issue a refresh token",
+			error: "invalid_grant",
+		});
+	}
 	// A refresh that drops `offline_access`, whether the client narrowed the
 	// scope or a resource policy filtered it, asks for a session-bound grant,
 	// which cannot start once the session has ended. Refuse before rotation so

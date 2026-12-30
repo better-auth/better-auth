@@ -1862,12 +1862,15 @@ export interface OAuthOptions<
 	refreshTokenExpiresIn?: number;
 	/**
 	 * Maximum lifetime in seconds of a refresh-token grant measured from the
-	 * user's original authentication (`authTime`).
+	 * user's original authentication `authTime`.
 	 *
-	 * Each issued or rotated refresh token expires at the earlier of its sliding
-	 * window and `authTime + refreshTokenAbsoluteExpiresIn`, and `refresh_token`
-	 * requests at or past that deadline fail with `invalid_grant`. When unset,
-	 * refresh tokens use only the sliding `refreshTokenExpiresIn` window.
+	 * Each issued or rotated refresh token expires at the earliest of its sliding
+	 * window, this global limit, and any applicable per-resource
+	 * `refreshTokenAbsoluteTtl` limit across the grant's resources, where the
+	 * shortest limit wins. At or past that absolute deadline, token issuance and
+	 * `refresh_token` requests fail with `invalid_grant`. When no global or
+	 * per-resource absolute limit applies, refresh tokens use only the sliding
+	 * `refreshTokenExpiresIn` window.
 	 */
 	refreshTokenAbsoluteExpiresIn?: number;
 	/**

@@ -627,6 +627,46 @@ export async function isClientLinkedToAnyResource(
 }
 
 /**
+ * Resolves the minimum `refreshTokenAbsoluteTtl` across existing resource rows
+ * without running new-issuance gates (disabled, scope allowlist, client
+ * linkage). Used to preserve strict per-resource absolute refresh deadlines
+ * when a token or refresh request narrows `resource` to a subset of the
+ * grant's stored `refreshResources`.
+ *
+ * @internal
+ */
+export async function getMinimumRefreshTokenAbsoluteTtl(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	resourceIdentifiers: string[],
+): Promise<number | null> {
+	const userInfoResourceIdentifier = userInfoResource(
+		ctx.context.baseURL ?? "",
+	);
+	const unique = [
+		...new Set(
+			resourceIdentifiers.filter(
+				(id) => id.length > 0 && id !== userInfoResourceIdentifier,
+			),
+		),
+	];
+	if (unique.length === 0) return null;
+	const rows = await Promise.all(
+		unique.map((identifier) => getResource(ctx, opts, identifier)),
+	);
+	let minTtl: number | null = null;
+	for (const row of rows) {
+		if (row?.refreshTokenAbsoluteTtl != null) {
+			minTtl =
+				minTtl === null
+					? row.refreshTokenAbsoluteTtl
+					: Math.min(minTtl, row.refreshTokenAbsoluteTtl);
+		}
+	}
+	return minTtl;
+}
+
+/**
  * Merges `customClaims` from the existing rows of `resourceIdentifiers` in
  * order (later resources win on collision). Missing rows are skipped; disabled
  * rows are included, since an already-issued token keeps its claims until it

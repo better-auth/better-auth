@@ -645,4 +645,223 @@ describe("oauth-provider - refresh token absolute lifetime (#10385)", () => {
 		);
 		expect(expired.error?.error).toBe("invalid_grant");
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10385
+	 */
+	it("preserves a strict resource's absolute cap when refresh narrows to another resource", async () => {
+		useFrozenClock("2026-06-01T12:00:00.000Z");
+		const authTimeSeconds = Math.floor(Date.now() / 1000);
+		const strictResource = "https://api.example.com/narrow-strict";
+		const openResource = "https://api.example.com/narrow-open";
+
+		const server = await setup({
+			refreshTokenExpiresIn: 3600,
+			resources: [
+				{ identifier: strictResource, refreshTokenAbsoluteTtl: 300 },
+				{ identifier: openResource },
+			],
+		});
+
+		const initial = await issueFromAuthorizationCode(server, {
+			resource: [strictResource, openResource],
+		});
+
+		// Narrow refresh to openResource before the 300s cap: replacement refresh token
+		// still retains [strictResource, openResource], so its expiry must stay clamped at authTime + 300s.
+		advanceSeconds(100);
+		const narrowed = await rotateRefreshToken(
+			server,
+			initial.refresh_token!,
+			openResource,
+		);
+		expect(narrowed.error).toBeNull();
+		const narrowedRow = await findRefreshRow(
+			server,
+			narrowed.data!.refresh_token!,
+		);
+		expect(narrowedRow!.resources).toEqual(
+			expect.arrayContaining([strictResource, openResource]),
+		);
+		expect(Math.floor(narrowedRow!.expiresAt.getTime() / 1000)).toBe(
+			authTimeSeconds + 300,
+		);
+
+		// At authTime + 300s, refreshing even for openResource fails with invalid_grant.
+		advanceSeconds(200);
+		const atCap = await rotateRefreshToken(
+			server,
+			narrowed.data!.refresh_token!,
+			openResource,
+		);
+		expect(atCap.error?.error).toBe("invalid_grant");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10385
+	 */
+	it("rejects initial offline_access issuance when authTime + absoluteTtl has already elapsed", async () => {
+		useFrozenClock("2026-06-01T12:00:00.000Z");
+		const server = await setup({
+			refreshTokenExpiresIn: 3600,
+			refreshTokenAbsoluteExpiresIn: 300,
+		});
+
+		// Session is still active, but authTime is 600s old (> 300s absolute cap).
+		advanceSeconds(600);
+
+		const options = {
+			clientId: server.oauthClient.client_id,
+			clientSecret: server.oauthClient.client_secret!,
+			redirectURI: redirectUri,
+		};
+
+		// 1. With offline_access, token exchange fails with invalid_grant instead of issuing an expired refresh token.
+		const offlineVerifier = generateRandomString(32);
+		const offlineAuthUrl = await createAuthorizationURL({
+			id: "test",
+			options,
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "state-expired-initial",
+			scopes: ["openid", "offline_access"],
+			codeVerifier: offlineVerifier,
+		});
+		let offlineRedirect = "";
+		await server.client.$fetch(offlineAuthUrl.toString(), {
+			headers: server.headers,
+			onError(context) {
+				offlineRedirect = context.response.headers.get("Location") || "";
+			},
+		});
+		const offlineCode = new URL(offlineRedirect).searchParams.get("code")!;
+		const offlineReq = await authorizationCodeRequest({
+			code: offlineCode,
+			codeVerifier: offlineVerifier,
+			redirectURI: redirectUri,
+			options,
+		});
+		const offlineRes = await server.client.$fetch<TokenResponse, TokenError>(
+			"/oauth2/token",
+			{
+				method: "POST",
+				body: offlineReq.body,
+				headers: offlineReq.headers,
+			},
+		);
+		expect(offlineRes.data).toBeNull();
+		expect(offlineRes.error?.error).toBe("invalid_grant");
+
+		const storedRefreshTokens = await server.ctx.adapter.findMany({
+			model: "oauthRefreshToken",
+			where: [{ field: "clientId", value: server.oauthClient.client_id }],
+		});
+		expect(storedRefreshTokens).toHaveLength(0);
+
+		// 2. Without offline_access, no refresh token is requested, so token exchange still succeeds.
+		const onlineVerifier = generateRandomString(32);
+		const onlineAuthUrl = await createAuthorizationURL({
+			id: "test",
+			options,
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "state-online-only",
+			scopes: ["openid"],
+			codeVerifier: onlineVerifier,
+		});
+		let onlineRedirect = "";
+		await server.client.$fetch(onlineAuthUrl.toString(), {
+			headers: server.headers,
+			onError(context) {
+				onlineRedirect = context.response.headers.get("Location") || "";
+			},
+		});
+		const onlineCode = new URL(onlineRedirect).searchParams.get("code")!;
+		const onlineReq = await authorizationCodeRequest({
+			code: onlineCode,
+			codeVerifier: onlineVerifier,
+			redirectURI: redirectUri,
+			options,
+		});
+		const onlineRes = await server.client.$fetch<TokenResponse, TokenError>(
+			"/oauth2/token",
+			{
+				method: "POST",
+				body: onlineReq.body,
+				headers: onlineReq.headers,
+			},
+		);
+		expect(onlineRes.error).toBeNull();
+		expect(onlineRes.data?.access_token).toBeDefined();
+		expect(onlineRes.data?.refresh_token).toBeUndefined();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10385
+	 */
+	it("rejects refresh replay within refreshTokenReuseInterval after a resource absolute cap is tightened", async () => {
+		useFrozenClock("2026-06-01T12:00:00.000Z");
+		const cappedResource = "https://api.example.com/replay-cap";
+		const server = await setup({
+			refreshTokenExpiresIn: 3600,
+			refreshTokenReuseInterval: 60,
+			resources: [{ identifier: cappedResource, refreshTokenAbsoluteTtl: 600 }],
+		});
+
+		const initial = await issueFromAuthorizationCode(server, {
+			resource: cappedResource,
+		});
+
+		// Rotate at authTime + 120s.
+		advanceSeconds(120);
+		const rotated = await rotateRefreshToken(server, initial.refresh_token!);
+		expect(rotated.error).toBeNull();
+
+		// Admin tightens the resource's absolute cap below elapsed time (100s < 125s).
+		await server.auth.api.adminUpdateOAuthResource({
+			headers: server.headers,
+			params: { identifier: cappedResource },
+			body: { refreshTokenAbsoluteTtl: 100 },
+		});
+
+		// Retry the parent token within the 60s reuse interval: must fail with invalid_grant.
+		advanceSeconds(5);
+		const replay = await rotateRefreshToken(server, initial.refresh_token!);
+		expect(replay.data).toBeNull();
+		expect(replay.error?.error).toBe("invalid_grant");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10385
+	 */
+	it("rejects non-positive or non-integer refreshTokenAbsoluteExpiresIn and resource refreshTokenAbsoluteTtl at startup", () => {
+		for (const badValue of [
+			0,
+			-60,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			1.5,
+		]) {
+			expect(() =>
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					refreshTokenAbsoluteExpiresIn: badValue,
+				}),
+			).toThrow(/refreshTokenAbsoluteExpiresIn/);
+
+			expect(() =>
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [
+						{
+							identifier: defaultResource,
+							refreshTokenAbsoluteTtl: badValue,
+						},
+					],
+				}),
+			).toThrow(/refreshTokenAbsoluteTtl/);
+		}
+	});
 });
