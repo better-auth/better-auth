@@ -17,7 +17,7 @@ This is the Better Auth repository - a comprehensive authentication framework fo
 
 - ALWAYS use `pnpm` (never npm, yarn, or bun)
 - NEVER run `pnpm test` (runs all packages). Use `vitest path/to/test -t <pattern>`
-- Type check: `pnpm typecheck`
+- Type check: `pnpm --filter <package> typecheck` for single-package changes (e.g., `pnpm --filter better-auth typecheck`). If a package has no `typecheck` script (e.g., `@better-auth/test-utils`) or a separate `tsconfig.test.json` (e.g., `@better-auth/api-key`, `@better-auth/expo`), run `pnpm exec tsc --noEmit -p <path/to/tsconfig.json>`. Root `pnpm typecheck` runs `tsc --build --force` across all 28 project references; reserve it for cross-package changes or final pre-PR verification.
 - After changing a dependency version in `package.json` or `pnpm-workspace.yaml`, run `pnpm install --lockfile-only` from the affected workspace root to avoid unrelated lockfile updates. Verify with `pnpm install --frozen-lockfile`. Nested `demo/*` workspaces have separate lockfiles.
 - Formatting/linting runs automatically on commit (Lefthook + Biome). No need to run manually.
 
@@ -87,7 +87,7 @@ When a flow must synthesize an email, use `createPlaceholderEmail` with a stable
 - Bug fixes and new features MUST include tests
   - For bug fixes: after confirming the reproducible behavior violates the intended contract, write a failing test first, then implement the fix
 - Update docs (`docs/content/docs/`) when changing public API
-- Ensure `pnpm typecheck` passes before finishing
+- Ensure typecheck passes for affected packages (`pnpm --filter <package> typecheck`, or `pnpm exec tsc --noEmit -p <path/to/tsconfig.json>` for packages without that script, plus `pnpm exec tsc --noEmit -p <path/to/tsconfig.test.json>` if the package has a separate test tsconfig, or root `pnpm typecheck` for cross-package changes) before finishing
 - DO NOT COMMIT unless the user explicitly asks
 - Conventional Commits: `feat(scope):`, `fix(scope):`, `docs:`, `chore:`. Use `!` for breaking changes (e.g. `feat(auth)!:`)
 - Follow [Branch Targeting](CONTRIBUTING.md#branch-targeting) for the PR base and [Changesets](CONTRIBUTING.md#changesets) for the release impact.
