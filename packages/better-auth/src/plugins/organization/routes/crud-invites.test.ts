@@ -1,4 +1,8 @@
 import type { BetterAuthOptions, GenerateIdFn } from "@better-auth/core";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { createAccessControl } from "../../access";
@@ -1556,5 +1560,423 @@ describe("get invitation", async () => {
 			status: 400,
 			code: "INVITATION_NOT_FOUND",
 		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12901
+ */
+describe("invitation status transitions", () => {
+	const INVITEE_EMAIL = "status-invitee@example.com";
+	const INVITEE_PASSWORD = "invitee-password-123";
+
+	type SendInvitationEmail = NonNullable<
+		OrganizationOptions["sendInvitationEmail"]
+	>;
+
+	async function setup({
+		authOptions,
+		organizationOptions,
+	}: {
+		authOptions?: Partial<BetterAuthOptions>;
+		organizationOptions?: OrganizationOptions;
+	} = {}) {
+		const sendInvitationEmail = vi.fn<SendInvitationEmail>(async () => {});
+		const helpers = await getTestInstance(
+			{
+				...authOptions,
+				plugins: [
+					organization({ ...organizationOptions, sendInvitationEmail }),
+				],
+			},
+			{ clientOptions: { plugins: [organizationClient()] } },
+		);
+		const { client, db, signInWithTestUser, signInWithUser } = helpers;
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Acme",
+			slug: "acme",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const orgId = org.data!.id;
+		const invite = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: INVITEE_PASSWORD,
+			name: "invitee",
+		});
+		const { headers: inviteeHeaders, res } = await signInWithUser(
+			INVITEE_EMAIL,
+			INVITEE_PASSWORD,
+		);
+		return {
+			...helpers,
+			orgId,
+			ownerHeaders,
+			inviteeHeaders,
+			invitationId,
+			sendInvitationEmail,
+			findInvitation: () =>
+				db.findOne<{ status: string; expiresAt: Date }>({
+					model: "invitation",
+					where: [{ field: "id", value: invitationId }],
+				}),
+			findInviteeMember: () =>
+				db.findOne({
+					model: "member",
+					where: [
+						{ field: "organizationId", value: orgId },
+						{ field: "userId", value: res.user.id },
+					],
+				}),
+			/**
+			 * Writes `update` to the invitation right after the next request reads
+			 * it, as a concurrent request would between that read and its write.
+			 */
+			changeInvitationAfterRead: async (update: Record<string, unknown>) => {
+				const { adapter } = await helpers.auth.$context;
+				const findMany = adapter.findMany.bind(adapter);
+				let changed = false;
+				vi.spyOn(adapter, "findMany").mockImplementation(async (input) => {
+					const rows = await findMany(input);
+					if (input.model === "invitation" && !changed) {
+						changed = true;
+						await db.update({
+							model: "invitation",
+							where: [{ field: "id", value: invitationId }],
+							update,
+						});
+					}
+					return rows;
+				});
+			},
+		};
+	}
+
+	it("does not cancel an invitation that was already accepted", async () => {
+		const {
+			client,
+			ownerHeaders,
+			inviteeHeaders,
+			invitationId,
+			findInvitation,
+			findInviteeMember,
+		} = await setup();
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+		expect(accept.data?.invitation.status).toBe("accepted");
+
+		const cancel = await client.organization.cancelInvitation({
+			invitationId,
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		expect(cancel.data).toBeNull();
+		expect(cancel.error).toMatchObject({
+			status: 400,
+			code: "INVITATION_NOT_FOUND",
+		});
+		expect((await findInvitation())?.status).toBe("accepted");
+		expect(await findInviteeMember()).not.toBeNull();
+	});
+
+	it("does not reject an invitation that is canceled after reject reads it", async () => {
+		let db: Awaited<ReturnType<typeof getTestInstance>>["db"];
+		const instance = await setup({
+			organizationOptions: {
+				organizationHooks: {
+					// An admin cancels the invitation between reject's read and write.
+					beforeRejectInvitation: async ({ invitation }) => {
+						await db.update({
+							model: "invitation",
+							where: [{ field: "id", value: invitation.id }],
+							update: { status: "canceled" },
+						});
+					},
+				},
+			},
+		});
+		db = instance.db;
+		const { client, inviteeHeaders, invitationId, findInvitation } = instance;
+
+		const reject = await client.organization.rejectInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(reject.data).toBeNull();
+		expect(reject.error).toMatchObject({
+			status: 400,
+			code: "INVITATION_NOT_FOUND",
+		});
+		expect((await findInvitation())?.status).toBe("canceled");
+	});
+
+	it("does not resend an invitation that is canceled after resend reads it", async () => {
+		const {
+			client,
+			orgId,
+			ownerHeaders,
+			sendInvitationEmail,
+			findInvitation,
+			changeInvitationAfterRead,
+		} = await setup();
+		// An admin cancels the invitation between resend's read and write.
+		await changeInvitationAfterRead({ status: "canceled" });
+
+		const resend = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE_EMAIL,
+			role: "member",
+			resend: true,
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		expect(resend.data).toBeNull();
+		expect(resend.error).toMatchObject({
+			status: 400,
+			code: "INVITATION_NOT_FOUND",
+		});
+		// Only the original invitation email was sent.
+		expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+		expect((await findInvitation())?.status).toBe("canceled");
+	});
+
+	it("does not resend an invitation that expires after resend reads it", async () => {
+		const {
+			client,
+			orgId,
+			ownerHeaders,
+			sendInvitationEmail,
+			findInvitation,
+			changeInvitationAfterRead,
+		} = await setup();
+		// The invitation stays pending but expires between resend's read and
+		// write.
+		const expiredAt = new Date(Date.now() - 1000);
+		await changeInvitationAfterRead({ expiresAt: expiredAt });
+
+		const resend = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE_EMAIL,
+			role: "member",
+			resend: true,
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		expect(resend.data).toBeNull();
+		expect(resend.error).toMatchObject({
+			status: 400,
+			code: "INVITATION_NOT_FOUND",
+		});
+		expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+		const stored = await findInvitation();
+		expect(stored?.status).toBe("pending");
+		expect(new Date(stored!.expiresAt).getTime()).toBe(expiredAt.getTime());
+	});
+
+	it("returns and emails the stored invitation when resending a pending invitation", async () => {
+		const {
+			client,
+			db,
+			orgId,
+			ownerHeaders,
+			invitationId,
+			sendInvitationEmail,
+			findInvitation,
+			changeInvitationAfterRead,
+		} = await setup();
+		const expiringSoon = new Date(Date.now() + 60 * 60 * 1000);
+		await db.update({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+			update: { expiresAt: expiringSoon },
+		});
+		// The role changes between resend's read and write, so only the row
+		// that the write returns carries it.
+		await changeInvitationAfterRead({ role: "admin" });
+
+		const resend = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE_EMAIL,
+			role: "member",
+			resend: true,
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		const stored = await findInvitation();
+		expect(resend.error).toBeNull();
+		expect(resend.data?.id).toBe(invitationId);
+		expect(resend.data?.role).toBe("admin");
+		expect(stored?.status).toBe("pending");
+		const storedExpiresAt = new Date(stored!.expiresAt).getTime();
+		expect(storedExpiresAt).toBeGreaterThan(expiringSoon.getTime());
+		expect(new Date(resend.data!.expiresAt).getTime()).toBe(storedExpiresAt);
+		expect(sendInvitationEmail).toHaveBeenCalledTimes(2);
+		const email = sendInvitationEmail.mock.lastCall?.[0];
+		expect(email?.role).toBe("admin");
+		expect(email?.invitation.role).toBe("admin");
+	});
+
+	it("does not replace an invitation that is accepted after a re-invite reads it", async () => {
+		const {
+			client,
+			db,
+			orgId,
+			ownerHeaders,
+			sendInvitationEmail,
+			findInvitation,
+			changeInvitationAfterRead,
+		} = await setup({
+			organizationOptions: { cancelPendingInvitationsOnReInvite: true },
+		});
+		// The invitee accepts between the re-invite's read and its cancel.
+		await changeInvitationAfterRead({ status: "accepted" });
+
+		const reinvite = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		expect(reinvite.data).toBeNull();
+		expect(reinvite.error).toMatchObject({
+			status: 400,
+			code: "INVITATION_NOT_FOUND",
+		});
+		expect((await findInvitation())?.status).toBe("accepted");
+		const invitations = await db.findMany({
+			model: "invitation",
+			where: [{ field: "organizationId", value: orgId }],
+		});
+		expect(invitations).toHaveLength(1);
+		expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+	});
+
+	it("rolls back the claim with the membership when accepting fails", async () => {
+		let failActiveOrganizationUpdate = false;
+		const {
+			auth,
+			inviteeHeaders,
+			invitationId,
+			findInvitation,
+			findInviteeMember,
+		} = await setup({
+			authOptions: {
+				databaseHooks: {
+					session: {
+						update: {
+							// Fails after the member row is inserted.
+							before: async (session) => {
+								if (
+									failActiveOrganizationUpdate &&
+									session.activeOrganizationId
+								) {
+									throw new Error("could not set the active organization");
+								}
+							},
+						},
+					},
+				},
+			},
+		});
+		const { adapter } = await auth.$context;
+		// Fail any write that moves the invitation back to pending, as a unique
+		// index over pending invitations can. Only a rollback keeps it pending.
+		const incrementOne = adapter.incrementOne.bind(adapter);
+		vi.spyOn(adapter, "incrementOne").mockImplementation(async (input) => {
+			if (input.model === "invitation" && input.set?.status === "pending") {
+				throw new Error("could not release the invitation");
+			}
+			return incrementOne(input);
+		});
+		failActiveOrganizationUpdate = true;
+
+		await expect(
+			auth.api.acceptInvitation({
+				headers: inviteeHeaders,
+				body: { invitationId },
+			}),
+		).rejects.toThrow("could not set the active organization");
+
+		expect((await findInvitation())?.status).toBe("pending");
+		expect(await findInviteeMember()).toBeNull();
+	});
+
+	it("releases the claim when accepting fails on an adapter without transactions", async () => {
+		const {
+			auth,
+			inviteeHeaders,
+			invitationId,
+			findInvitation,
+			findInviteeMember,
+		} = await setup();
+		const { adapter } = await auth.$context;
+		// Behave like an adapter configured with `transaction: false`.
+		adapter.transaction = (cb) => cb(adapter);
+		const adapterConfig = adapter.options!.adapterConfig as {
+			transaction: unknown;
+		};
+		adapterConfig.transaction = false;
+		const create = adapter.create.bind(adapter);
+		vi.spyOn(adapter, "create").mockImplementation(async (input) => {
+			if (input.model === "member") {
+				throw new Error("could not create the member");
+			}
+			return create(input);
+		});
+
+		await expect(
+			auth.api.acceptInvitation({
+				headers: inviteeHeaders,
+				body: { invitationId },
+			}),
+		).rejects.toThrow("could not create the member");
+
+		expect((await findInvitation())?.status).toBe("pending");
+		expect(await findInviteeMember()).toBeNull();
+	});
+
+	it("releases the claim when accepting fails inside a transaction the caller commits", async () => {
+		const {
+			auth,
+			inviteeHeaders,
+			invitationId,
+			findInvitation,
+			findInviteeMember,
+		} = await setup();
+		const { adapter } = await auth.$context;
+
+		await runWithTransaction(adapter, async () => {
+			const trx = await getCurrentAdapter(adapter);
+			// A native transaction, which the accept joins without a savepoint.
+			expect(trx).not.toBe(adapter);
+			const create = trx.create.bind(trx);
+			vi.spyOn(trx, "create").mockImplementation(async (input) => {
+				if (input.model === "member") {
+					throw new Error("could not create the member");
+				}
+				return create(input);
+			});
+			// The caller handles the failure, so its transaction commits.
+			await expect(
+				auth.api.acceptInvitation({
+					headers: inviteeHeaders,
+					body: { invitationId },
+				}),
+			).rejects.toThrow("could not create the member");
+		});
+
+		expect((await findInvitation())?.status).toBe("pending");
+		expect(await findInviteeMember()).toBeNull();
 	});
 });

@@ -1,6 +1,11 @@
 import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { runWithTransaction } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	getCurrentDBAdapterAsyncLocalStorage,
+	runWithTransaction,
+} from "@better-auth/core/context";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx } from "../../../api/routes";
@@ -130,6 +135,24 @@ const shouldRequireVerifiedEmailForInvitationIdAction = ({
 		advancedGenerateId,
 		databaseGenerateId,
 	});
+};
+
+/**
+ * Whether `runWithTransaction` on `adapter` starts its own native transaction,
+ * which rolls back every write in it on failure. It joins a transaction that
+ * is already active without a savepoint, and runs without one when the async
+ * context is unavailable.
+ */
+const startsOwnTransaction = async (adapter: DBAdapter) => {
+	if (typeof adapter.options?.adapterConfig.transaction !== "function") {
+		return false;
+	}
+	try {
+		const storage = await getCurrentDBAdapterAsyncLocalStorage();
+		return !storage.getStore()?.isTransactionActive;
+	} catch {
+		return false;
+	}
 };
 
 export const createInvitation = <O extends OrganizationOptions>(option: O) => {
@@ -393,23 +416,39 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 					"sec",
 				);
 
-				await ctx.context.adapter.update({
+				// Extend only an invitation that is still pending and unexpired, since
+				// it may have been accepted, canceled or expired after it was read.
+				const dbAdapter = await getCurrentAdapter(ctx.context.adapter);
+				const updatedInvitation = await dbAdapter.incrementOne<
+					InferInvitation<O, false>
+				>({
 					model: "invitation",
 					where: [
 						{
 							field: "id",
 							value: existingInvitation.id,
 						},
+						{
+							field: "status",
+							value: "pending",
+						},
+						{
+							field: "expiresAt",
+							value: new Date(),
+							operator: "gt",
+						},
 					],
-					update: {
+					increment: {},
+					set: {
 						expiresAt: newExpiresAt,
 					},
 				});
-
-				const updatedInvitation = {
-					...existingInvitation,
-					expiresAt: newExpiresAt,
-				};
+				if (!updatedInvitation) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+					);
+				}
 
 				if (ctx.context.orgOptions.sendInvitationEmail) {
 					await ctx.context.runInBackgroundOrAwait(
@@ -437,10 +476,20 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 				alreadyInvited.length &&
 				ctx.context.orgOptions.cancelPendingInvitationsOnReInvite
 			) {
-				await adapter.updateInvitation({
+				// Replace it only while it is still pending. Once it was accepted, or
+				// canceled by another re-invite, a new invitation would go to a member
+				// or duplicate the other request's invitation.
+				const canceledI = await adapter.updateInvitation({
 					invitationId: alreadyInvited[0]!.id,
 					status: "canceled",
+					fromStatus: "pending",
 				});
+				if (!canceledI) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+					);
+				}
 			}
 
 			const invitationLimit =
@@ -747,26 +796,27 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 
-			// Claim the invitation atomically so only one concurrent accept wins the
-			// pending -> accepted transition; the guarded update is a single statement
-			// and atomic on every adapter. The membership work then runs in a
-			// transaction so it is all-or-nothing where the adapter supports it, and if
-			// it fails the claim is released back to pending so the invitee can retry
-			// instead of being stranded as accepted with no membership.
-			const acceptedI = await adapter.updateInvitation({
-				invitationId: ctx.body.invitationId,
-				status: "accepted",
-				fromStatus: "pending",
-			});
-			if (!acceptedI) {
-				// Another request already accepted this invitation.
-				throw APIError.from(
-					"BAD_REQUEST",
-					ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
-				);
-			}
+			// Claim the invitation, create the member and set the active organization
+			// in one transaction, so a failure rolls the claim back with the rest.
+			// The guarded claim lets only one concurrent request move it out of
+			// pending.
+			let claimed = false;
+			const rollsBack = await startsOwnTransaction(ctx.context.adapter);
+			const output = await runWithTransaction(ctx.context.adapter, async () => {
+				const acceptedI = await adapter.updateInvitation({
+					invitationId: ctx.body.invitationId,
+					status: "accepted",
+					fromStatus: "pending",
+				});
+				if (!acceptedI) {
+					// Another request accepted, rejected or canceled it first.
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+					);
+				}
+				claimed = true;
 
-			const member = await runWithTransaction(ctx.context.adapter, async () => {
 				if (
 					ctx.context.orgOptions.teams &&
 					ctx.context.orgOptions.teams.enabled &&
@@ -856,17 +906,22 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					ctx,
 				);
 
-				return createdMember;
+				return { acceptedI, member: createdMember };
 			}).catch(async (error) => {
-				// The membership work failed; release the claim so the invitation is
-				// pending again and the invitee can retry.
-				await adapter.updateInvitation({
-					invitationId: ctx.body.invitationId,
-					status: "pending",
-					fromStatus: "accepted",
-				});
+				// Release the claim for the invitee to retry, unless this call's own
+				// transaction rolled it back: a reset could then reopen the invitation
+				// after a concurrent accept claims it. In a joined transaction, the
+				// reset runs in the same transaction that holds this claim.
+				if (claimed && !rollsBack) {
+					await adapter.updateInvitation({
+						invitationId: ctx.body.invitationId,
+						status: "pending",
+						fromStatus: "accepted",
+					});
+				}
 				throw error;
 			});
+			const { acceptedI, member } = output;
 
 			if (options?.organizationHooks?.afterAcceptInvitation) {
 				await options?.organizationHooks.afterAcceptInvitation({
@@ -979,10 +1034,19 @@ export const rejectInvitation = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 
+			// Guard on pending so a reject that races an accept or a cancel cannot
+			// overwrite the status that request set.
 			const rejectedI = await adapter.updateInvitation({
 				invitationId: ctx.body.invitationId,
 				status: "rejected",
+				fromStatus: "pending",
 			});
+			if (!rejectedI) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+				);
+			}
 
 			// Run afterRejectInvitation hook
 			if (options?.organizationHooks?.afterRejectInvitation) {
@@ -1096,10 +1160,19 @@ export const cancelInvitation = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 
+			// Only a pending invitation can be canceled, so a cancel that races an
+			// accept cannot mark it canceled while the new member stays.
 			const canceledI = await adapter.updateInvitation({
 				invitationId: ctx.body.invitationId,
 				status: "canceled",
+				fromStatus: "pending",
 			});
+			if (!canceledI) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+				);
+			}
 
 			// Run afterCancelInvitation hook
 			if (options?.organizationHooks?.afterCancelInvitation) {
