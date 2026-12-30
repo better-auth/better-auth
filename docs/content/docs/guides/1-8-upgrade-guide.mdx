@@ -101,7 +101,7 @@ Expired verification rows are now also deleted when a single-use value, such as 
 
 ### Unrecognized `storeIdentifier` values stop startup
 
-Better Auth throws at startup when `verification.storeIdentifier`, its `default`, or one of its `overrides` holds a value it doesn't recognize. Before, identifiers that value applied to were stored in plain text without notice. TypeScript already rejects these values, so this affects configs read from JSON or environment variables.
+Better Auth throws at startup when `verification.storeIdentifier`, its `default`, or one of its `overrides` holds a value it doesn't recognize. Before, identifiers that value applied to could be stored in plain text without notice. TypeScript already rejects these values, so this affects configs read from JSON or environment variables.
 
 **What to do:** set each value to `"plain"`, `"hashed"`, or an object with a `hash` function.
 
