@@ -6,6 +6,8 @@ import {
 	DummyDriver,
 	MssqlAdapter,
 	MssqlQueryCompiler,
+	MysqlAdapter,
+	MysqlQueryCompiler,
 	PostgresAdapter,
 	PostgresQueryCompiler,
 } from "kysely";
@@ -1001,6 +1003,35 @@ it("creates mssql enum columns as varchar instead of text", async () => {
 	});
 
 	expect(await compileMigrations()).toContain('"plan" varchar(8000)');
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13512
+ */
+it("creates mysql date columns as datetime(3) so dates after 2038 fit", async () => {
+	const dialect: Dialect = {
+		createAdapter: () => new MysqlAdapter(),
+		createDriver: () => new DummyDriver(),
+		createIntrospector: () => ({
+			async getSchemas() {
+				return [];
+			},
+			async getTables() {
+				return [];
+			},
+			async getMetadata() {
+				return { tables: [] };
+			},
+		}),
+		createQueryCompiler: () => new MysqlQueryCompiler(),
+	};
+	const { compileMigrations } = await getMigrations({
+		database: { dialect, type: "mysql" },
+	});
+
+	const sql = await compileMigrations();
+	expect(sql).toContain("`createdAt` datetime(3)");
+	expect(sql).not.toContain("timestamp(3)");
 });
 
 /**

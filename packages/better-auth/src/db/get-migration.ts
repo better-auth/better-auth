@@ -900,7 +900,7 @@ export async function getMigrations(
 			date: {
 				sqlite: "date",
 				postgres: "timestamptz",
-				mysql: "timestamp(3)",
+				mysql: "datetime(3)",
 				mssql: sql`datetime2(3)`,
 			},
 			json: {

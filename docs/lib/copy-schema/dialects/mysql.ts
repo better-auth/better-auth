@@ -79,7 +79,7 @@ export const mysqlResolver = {
 						: "text",
 			boolean: "boolean",
 			number: field.bigint ? "bigint" : "integer",
-			date: "timestamp(3)",
+			date: "datetime(3)",
 			json: "json",
 			id: ctx.useNumberId ? "integer" : "varchar(36)",
 			foreignKeyId: ctx.useNumberId ? "integer" : "text",

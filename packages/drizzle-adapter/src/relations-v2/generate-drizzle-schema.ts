@@ -225,7 +225,7 @@ export const generateDrizzleSchema: SchemaGenerator = async ({
 				date: {
 					sqlite: `integer('${name}', { mode: 'timestamp_ms' })`,
 					pg: `timestamp('${name}')`,
-					mysql: `timestamp('${name}', { fsp: 3 })`,
+					mysql: `datetime('${name}', { fsp: 3 })`,
 				},
 				"number[]": {
 					sqlite: `text('${name}', { mode: "json" })`,
@@ -687,7 +687,13 @@ function generateImport({
 	coreImports.push(
 		hasBigint ? (databaseType !== "sqlite" ? "bigint" : "") : "",
 	);
-	coreImports.push(databaseType !== "sqlite" ? "timestamp, boolean" : "");
+	coreImports.push(
+		databaseType === "mysql"
+			? "datetime, boolean"
+			: databaseType === "pg"
+				? "timestamp, boolean"
+				: "",
+	);
 	if (databaseType === "mysql") {
 		// Only include int for MySQL if actually needed
 		const hasNonBigintNumber = Object.values(tables).some((table) =>

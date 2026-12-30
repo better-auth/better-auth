@@ -66,7 +66,7 @@ export const drizzleResolver = (options: DrizzleResolverOptions): Resolver => {
 							? `t.timestamp("${fieldName}", { precision: 6, withTimezone: true })`
 							: provider === "sqlite"
 								? `t.integer("${fieldName}", { mode: "timestamp_ms" })`
-								: `t.timestamp("${fieldName}", { mode: "date", fsp: 3 })`,
+								: `t.datetime("${fieldName}", { mode: "date", fsp: 3 })`,
 					json:
 						provider === "pg"
 							? `t.jsonb("${fieldName}")`
