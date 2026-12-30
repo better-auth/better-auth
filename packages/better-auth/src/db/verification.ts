@@ -13,6 +13,8 @@ import {
 	processIdentifier,
 } from "./verification-token-storage";
 
+export const verificationSuperseded = Symbol("verification superseded");
+
 /**
  * Creates a verification value, or returns the one a concurrent request stored
  * first. When verification is stored in the database, the default or `"uuid"`
@@ -20,12 +22,13 @@ import {
  * keeps one row per identifier even though the schema does not make
  * `identifier` unique. Secondary-only storage is keyed by identifier and does
  * not use a derived id. Resolves to `null` when a `verification.create.before`
- * hook vetoes the create.
+ * hook vetoes the create, or `verificationSuperseded` when a conflicting
+ * derived-id row disappears before it can be read.
  */
 export async function createOrFindVerification(
 	ctx: GenericEndpointContext,
 	data: Parameters<InternalAdapter["createVerificationValue"]>[0],
-): Promise<Verification | null> {
+): Promise<Verification | typeof verificationSuperseded | null> {
 	const { internalAdapter } = ctx.context;
 	const id = await deriveVerificationId(ctx, data.identifier);
 	return internalAdapter
@@ -35,8 +38,9 @@ export async function createOrFindVerification(
 			const existing = await internalAdapter.findVerificationValue(
 				data.identifier,
 			);
-			if (!existing) throw error;
-			return existing;
+			if (existing) return existing;
+			if (id) return verificationSuperseded;
+			throw error;
 		});
 }
 
@@ -72,7 +76,8 @@ async function deriveVerificationId(
  * Writes a consumed verification value back, such as a code with one more
  * failed attempt, unless a value issued after the consume already holds the
  * identifier. Returns the stored value, which is the newer one when this
- * write yields, or `null` when a `verification.create.before` hook vetoes it.
+ * write yields, `verificationSuperseded` when that row is already gone, or
+ * `null` when a `verification.create.before` hook vetoes the write.
  *
  * The consume removes every value under the stored identifier, so a live value
  * found there was issued after it. A row under the plain identifier, left from

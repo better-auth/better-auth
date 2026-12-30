@@ -1,5 +1,6 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
+import { verificationSuperseded } from "../../db/verification";
 import { getEndpointResponse } from "../../utils/plugin-helper";
 import { PACKAGE_VERSION } from "../../version";
 import { EMAIL_OTP_ERROR_CODES } from "./error-codes";
@@ -106,6 +107,7 @@ export const emailOTP = (options: EmailOTPOptions) => {
 									type: "email-verification",
 								},
 							);
+							if (otp === verificationSuperseded) return;
 							// Like a failed verification email in core sign-up, a vetoed code
 							// is logged and sign-up still succeeds, so the user can request
 							// a new code.

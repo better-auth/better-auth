@@ -5,7 +5,10 @@ import {
 	symmetricDecrypt,
 	symmetricEncrypt,
 } from "../../crypto";
-import { createOrFindVerification } from "../../db/verification";
+import {
+	createOrFindVerification,
+	verificationSuperseded,
+} from "../../db/verification";
 import { getDate } from "../../utils/date";
 import type { EmailOTPOptions, RequiredEmailOTPOptions } from "./types";
 import { defaultKeyHasher, splitAtLastColon } from "./utils";
@@ -125,7 +128,7 @@ export async function issueOTP(
 	opts: RequiredEmailOTPOptions,
 	identifier: string,
 	data: Parameters<RequiredEmailOTPOptions["generateOTP"]>[0],
-): Promise<string | null> {
+): Promise<string | typeof verificationSuperseded | null> {
 	const otp = opts.generateOTP(data, ctx) || defaultOTPGenerator(opts);
 	const verification = {
 		value: `${await storeOTP(ctx, opts, otp)}:0`,
@@ -134,6 +137,7 @@ export async function issueOTP(
 	};
 	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
 	const stored = await createOrFindVerification(ctx, verification);
+	if (stored === verificationSuperseded) return stored;
 	// A verification.create.before hook can veto the create by returning false.
 	if (!stored) return null;
 	if (stored.value === verification.value) return otp;
