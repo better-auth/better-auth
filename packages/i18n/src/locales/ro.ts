@@ -28,7 +28,7 @@ export const ro: TranslationDictionary = {
 	USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL:
 		"Utilizatorul există deja. Folosește altă adresă de e-mail.",
 	EMAIL_CAN_NOT_BE_UPDATED: "Adresa de e-mail nu poate fi modificată",
-	CREDENTIAL_ACCOUNT_NOT_FOUND: "Credențialele contului nu au putut fi găsite",
+	CREDENTIAL_ACCOUNT_NOT_FOUND: "Utilizatorul nu are o parolă setată",
 	SESSION_EXPIRED:
 		"Sesiunea a expirat. Autentifică-te din nou pentru a efectua această acțiune.",
 	FAILED_TO_UNLINK_LAST_ACCOUNT: "Nu poți deconecta ultimul cont asociat",
