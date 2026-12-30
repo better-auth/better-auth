@@ -245,7 +245,7 @@ The calculation assumes that user IDs contain no dot. [OIDC Core §8.1](https://
 
 ### Pairwise `sub` in JWT access tokens
 
-With `accessTokenSubject: "pairwise"`, JWT access tokens issued to a pairwise client carry the same `sub` as its ID tokens:
+With `accessTokenSubject: "pairwise"`, JWT access tokens issued to a pairwise client carry the same `sub` as its ID tokens, unless [`resolveSubjectIdentifier`](#custom-subject-identifiers) replaces the latter:
 
 ```ts title="auth.ts"
 oauthProvider({
@@ -267,6 +267,27 @@ Endpoints you build on the [provider API](/docs/plugins/oauth-provider/reference
 </Callout>
 
 `sector_identifier_uri` is not supported. All `redirect_uris` of a pairwise client must therefore share one host and port. Pairwise clients also cannot use custom-scheme redirect URIs with a host, such as `app://rp.example.com/callback`. Any app can claim a custom scheme. The host in such a URI therefore does not identify the client. Registration fails with `invalid_client_metadata` in either case. [OIDC Core §8.1](https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg) and [OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata) say a provider that uses pairwise subjects should use `sector_identifier_uri`. Better Auth does not read it. It rejects a registration that would need it instead of deriving a `sub` from the wrong sector.
+
+## Custom subject identifiers
+
+Set `resolveSubjectIdentifier` to choose the `sub` of a user yourself, for example to give each client its own value or to keep identifiers your users already have:
+
+```ts title="auth.ts"
+oauthProvider({
+  resolveSubjectIdentifier: ({ userId, clientId, defaultSubject }) => // [!code highlight]
+    clientId === "legacy-client" ? `user|${userId}` : defaultSubject, // [!code highlight]
+})
+```
+
+It receives `userId`, `clientId`, the client's `subjectType`, and `defaultSubject`, the value used without the option. The result is the `sub` in ID tokens, UserInfo responses, Logout Tokens, and `resolveSubject` on the provider API.
+
+It must return the same value every time for a user and client. A different value for every user is required too, because clients identify users by `sub`. A result that is not a string of 1 to 255 printable ASCII characters fails the request with `server_error`, and no Logout Token is sent to that client.
+
+Access tokens and introspection do not use the option. Their `sub` stays the user ID, or the pairwise value where [pairwise subjects](#pairwise-subject-identifiers) apply, so it can differ from the ID token's `sub`. A client can decode its own JWT access tokens and learn that value.
+
+<Callout type="warn">
+  Changing the `sub` a client has already received breaks the accounts it holds for your users.
+</Callout>
 
 ## RP-initiated logout
 

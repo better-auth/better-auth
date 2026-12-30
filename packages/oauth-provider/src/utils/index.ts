@@ -958,6 +958,37 @@ export async function resolveSubjectIdentifier(
 }
 
 /**
+ * Returns the `sub` of a user in ID tokens, UserInfo, and Logout Tokens, which
+ * must all match. Access tokens and introspection use
+ * {@link resolveSubjectIdentifier} instead.
+ *
+ * @internal
+ */
+export async function resolveOidcSubjectIdentifier(
+	userId: string,
+	client: SchemaClient<Scope[]>,
+	opts: OAuthOptions<Scope[]>,
+): Promise<string> {
+	const defaultSubject = await resolveSubjectIdentifier(userId, client, opts);
+	if (!opts.resolveSubjectIdentifier) return defaultSubject;
+	const subject: unknown = await opts.resolveSubjectIdentifier({
+		userId,
+		clientId: client.clientId,
+		subjectType: client.subjectType ?? undefined,
+		defaultSubject,
+	});
+	// OIDC Core §2 limits `sub` to 255 ASCII characters.
+	if (typeof subject !== "string" || !/^[\x20-\x7e]{1,255}$/.test(subject)) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description:
+				"resolveSubjectIdentifier must return 1 to 255 printable ASCII characters",
+		});
+	}
+	return subject;
+}
+
+/**
  * Claim carrying the user ID, `act`, and `may_act` with user IDs, encrypted
  * in a JWT access token whose subjects are pairwise. A pairwise `sub` cannot be
  * reversed, and JWT access tokens are not stored, so UserInfo, introspection,

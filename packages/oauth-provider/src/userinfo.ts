@@ -10,7 +10,7 @@ import {
 import { verifyResourceRequest } from "./resource-request";
 import { STANDARD_CLAIMS } from "./standard-claims";
 import type { OAuthOptions, Scope } from "./types";
-import { getClient, resolveSubjectIdentifier } from "./utils";
+import { getClient, resolveOidcSubjectIdentifier } from "./utils";
 
 /**
  * Builds the standard OIDC claims (OIDC Core §5.1) for the UserInfo response.
@@ -116,17 +116,23 @@ export async function userInfoEndpoint(
 
 	const baseUserClaims = userNormalClaims(user, scopes ?? [], requestedClaims);
 	const clientId = (jwt.client_id ?? jwt.azp) as string | undefined;
-	// Load the client only when something needs it: pairwise subject resolution
-	// or a UserInfo claim extension. The token was already validated against its
+	const rewritesSubject = Boolean(
+		opts.pairwiseSecret || opts.resolveSubjectIdentifier,
+	);
+	// Load the client only when something needs it: subject resolution or a
+	// UserInfo claim extension. The token was already validated against its
 	// issuing client, so an unconditional lookup here would be redundant.
 	const client =
-		clientId && (opts.pairwiseSecret || hasUserInfoClaimExtension(opts))
+		clientId && (rewritesSubject || hasUserInfoClaimExtension(opts))
 			? await getClient(ctx, opts, clientId)
 			: undefined;
 
-	// Resolve pairwise sub if server has pairwise enabled and client is configured for it
-	if (opts.pairwiseSecret && client) {
-		baseUserClaims.sub = await resolveSubjectIdentifier(user.id, client, opts);
+	if (rewritesSubject && client) {
+		baseUserClaims.sub = await resolveOidcSubjectIdentifier(
+			user.id,
+			client,
+			opts,
+		);
 	}
 	const extensionUserClaims = scopes?.length
 		? await collectExtensionUserInfoClaims(opts, {

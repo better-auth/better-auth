@@ -844,9 +844,10 @@ export interface OAuthProviderApi {
 	 * Returns the subject identifier the given client sees for a user in its ID
 	 * tokens and UserInfo: the pairwise subject for a client with
 	 * `subject_type: "pairwise"` when `pairwiseSecret` is set, otherwise the
-	 * user ID. Access token payloads returned by `validateAccessToken`,
-	 * `requireActiveAccessToken`, and `verifyResourceRequest` carry the user
-	 * ID in `sub`; use this to present it to a client.
+	 * user ID, unless `resolveSubjectIdentifier` replaces it. Access token
+	 * payloads returned by `validateAccessToken`, `requireActiveAccessToken`,
+	 * and `verifyResourceRequest` carry the user ID in `sub`; use this to
+	 * present it to a client.
 	 */
 	resolveSubject: (params: {
 		userId: string;
@@ -2900,6 +2901,22 @@ export interface OAuthOptions<
 	 * @see https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg
 	 */
 	accessTokenSubject?: "user" | "pairwise";
+	/**
+	 * Replaces the `sub` of a user in ID tokens, UserInfo responses, and Logout
+	 * Tokens. Access tokens and introspection keep their built-in `sub`.
+	 *
+	 * Return the same value every time for a user and client, and a different
+	 * value for every user. Return 1 to 255 printable ASCII characters.
+	 *
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
+	 */
+	resolveSubjectIdentifier?: (info: {
+		userId: string;
+		clientId: string;
+		subjectType: "public" | "pairwise" | undefined;
+		/** The `sub` used without this option. */
+		defaultSubject: string;
+	}) => Awaitable<string>;
 	/**
 	 * Pushed authorization requests (RFC 9126).
 	 *
