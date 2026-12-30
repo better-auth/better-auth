@@ -26,7 +26,7 @@ import {
 	getJwksSource,
 	getJwtPlugin,
 	isRedirectUriTransportAllowed,
-	resolveSubjectIdentifier,
+	resolveOidcSubjectIdentifier,
 } from "./utils";
 import { getDeliveryTargetRejection } from "./utils/delivery-target";
 
@@ -216,7 +216,7 @@ async function prepareSessionLogoutPlan(
 					try {
 						return {
 							client,
-							sub: await resolveSubjectIdentifier(userId, client, opts),
+							sub: await resolveOidcSubjectIdentifier(userId, client, opts),
 						} satisfies BackchannelLogoutTarget;
 					} catch (error) {
 						logger.warn(

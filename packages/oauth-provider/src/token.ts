@@ -103,9 +103,9 @@ import {
 	normalizeTimestampValue,
 	parseClientMetadata,
 	resolveAccessTokenSubject,
+	resolveOidcSubjectIdentifier,
 	resolveRefreshTokenSession,
 	resolveSessionAuthTime,
-	resolveSubjectIdentifier,
 	storeToken,
 	toAudienceClaim,
 	toResourceList,
@@ -304,7 +304,7 @@ export function getOAuthProviderApi(
 			return requireActiveAccessToken(ctx, opts, token, clientId);
 		},
 		resolveSubject: ({ userId, client }) =>
-			resolveSubjectIdentifier(userId, client, opts),
+			resolveOidcSubjectIdentifier(userId, client, opts),
 		verifyResourceRequest: async (params) => {
 			const { verifyResourceRequest } = await import("./resource-request");
 			return (await verifyResourceRequest(ctx, opts, params)).payload;
@@ -457,7 +457,7 @@ async function createIdToken(
 ) {
 	const iat = Math.floor(Date.now() / 1000);
 	const exp = iat + (opts.idTokenExpiresIn ?? 36000);
-	const resolvedSub = await resolveSubjectIdentifier(user.id, client, opts);
+	const resolvedSub = await resolveOidcSubjectIdentifier(user.id, client, opts);
 	const authTimeSec =
 		authTime != null ? Math.floor(authTime.getTime() / 1000) : undefined;
 
