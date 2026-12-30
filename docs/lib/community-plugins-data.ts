@@ -694,7 +694,7 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
-		name: "better-auth-admin",
+		name: "better-auth-panel",
 		url: "https://github.com/Tranthanh98/better-auth-dashboard",
 		description:
 			"Admin dashboard that runs inside your own app. Manage users, organizations and sessions, with an optional audit log and analytics stored in your own database.",
