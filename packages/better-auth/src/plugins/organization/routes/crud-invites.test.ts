@@ -1,9 +1,12 @@
 import type { BetterAuthOptions, GenerateIdFn } from "@better-auth/core";
+import { runWithTransaction } from "@better-auth/core/context";
+import { memoryAdapter } from "@better-auth/memory-adapter";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { createAccessControl } from "../../access";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "../access";
 import { organizationClient } from "../client";
+import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import { organization } from "../organization";
 import type { OrganizationOptions } from "../types";
 
@@ -1556,5 +1559,629 @@ describe("get invitation", async () => {
 			status: 400,
 			code: "INVITATION_NOT_FOUND",
 		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13370
+ */
+describe("concurrent invitation creates", () => {
+	it("creates exactly one invitation when identical invitations are created concurrently", async () => {
+		const sendInvitationEmail = vi.fn(
+			async (_invitation: { id: string; email: string }) => {},
+		);
+		let afterCreateInvitationCount = 0;
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					sendInvitationEmail,
+					organizationHooks: {
+						afterCreateInvitation: async () => {
+							afterCreateInvitationCount++;
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Concurrent Invite Org", slug: "concurrent-invite-org" },
+		});
+		const email = "concurrent-invitee@example.com";
+
+		const ctx = await auth.$context;
+		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
+		let arrived = 0;
+		let releaseArrivals!: () => void;
+		const bothArrived = new Promise<void>((resolve) => {
+			releaseArrivals = resolve;
+		});
+		let inserted = 0;
+		let releaseInserts!: () => void;
+		const bothInserted = new Promise<void>((resolve) => {
+			releaseInserts = resolve;
+		});
+
+		// Hold both requests after their pending-invitation checks but before
+		// either insert. Once both have inserted, let them run their duplicate
+		// reconciliation against the same two stored rows.
+		const createSpy = vi
+			.spyOn(ctx.adapter, "create")
+			.mockImplementation((async (
+				args: Parameters<typeof originalCreate>[0],
+			) => {
+				const isTargetInvitation =
+					args.model === "invitation" &&
+					(args.data as { email?: string }).email === email;
+				if (!isTargetInvitation) {
+					return originalCreate(args);
+				}
+				arrived++;
+				if (arrived === 2) {
+					releaseArrivals();
+				}
+				await bothArrived;
+				const created = await originalCreate(args);
+				inserted++;
+				if (inserted === 2) {
+					releaseInserts();
+				}
+				await bothInserted;
+				return created;
+			}) as typeof originalCreate);
+
+		try {
+			const results = await Promise.allSettled([
+				auth.api.createInvitation({
+					headers,
+					body: { organizationId: org!.id, email, role: "member" },
+				}),
+				auth.api.createInvitation({
+					headers,
+					body: { organizationId: org!.id, email, role: "member" },
+				}),
+			]);
+
+			const fulfilled = results.flatMap((result) =>
+				result.status === "fulfilled" ? [result.value] : [],
+			);
+			const rejected = results.flatMap((result) =>
+				result.status === "rejected" ? [result.reason] : [],
+			);
+			expect(fulfilled).toHaveLength(1);
+			expect(rejected).toHaveLength(1);
+			expect(rejected[0]).toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES
+						.USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION.code,
+				},
+			});
+
+			const stored = await db.findMany<{ id: string; status: string }>({
+				model: "invitation",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "email", value: email },
+				],
+			});
+			expect(stored).toHaveLength(1);
+			expect(stored[0]!.status).toBe("pending");
+			expect(stored[0]!.id).toBe(fulfilled[0]!.id);
+			expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+			expect(sendInvitationEmail.mock.calls[0]![0].id).toBe(stored[0]!.id);
+			expect(afterCreateInvitationCount).toBe(1);
+		} finally {
+			createSpy.mockRestore();
+		}
+	});
+
+	it("rejects an insert that finishes after a concurrent request already returned", async () => {
+		const sendInvitationEmail = vi.fn(
+			async (_invitation: { id: string; email: string }) => {},
+		);
+		let afterCreateInvitationCount = 0;
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					sendInvitationEmail,
+					organizationHooks: {
+						afterCreateInvitation: async () => {
+							afterCreateInvitationCount++;
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Late Insert Org", slug: "late-insert-org" },
+		});
+		const email = "late-insert-invitee@example.com";
+
+		const ctx = await auth.$context;
+		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
+		let arrived = 0;
+		let releaseArrivals!: () => void;
+		const bothArrived = new Promise<void>((resolve) => {
+			releaseArrivals = resolve;
+		});
+		let releaseLateInsert!: () => void;
+		const lateInsertAllowed = new Promise<void>((resolve) => {
+			releaseLateInsert = resolve;
+		});
+		let lateInsertWaiting!: () => void;
+		const lateInsertReached = new Promise<void>((resolve) => {
+			lateInsertWaiting = resolve;
+		});
+
+		// Let both requests pass their pending-invitation checks, but hold the
+		// second insert until the first request has returned and sent its email.
+		const createSpy = vi
+			.spyOn(ctx.adapter, "create")
+			.mockImplementation((async (
+				args: Parameters<typeof originalCreate>[0],
+			) => {
+				const isTargetInvitation =
+					args.model === "invitation" &&
+					(args.data as { email?: string }).email === email;
+				if (!isTargetInvitation) {
+					return originalCreate(args);
+				}
+				const order = ++arrived;
+				if (arrived === 2) {
+					releaseArrivals();
+				}
+				await bothArrived;
+				if (order === 2) {
+					lateInsertWaiting();
+					await lateInsertAllowed;
+				}
+				return originalCreate(args);
+			}) as typeof originalCreate);
+
+		try {
+			const first = auth.api.createInvitation({
+				headers,
+				body: { organizationId: org!.id, email, role: "member" },
+			});
+			const second = auth.api.createInvitation({
+				headers,
+				body: { organizationId: org!.id, email, role: "member" },
+			});
+
+			const winner = await Promise.race([first, second]);
+			await lateInsertReached;
+			expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+			expect(afterCreateInvitationCount).toBe(1);
+
+			// Keep the late reconcile timestamp strictly after the returned one so
+			// the assertion does not depend on millisecond resolution.
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			releaseLateInsert();
+			const results = await Promise.allSettled([first, second]);
+			const fulfilled = results.flatMap((result) =>
+				result.status === "fulfilled" ? [result.value] : [],
+			);
+			const rejected = results.flatMap((result) =>
+				result.status === "rejected" ? [result.reason] : [],
+			);
+			expect(fulfilled).toHaveLength(1);
+			expect(rejected).toHaveLength(1);
+			expect(rejected[0]).toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES
+						.USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION.code,
+				},
+			});
+
+			const stored = await db.findMany<{ id: string; status: string }>({
+				model: "invitation",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "email", value: email },
+				],
+			});
+			expect(stored).toHaveLength(1);
+			expect(stored[0]!.id).toBe(winner.id);
+			expect(stored[0]!.id).toBe(fulfilled[0]!.id);
+			expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+			expect(sendInvitationEmail.mock.calls[0]![0].id).toBe(stored[0]!.id);
+			expect(afterCreateInvitationCount).toBe(1);
+		} finally {
+			releaseLateInsert();
+			createSpy.mockRestore();
+		}
+	});
+
+	it("sends only the committed winner's email when two transactional creates race", async () => {
+		const sendInvitationEmail = vi.fn(
+			async (_invitation: { id: string; email: string }) => {},
+		);
+		let afterCreateInvitationCount = 0;
+		const store: Record<string, Record<string, unknown>[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+		};
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			database: memoryAdapter(store, { debugLogs: false }),
+			plugins: [
+				organization({
+					sendInvitationEmail,
+					organizationHooks: {
+						afterCreateInvitation: async () => {
+							afterCreateInvitationCount++;
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Tx Invite Race Org", slug: "tx-invite-race-org" },
+		});
+		const email = "tx-invite-race@example.com";
+		const ctx = await auth.$context;
+
+		let created = 0;
+		let releaseCreated!: () => void;
+		const bothCreated = new Promise<void>((resolve) => {
+			releaseCreated = resolve;
+		});
+		let releaseCommit!: () => void;
+		const commitsAllowed = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+
+		const createInTransaction = () =>
+			runWithTransaction(ctx.adapter, async () => {
+				const invitation = await auth.api.createInvitation({
+					headers,
+					body: { organizationId: org!.id, email, role: "member" },
+				});
+				created++;
+				if (created === 2) {
+					releaseCreated();
+				}
+				await commitsAllowed;
+				return invitation;
+			});
+
+		const first = createInTransaction();
+		const second = createInTransaction();
+
+		// Both transactions have inserted, but neither has committed.
+		await bothCreated;
+		expect(sendInvitationEmail).not.toHaveBeenCalled();
+		expect(afterCreateInvitationCount).toBe(0);
+
+		releaseCommit();
+		const results = await Promise.allSettled([first, second]);
+		const fulfilled = results.flatMap((result) =>
+			result.status === "fulfilled" ? [result.value] : [],
+		);
+		const rejected = results.flatMap((result) =>
+			result.status === "rejected" ? [result.reason] : [],
+		);
+		expect(fulfilled).toHaveLength(1);
+		expect(rejected).toHaveLength(1);
+		expect(rejected[0]).toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: ORGANIZATION_ERROR_CODES
+					.USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION.code,
+			},
+		});
+
+		const stored = await db.findMany<{ id: string; status: string }>({
+			model: "invitation",
+			where: [
+				{ field: "organizationId", value: org!.id },
+				{ field: "email", value: email },
+			],
+		});
+		expect(stored).toHaveLength(1);
+		expect(stored[0]!.status).toBe("pending");
+		expect(stored[0]!.id).toBe(fulfilled[0]!.id);
+		expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+		expect(sendInvitationEmail.mock.calls[0]![0].id).toBe(stored[0]!.id);
+		expect(afterCreateInvitationCount).toBe(1);
+	});
+
+	it("keeps one invitation when both requests observe each other before settling", async () => {
+		const sendInvitationEmail = vi.fn(
+			async (_invitation: { id: string; email: string }) => {},
+		);
+		let afterCreateInvitationCount = 0;
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					sendInvitationEmail,
+					organizationHooks: {
+						afterCreateInvitation: async () => {
+							afterCreateInvitationCount++;
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: {
+				name: "Mutual Observation Org",
+				slug: "mutual-observation-org",
+			},
+		});
+		const email = "mutual-observation@example.com";
+		const ctx = await auth.$context;
+		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
+		const originalFindMany = ctx.adapter.findMany.bind(ctx.adapter);
+		let arrived = 0;
+		let releaseArrivals!: () => void;
+		const bothArrived = new Promise<void>((resolve) => {
+			releaseArrivals = resolve;
+		});
+		let inserted = 0;
+		let releaseInserts!: () => void;
+		const bothInserted = new Promise<void>((resolve) => {
+			releaseInserts = resolve;
+		});
+		let pendingReads = 0;
+		let releaseReads!: () => void;
+		const bothRead = new Promise<void>((resolve) => {
+			releaseReads = resolve;
+		});
+
+		const isTargetPendingInvitationQuery = (
+			args: Parameters<typeof originalFindMany>[0],
+		) =>
+			args.model === "invitation" &&
+			Array.isArray(args.where) &&
+			args.where.some(
+				(clause) => clause.field === "email" && clause.value === email,
+			) &&
+			args.where.some(
+				(clause) =>
+					clause.field === "organizationId" && clause.value === org!.id,
+			) &&
+			args.where.some(
+				(clause) => clause.field === "status" && clause.value === "pending",
+			);
+
+		// Let both requests insert before either starts settling, then hold the
+		// first settlement read from each side until both snapshots exist.
+		const createSpy = vi
+			.spyOn(ctx.adapter, "create")
+			.mockImplementation((async (
+				args: Parameters<typeof originalCreate>[0],
+			) => {
+				if (
+					args.model !== "invitation" ||
+					(args.data as { email?: string }).email !== email
+				) {
+					return originalCreate(args);
+				}
+				arrived++;
+				if (arrived === 2) {
+					releaseArrivals();
+				}
+				await bothArrived;
+				const created = await originalCreate(args);
+				inserted++;
+				if (inserted === 2) {
+					releaseInserts();
+				}
+				await bothInserted;
+				return created;
+			}) as typeof originalCreate);
+		const findManySpy = vi
+			.spyOn(ctx.adapter, "findMany")
+			.mockImplementation((async (
+				args: Parameters<typeof originalFindMany>[0],
+			) => {
+				const result = await originalFindMany(args);
+				if (
+					inserted === 2 &&
+					pendingReads < 2 &&
+					isTargetPendingInvitationQuery(args)
+				) {
+					pendingReads++;
+					if (pendingReads === 2) {
+						releaseReads();
+					}
+					await bothRead;
+				}
+				return result;
+			}) as typeof originalFindMany);
+
+		try {
+			const results = await Promise.allSettled([
+				auth.api.createInvitation({
+					headers,
+					body: { organizationId: org!.id, email, role: "member" },
+				}),
+				auth.api.createInvitation({
+					headers,
+					body: { organizationId: org!.id, email, role: "member" },
+				}),
+			]);
+			expect(pendingReads).toBe(2);
+
+			const fulfilled = results.flatMap((result) =>
+				result.status === "fulfilled" ? [result.value] : [],
+			);
+			const rejected = results.flatMap((result) =>
+				result.status === "rejected" ? [result.reason] : [],
+			);
+			expect(fulfilled).toHaveLength(1);
+			expect(rejected).toHaveLength(1);
+			expect(rejected[0]).toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES
+						.USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION.code,
+				},
+			});
+
+			const stored = await db.findMany<{ id: string; status: string }>({
+				model: "invitation",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "email", value: email },
+				],
+			});
+			expect(stored).toHaveLength(1);
+			expect(stored[0]!.status).toBe("pending");
+			expect(stored[0]!.id).toBe(fulfilled[0]!.id);
+			expect(sendInvitationEmail).toHaveBeenCalledTimes(1);
+			expect(sendInvitationEmail.mock.calls[0]![0].id).toBe(stored[0]!.id);
+			expect(afterCreateInvitationCount).toBe(1);
+		} finally {
+			createSpy.mockRestore();
+			findManySpy.mockRestore();
+		}
+	});
+
+	it("skips email and afterCreateInvitation when post-commit reconciliation fails", async () => {
+		const sendInvitationEmail = vi.fn(
+			async (_invitation: { id: string; email: string }) => {},
+		);
+		let afterCreateInvitationCount = 0;
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					sendInvitationEmail,
+					organizationHooks: {
+						afterCreateInvitation: async () => {
+							afterCreateInvitationCount++;
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Reconcile Failure Org", slug: "reconcile-failure-org" },
+		});
+		const email = "reconcile-failure@example.com";
+		const ctx = await auth.$context;
+		const originalIncrementOne = ctx.adapter.incrementOne.bind(ctx.adapter);
+		const reconcileError = new Error("post-commit reconcile failed");
+		const incrementSpy = vi
+			.spyOn(ctx.adapter, "incrementOne")
+			.mockImplementation((async (
+				args: Parameters<typeof originalIncrementOne>[0],
+			) => {
+				if (args.model === "invitation") {
+					throw reconcileError;
+				}
+				return originalIncrementOne(args);
+			}) as typeof originalIncrementOne);
+
+		try {
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					await auth.api.createInvitation({
+						headers,
+						body: { organizationId: org!.id, email, role: "member" },
+					});
+				}),
+			).rejects.toBe(reconcileError);
+
+			expect(sendInvitationEmail).not.toHaveBeenCalled();
+			expect(afterCreateInvitationCount).toBe(0);
+			const stored = await db.findMany<{ id: string }>({
+				model: "invitation",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "email", value: email },
+				],
+			});
+			expect(stored).toHaveLength(1);
+		} finally {
+			incrementSpy.mockRestore();
+		}
+	});
+
+	it("uses an unclaimed createdAt that MySQL TIMESTAMP columns accept", async () => {
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					sendInvitationEmail: async () => {},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: {
+				name: "Unclaimed Timestamp Org",
+				slug: "unclaimed-timestamp-org",
+			},
+		});
+		const email = "unclaimed-timestamp@example.com";
+		const ctx = await auth.$context;
+		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
+		const insertedCreatedAt: unknown[] = [];
+		const createSpy = vi
+			.spyOn(ctx.adapter, "create")
+			.mockImplementation((async (
+				args: Parameters<typeof originalCreate>[0],
+			) => {
+				if (
+					args.model === "invitation" &&
+					(args.data as { email?: string }).email === email
+				) {
+					insertedCreatedAt.push(
+						(args.data as { createdAt?: unknown }).createdAt,
+					);
+				}
+				return originalCreate(args);
+			}) as typeof originalCreate);
+
+		try {
+			const invitation = await auth.api.createInvitation({
+				headers,
+				body: { organizationId: org!.id, email, role: "member" },
+			});
+
+			expect(insertedCreatedAt).toHaveLength(1);
+			expect(insertedCreatedAt[0]).toBeInstanceOf(Date);
+			const unclaimedAt = (insertedCreatedAt[0] as Date).getTime();
+			// MySQL timestamp(3) rejects the Unix epoch in strict mode.
+			expect(unclaimedAt).toBeGreaterThanOrEqual(1_000);
+			expect(unclaimedAt).toBeLessThan(Date.now());
+
+			const stored = await db.findOne<{
+				id: string;
+				createdAt: Date | string;
+			}>({
+				model: "invitation",
+				where: [{ field: "id", value: invitation.id }],
+			});
+			expect(stored?.id).toBe(invitation.id);
+			expect(new Date(stored!.createdAt).getTime()).toBeGreaterThan(
+				unclaimedAt,
+			);
+		} finally {
+			createSpy.mockRestore();
+		}
 	});
 });
