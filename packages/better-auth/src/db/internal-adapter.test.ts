@@ -701,6 +701,72 @@ describe("internal adapter test", async () => {
 			},
 		);
 
+		describe("records stored before the identifier was hashed", () => {
+			const identifier = "sign-in-otp-user@example.com";
+			const setup = async (secondary: boolean) => {
+				const shared = {
+					database: new DatabaseSync(":memory:"),
+					...(secondary
+						? { secondaryStorage: createStringSecondaryStorage(new Map()) }
+						: {}),
+				};
+				const before = {
+					...shared,
+					verification: { storeIdentifier: "plain" as const },
+				} satisfies BetterAuthOptions;
+				const after = {
+					...shared,
+					verification: { storeIdentifier: "hashed" as const },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(before)).runMigrations();
+				const issue = async (opts: BetterAuthOptions, value: string) =>
+					(await init(opts)).internalAdapter.createVerificationValue({
+						identifier,
+						value,
+						createdAt: new Date(
+							value === "old" ? Date.now() - 1000 : Date.now(),
+						),
+						expiresAt: new Date(Date.now() + 60000),
+					});
+				await issue(before, "old");
+				const { internalAdapter } = await init(after);
+				expect(
+					(await internalAdapter.findVerificationValue(identifier))?.value,
+				).toBe("old");
+				await issue(after, "new");
+				return internalAdapter;
+			};
+
+			it.each([
+				["the database", false],
+				["secondary storage", true],
+			])("are removed from %s when a newer one is consumed", async (_l, kv) => {
+				const internalAdapter = await setup(kv);
+				const consumed =
+					await internalAdapter.consumeVerificationValue(identifier);
+
+				expect(consumed?.value).toBe("new");
+				expect(
+					await internalAdapter.consumeVerificationValue(identifier),
+				).toBeNull();
+			});
+
+			it.each([
+				["the database", false],
+				["secondary storage", true],
+			])(
+				"are removed from %s when the identifier is deleted",
+				async (_l, kv) => {
+					const internalAdapter = await setup(kv);
+					await internalAdapter.deleteVerificationByIdentifier(identifier);
+
+					expect(
+						await internalAdapter.findVerificationValue(identifier),
+					).toBeNull();
+				},
+			);
+		});
+
 		it("should fallback to plain lookup for old tokens", async () => {
 			const database = new DatabaseSync(":memory:");
 
