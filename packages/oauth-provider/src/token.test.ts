@@ -27,13 +27,22 @@ import {
 	jwtVerify,
 	SignJWT,
 } from "jose";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import { confirmationTokenType, getOAuthProviderApi } from "./token";
 import type {
 	Confirmation,
 	OAuthOptions,
+	OAuthRefreshToken,
 	Scope,
 	VerificationValue,
 } from "./types";
@@ -890,6 +899,8 @@ describe("oauth token - refresh_token", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "http://localhost:5000";
 	const validResource = "https://myapi.example.com";
+	const sessionRefClaim = ({ sessionId }: { sessionId?: string }) =>
+		sessionId ? { session_ref: sessionId } : {};
 	const {
 		auth: authorizationServer,
 		signInWithTestUser,
@@ -907,6 +918,11 @@ describe("oauth token - refresh_token", async () => {
 				consentPage: "/consent",
 				resources: [validResource],
 				enforcePerClientResources: false,
+				extensions: [
+					{
+						claims: { accessToken: sessionRefClaim, idToken: sessionRefClaim },
+					},
+				],
 			}),
 		],
 	});
@@ -2249,6 +2265,297 @@ describe("oauth token - refresh_token", async () => {
 				const refreshed = await refresh(tokens.refresh_token!);
 				expect(refreshed.error).toBeNull();
 				expect(refreshed.data?.scope).toContain("offline_access");
+			});
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/13615
+		 */
+		describe("sign-out while the refresh is in flight", () => {
+			type TokenModel = "oauthRefreshToken" | "oauthAccessToken";
+
+			async function setEndSession(enableEndSession: boolean) {
+				const context = await authorizationServer.$context;
+				await context.adapter.update({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: oauthClient!.client_id }],
+					update: { enableEndSession },
+				});
+			}
+
+			// ID tokens carry `sid` only for clients that support logout.
+			beforeAll(() => setEndSession(true));
+			afterAll(() => setEndSession(false));
+
+			/** Pauses the next insert into `model` until `release` is called. */
+			async function holdNextInsert(model: TokenModel) {
+				const context = await authorizationServer.$context;
+				const create = context.adapter.create.bind(context.adapter);
+				const reached = Promise.withResolvers<void>();
+				const released = Promise.withResolvers<void>();
+				const spy = vi.spyOn(context.adapter, "create");
+				spy.mockImplementation(async (...args) => {
+					if (args[0].model === model) {
+						spy.mockRestore();
+						reached.resolve();
+						await released.promise;
+					}
+					return create(...args);
+				});
+				return {
+					reached: reached.promise,
+					release: released.resolve,
+					// Also release, so a failed test never leaves the held request paused.
+					restore: () => {
+						spy.mockRestore();
+						released.resolve();
+					},
+				};
+			}
+
+			/** Runs `during` after `request` reaches its next insert into `model`. */
+			async function interruptInsert<T>(
+				model: TokenModel,
+				request: () => Promise<T>,
+				during: () => Promise<void>,
+			) {
+				const insert = await holdNextInsert(model);
+				try {
+					const pending = request();
+					const first = await Promise.race([
+						insert.reached.then(() => "held" as const),
+						pending.then(() => "settled" as const),
+					]);
+					expect(first).toBe("held");
+					await during();
+					insert.release();
+					return await pending;
+				} finally {
+					insert.restore();
+				}
+			}
+
+			async function findRefreshToken(refreshToken: string) {
+				const context = await authorizationServer.$context;
+				return context.adapter.findOne<OAuthRefreshToken<Scope[]>>({
+					model: "oauthRefreshToken",
+					where: [
+						{
+							field: "token",
+							value: await storeToken("hashed", refreshToken, "refresh_token"),
+						},
+					],
+				});
+			}
+
+			async function countTokens(model: TokenModel) {
+				const context = await authorizationServer.$context;
+				return context.adapter.count({ model });
+			}
+
+			async function signOut(sessionHeaders: Headers, sessionId: string) {
+				await authorizationServer.api.signOut({ headers: sessionHeaders });
+				const context = await authorizationServer.$context;
+				expect(
+					await context.adapter.findOne({
+						model: "session",
+						where: [{ field: "id", value: sessionId }],
+					}),
+				).toBeNull();
+			}
+
+			async function expectRotated(refreshToken: string) {
+				expect((await findRefreshToken(refreshToken))?.revoked).toBeTruthy();
+			}
+
+			it.each([
+				{ accessToken: "JWT", held: "oauthRefreshToken", opaque: false },
+				{ accessToken: "opaque", held: "oauthRefreshToken", opaque: true },
+				{ accessToken: "opaque", held: "oauthAccessToken", opaque: true },
+			] as const)(
+				"keeps the offline grant usable without a sid ($accessToken access token, sign-out before the $held insert)",
+				async ({ held, opaque }) => {
+					const { headers, sessionId, tokens } = await signInAndAuthorize();
+					const presented = tokens.refresh_token!;
+
+					const refreshed = await interruptInsert(
+						held,
+						() => refresh(presented, { opaque }),
+						async () => {
+							await expectRotated(presented);
+							await signOut(headers, sessionId);
+						},
+					);
+
+					expect(refreshed.error).toBeNull();
+					const idToken = decodeJwt(refreshed.data!.id_token!);
+					expect(idToken.sid).toBeUndefined();
+					expect(idToken.session_ref).toBeUndefined();
+					const accessToken = refreshed.data!.access_token!;
+					if (opaque) {
+						expect(accessToken).not.toContain(".");
+					} else {
+						expect(decodeJwt(accessToken).sid).toBeUndefined();
+						expect(decodeJwt(accessToken).session_ref).toBeUndefined();
+					}
+					const introspection = await introspectAccessToken(accessToken);
+					expect(introspection.data).toMatchObject({ active: true });
+					expect(introspection.data?.sid).toBeUndefined();
+					expect((await fetchUserinfo(accessToken)).error).toBeNull();
+
+					const replacement = refreshed.data!.refresh_token!;
+					expect(await findRefreshToken(replacement)).toMatchObject({
+						sessionId: null,
+						revoked: null,
+					});
+					const next = await refresh(replacement, { opaque });
+					expect(next.error).toBeNull();
+					expect(next.data?.refresh_token).toBeDefined();
+					expect(next.data?.scope).toContain("offline_access");
+				},
+			);
+
+			it.each([
+				{ accessToken: "JWT", held: "oauthRefreshToken", opaque: false },
+				{ accessToken: "opaque", held: "oauthRefreshToken", opaque: true },
+				{ accessToken: "opaque", held: "oauthAccessToken", opaque: true },
+			] as const)(
+				"keeps the session binding when no sign-out overlaps ($accessToken access token, held at the $held insert)",
+				async ({ held, opaque }) => {
+					const { sessionId, tokens } = await signInAndAuthorize();
+					const presented = tokens.refresh_token!;
+
+					const refreshed = await interruptInsert(
+						held,
+						() => refresh(presented, { opaque }),
+						() => expectRotated(presented),
+					);
+
+					expect(refreshed.error).toBeNull();
+					expect(decodeJwt(refreshed.data!.id_token!)).toMatchObject({
+						sid: sessionId,
+						session_ref: sessionId,
+					});
+					const introspection = await introspectAccessToken(
+						refreshed.data!.access_token!,
+					);
+					expect(introspection.data).toMatchObject({
+						active: true,
+						sid: sessionId,
+						// Contributors receive the session only when a JWT is minted.
+						...(opaque ? {} : { session_ref: sessionId }),
+					});
+					expect(
+						await findRefreshToken(refreshed.data!.refresh_token!),
+					).toMatchObject({ sessionId });
+				},
+			);
+
+			it("does not store a replacement that drops offline_access", async () => {
+				const { headers, sessionId, tokens } = await signInAndAuthorize();
+				const presented = tokens.refresh_token!;
+				const stored = await countTokens("oauthRefreshToken");
+
+				const refreshed = await interruptInsert(
+					"oauthRefreshToken",
+					() => refresh(presented, { scope: "openid profile" }),
+					async () => {
+						await expectRotated(presented);
+						await signOut(headers, sessionId);
+					},
+				);
+
+				expect(refreshed.error).not.toBeNull();
+				expect(await countTokens("oauthRefreshToken")).toBe(stored);
+			});
+
+			it("does not issue an access token for a refresh token without offline_access", async () => {
+				const { headers, sessionId, tokens } = await signInAndAuthorize();
+				const narrowed = await refresh(tokens.refresh_token!, {
+					scope: "openid profile",
+					opaque: true,
+				});
+				expect(narrowed.error).toBeNull();
+				const stored = await countTokens("oauthAccessToken");
+
+				const refreshed = await interruptInsert(
+					"oauthAccessToken",
+					() => refresh(narrowed.data!.refresh_token!, { opaque: true }),
+					() => signOut(headers, sessionId),
+				);
+
+				expect(refreshed.error).not.toBeNull();
+				expect(await countTokens("oauthAccessToken")).toBe(stored);
+			});
+
+			it("does not restore a grant revoked along with the sign-out", async () => {
+				const { headers, sessionId, tokens } = await signInAndAuthorize();
+				const presented = tokens.refresh_token!;
+
+				const refreshed = await interruptInsert(
+					"oauthRefreshToken",
+					() => refresh(presented),
+					async () => {
+						await expectRotated(presented);
+						await signOut(headers, sessionId);
+						// Reusing the rotated token revokes the family.
+						expect((await refresh(presented)).error).toMatchObject({
+							error: "invalid_grant",
+						});
+					},
+				);
+
+				expect(refreshed.error).toMatchObject({ error: "invalid_grant" });
+				expect(await countTokens("oauthRefreshToken")).toBe(0);
+			});
+
+			it("does not start a grant when sign-out overlaps the code exchange", async () => {
+				const { headers: sessionHeaders } = await signInWithTestUser();
+				const session = await authorizationServer.api.getSession({
+					headers: sessionHeaders,
+				});
+				const { url, codeVerifier } = await createAuthUrl();
+				let callbackUrl = "";
+				await client.$fetch(url.toString(), {
+					headers: sessionHeaders,
+					onError(context) {
+						callbackUrl = context.response.headers.get("Location") || "";
+					},
+				});
+				const code = new URL(callbackUrl).searchParams.get("code")!;
+				const stored = await countTokens("oauthRefreshToken");
+
+				const exchanged = await interruptInsert(
+					"oauthRefreshToken",
+					() => validateAuthCode({ code, codeVerifier }),
+					() => signOut(sessionHeaders, session!.session.id),
+				);
+
+				expect(exchanged.error).not.toBeNull();
+				expect(await countTokens("oauthRefreshToken")).toBe(stored);
+			});
+
+			it("surfaces a failed insert when the session is still live", async () => {
+				const { tokens } = await signInAndAuthorize();
+				const stored = await countTokens("oauthRefreshToken");
+				const context = await authorizationServer.$context;
+				const create = context.adapter.create.bind(context.adapter);
+				let attempts = 0;
+				const spy = vi.spyOn(context.adapter, "create");
+				spy.mockImplementation(async (...args) => {
+					if (args[0].model === "oauthRefreshToken" && attempts++ === 0) {
+						throw new Error("write failed");
+					}
+					return create(...args);
+				});
+				try {
+					const refreshed = await refresh(tokens.refresh_token!);
+					expect(refreshed.error).toMatchObject({ status: 500 });
+					expect(attempts).toBe(1);
+					expect(await countTokens("oauthRefreshToken")).toBe(stored);
+				} finally {
+					spy.mockRestore();
+				}
 			});
 		});
 	});
