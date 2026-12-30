@@ -1,4 +1,5 @@
 import type { BetterAuthOptions } from "@better-auth/core";
+import type { APIError } from "@better-auth/core/error";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Passkey } from ".";
@@ -522,6 +523,101 @@ describe("passkey origin under a wildcard allowed host", () => {
 			call: serverMocks.verifyAuthenticationResponse.mock.calls[0]?.[0],
 		};
 	};
+
+	const createUntrustedSiblingInstance = () =>
+		getTestInstance({
+			plugins: [passkey({ rpID: "localhost" })],
+			baseURL: {
+				allowedHosts: ["localhost:3000", "*.localhost:3000"],
+				protocol: "http",
+				fallback: RP_ORIGIN,
+			},
+			trustedOrigins: [],
+		});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("carries an origin mismatch category on the early authentication rejection", async () => {
+		const instance = await createUntrustedSiblingInstance();
+		const headers = new Headers();
+		await prepareAuthentication(instance, headers);
+		headers.set("origin", SIBLING_ORIGIN);
+
+		let captured: APIError | undefined;
+		try {
+			await instance.auth.api.verifyPasskeyAuthentication({
+				headers,
+				body: {
+					response: {
+						...mockAuthenticationResponse,
+						response: {
+							...mockAuthenticationResponse.response,
+							clientDataJSON: encodeClientData(SIBLING_ORIGIN),
+						},
+					},
+				},
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+
+		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
+		expect(captured?.status).toBe("BAD_REQUEST");
+		expect(captured?.body).toEqual({
+			code: "AUTHENTICATION_FAILED",
+			message: "Authentication failed",
+		});
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string })
+			| undefined;
+		expect(cause?.code).toBe("origin_mismatch");
+		expect(cause?.message).not.toContain("sibling");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13495
+	 */
+	it("carries an origin mismatch category on the early registration rejection", async () => {
+		const instance = await createUntrustedSiblingInstance();
+		const { headers } = await instance.signInWithTestUser();
+		await instance.client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: instance.cookieSetter(headers),
+		});
+		headers.set("origin", SIBLING_ORIGIN);
+
+		let captured: APIError | undefined;
+		try {
+			await instance.auth.api.verifyPasskeyRegistration({
+				headers,
+				body: {
+					response: {
+						...mockRegistrationResponse,
+						response: {
+							...mockRegistrationResponse.response,
+							clientDataJSON: encodeClientData(SIBLING_ORIGIN),
+						},
+					},
+				},
+			});
+		} catch (e) {
+			captured = e as APIError;
+		}
+
+		expect(serverMocks.verifyRegistrationResponse).not.toHaveBeenCalled();
+		expect(captured?.status).toBe("BAD_REQUEST");
+		expect(captured?.body).toEqual({
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+			message: "Failed to verify registration",
+		});
+		const cause = (captured as APIError & { cause?: unknown })?.cause as
+			| (Error & { code?: string })
+			| undefined;
+		expect(cause?.code).toBe("origin_mismatch");
+		expect(cause?.message).not.toContain("sibling");
+	});
 
 	it("accepts a tenant origin that a trustedOrigins function vouches for", async () => {
 		const instance = await createTenantInstance();
