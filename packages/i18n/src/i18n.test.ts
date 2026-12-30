@@ -118,6 +118,53 @@ describe("i18n plugin", async () => {
 		});
 	});
 
+	describe("regional locale matching", () => {
+		const regionalTranslations = {
+			en: { INVALID_EMAIL_OR_PASSWORD: "Invalid email or password" },
+			zh: { INVALID_EMAIL_OR_PASSWORD: "Base Chinese" },
+			"zh-TW": { INVALID_EMAIL_OR_PASSWORD: "Traditional Chinese" },
+		};
+
+		const { auth: authWithRegions } = await getTestInstance({
+			plugins: [
+				i18n({
+					translations: regionalTranslations,
+					defaultLocale: "en",
+					detection: ["header"],
+				}),
+			],
+		});
+
+		async function translatedMessage(acceptLanguage: string) {
+			const response = await authWithRegions.api.signInEmail({
+				body: {
+					email: "nonexistent@example.com",
+					password: "wrongpassword",
+				},
+				headers: {
+					"Accept-Language": acceptLanguage,
+				},
+				asResponse: true,
+			});
+			const body = await response.json();
+			return body.message;
+		}
+
+		it("should prefer the regional locale over its base language", async () => {
+			expect(await translatedMessage("zh-TW,zh;q=0.9")).toBe(
+				"Traditional Chinese",
+			);
+		});
+
+		it("should match regional locales case-insensitively", async () => {
+			expect(await translatedMessage("zh-tw")).toBe("Traditional Chinese");
+		});
+
+		it("should fall back from a regional locale to its base language", async () => {
+			expect(await translatedMessage("zh-HK")).toBe("Base Chinese");
+		});
+	});
+
 	describe("locale detection from cookie", () => {
 		it("should use locale from cookie", async () => {
 			const { auth: authWithCookie } = await getTestInstance({
