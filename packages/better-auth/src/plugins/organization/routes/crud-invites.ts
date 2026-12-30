@@ -774,7 +774,6 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					acceptedI.teamId
 				) {
 					const teamIds = (acceptedI.teamId as string).split(",");
-					const onlyOne = teamIds.length === 1;
 
 					for (const teamId of teamIds) {
 						// Confirm the team still belongs to the accepted invitation's
@@ -825,20 +824,6 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							});
 						}
 					}
-
-					if (onlyOne) {
-						const teamId = teamIds[0]!;
-						const updatedSession = await adapter.setActiveTeam(
-							session.session.token,
-							teamId,
-							ctx,
-						);
-
-						await setSessionCookie(ctx, {
-							session: updatedSession,
-							user: session.user,
-						});
-					}
 				}
 
 				// Normalize again on accept so invitations that were stored before
@@ -850,11 +835,57 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					createdAt: new Date(),
 				});
 
-				await adapter.setActiveOrganization(
+				// Select the organization before the invited team. Changing the
+				// active organization clears `activeTeamId`, so the team has to be
+				// written afterwards or a single-team invitation loses that team.
+				let updatedSession = await adapter.setActiveOrganization(
 					session.session.token,
 					acceptedI.organizationId,
 					ctx,
 				);
+
+				if (
+					ctx.context.orgOptions.teams?.enabled &&
+					"teamId" in acceptedI &&
+					acceptedI.teamId
+				) {
+					const teamIds = (acceptedI.teamId as string).split(",");
+					if (teamIds.length === 1) {
+						const teamSession = await adapter.setActiveTeam(
+							session.session.token,
+							teamIds[0]!,
+							ctx,
+						);
+						if (teamSession) {
+							updatedSession = teamSession;
+						}
+					}
+				}
+
+				if (updatedSession) {
+					const dontRememberMe = Boolean(
+						await ctx.getSignedCookie(
+							ctx.context.authCookies.dontRememberToken.name,
+							ctx.context.secret,
+						),
+					);
+					const remainingSeconds = Math.max(
+						0,
+						Math.floor(
+							(new Date(updatedSession.expiresAt).getTime() - Date.now()) /
+								1000,
+						),
+					);
+					await setSessionCookie(
+						ctx,
+						{
+							session: updatedSession,
+							user: session.user,
+						},
+						dontRememberMe,
+						dontRememberMe ? undefined : { maxAge: remainingSeconds },
+					);
+				}
 
 				return createdMember;
 			}).catch(async (error) => {
