@@ -1,4 +1,5 @@
 import type { BetterAuthOptions, GenerateIdFn } from "@better-auth/core";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { createAccessControl } from "../../access";
@@ -1556,5 +1557,377 @@ describe("get invitation", async () => {
 			status: 400,
 			code: "INVITATION_NOT_FOUND",
 		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12195
+ */
+describe("beforeAcceptInvitation transaction boundary", () => {
+	const PASSWORD = "test-password-123";
+
+	async function setupWithHook(
+		beforeAcceptInvitation: NonNullable<
+			NonNullable<
+				OrganizationOptions["organizationHooks"]
+			>["beforeAcceptInvitation"]
+		>,
+	) {
+		const instance = await getTestInstance(
+			{
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => ({
+								data: { ...user, emailVerified: true },
+							}),
+						},
+					},
+				},
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						async sendInvitationEmail() {},
+						organizationHooks: {
+							beforeAcceptInvitation,
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+
+		const { client, signInWithTestUser, cookieSetter } = instance;
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Original Org",
+			slug: "original-org",
+			fetchOptions: {
+				headers: ownerHeaders,
+				onSuccess: cookieSetter(ownerHeaders),
+			},
+		});
+
+		return {
+			...instance,
+			ownerHeaders,
+			org: org.data!,
+		};
+	}
+
+	it("rolls back hook DB writes and restores pending status when a later transaction step fails", async () => {
+		const INVITEE_EMAIL = "tx-rollback-team-missing@example.com";
+		let db!: Awaited<ReturnType<typeof getTestInstance>>["db"];
+
+		const instance = await setupWithHook(async ({ organization: org }) => {
+			const txAdapter = await getCurrentAdapter(db);
+			await txAdapter.update({
+				model: "organization",
+				where: [{ field: "id", value: org.id }],
+				update: { name: "Mutated In Hook" },
+			});
+		});
+		db = instance.db;
+		const { client, signInWithUser, ownerHeaders, org } = instance;
+
+		const team = await client.organization.createTeam({
+			name: "Removed Team",
+			organizationId: org.id,
+			fetchOptions: { headers: ownerHeaders },
+		});
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			teamId: team.data!.id,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		// Remove the team directly so acceptInvitation fails inside the
+		// transaction after beforeAcceptInvitation has already written.
+		await db.delete({
+			model: "team",
+			where: [{ field: "id", value: team.data!.id }],
+		});
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error?.code).toBe("TEAM_NOT_FOUND");
+
+		const orgAfter = await db.findOne<{ name: string }>({
+			model: "organization",
+			where: [{ field: "id", value: org.id }],
+		});
+		expect(orgAfter?.name).toBe("Original Org");
+
+		const invitationAfter = await db.findOne<{ status: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+		});
+		expect(invitationAfter?.status).toBe("pending");
+
+		const members = await db.findMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org.id },
+				{ field: "userId", value: inviteeRes.user.id },
+			],
+		});
+		expect(members).toHaveLength(0);
+	});
+
+	it("rolls back hook DB writes and restores pending status when beforeAcceptInvitation throws", async () => {
+		const INVITEE_EMAIL = "tx-rollback-hook-throw@example.com";
+		let db!: Awaited<ReturnType<typeof getTestInstance>>["db"];
+
+		const instance = await setupWithHook(async ({ organization: org }) => {
+			const txAdapter = await getCurrentAdapter(db);
+			await txAdapter.update({
+				model: "organization",
+				where: [{ field: "id", value: org.id }],
+				update: { name: "Mutated Before Throw" },
+			});
+			throw new Error("Hook rejected acceptance");
+		});
+		db = instance.db;
+		const { client, signInWithUser, ownerHeaders, org } = instance;
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error).not.toBeNull();
+
+		const orgAfter = await db.findOne<{ name: string }>({
+			model: "organization",
+			where: [{ field: "id", value: org.id }],
+		});
+		expect(orgAfter?.name).toBe("Original Org");
+
+		const invitationAfter = await db.findOne<{ status: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+		});
+		expect(invitationAfter?.status).toBe("pending");
+
+		const members = await db.findMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org.id },
+				{ field: "userId", value: inviteeRes.user.id },
+			],
+		});
+		expect(members).toHaveLength(0);
+	});
+
+	it("picks up teamId updates written inside beforeAcceptInvitation", async () => {
+		const INVITEE_EMAIL = "tx-hook-updates-team@example.com";
+		let db!: Awaited<ReturnType<typeof getTestInstance>>["db"];
+		let replacementTeamId = "";
+
+		const instance = await setupWithHook(async ({ invitation }) => {
+			const txAdapter = await getCurrentAdapter(db);
+			await txAdapter.update({
+				model: "invitation",
+				where: [{ field: "id", value: invitation.id }],
+				update: { teamId: replacementTeamId },
+			});
+		});
+		db = instance.db;
+		const { client, signInWithUser, ownerHeaders, org } = instance;
+
+		const initialTeam = await client.organization.createTeam({
+			name: "Initial Team",
+			organizationId: org.id,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const replacementTeam = await client.organization.createTeam({
+			name: "Replacement Team",
+			organizationId: org.id,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		replacementTeamId = replacementTeam.data!.id;
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			teamId: initialTeam.data!.id,
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error).toBeNull();
+		expect(accept.data?.invitation.teamId).toBe(replacementTeamId);
+
+		const teamMembers = await db.findMany<{ teamId: string }>({
+			model: "teamMember",
+			where: [{ field: "userId", value: inviteeRes.user.id }],
+		});
+		expect(teamMembers.map((m) => m.teamId)).toEqual([replacementTeamId]);
+	});
+
+	it("refuses member creation and preserves canceled status when beforeAcceptInvitation cancels the invitation", async () => {
+		const INVITEE_EMAIL = "tx-hook-cancels-invite@example.com";
+		let db!: Awaited<ReturnType<typeof getTestInstance>>["db"];
+
+		const instance = await setupWithHook(async ({ invitation }) => {
+			const txAdapter = await getCurrentAdapter(db);
+			await txAdapter.update({
+				model: "invitation",
+				where: [{ field: "id", value: invitation.id }],
+				update: { status: "canceled" },
+			});
+		});
+		db = instance.db;
+		const { client, signInWithUser, ownerHeaders, org } = instance;
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error?.code).toBe("INVITATION_NOT_FOUND");
+
+		const invitationAfter = await db.findOne<{ status: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+		});
+		expect(invitationAfter?.status).toBe("canceled");
+
+		const members = await db.findMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org.id },
+				{ field: "userId", value: inviteeRes.user.id },
+			],
+		});
+		expect(members).toHaveLength(0);
+	});
+
+	it("refuses member creation when beforeAcceptInvitation deletes the invitation", async () => {
+		const INVITEE_EMAIL = "tx-hook-deletes-invite@example.com";
+		let db!: Awaited<ReturnType<typeof getTestInstance>>["db"];
+
+		const instance = await setupWithHook(async ({ invitation }) => {
+			const txAdapter = await getCurrentAdapter(db);
+			await txAdapter.delete({
+				model: "invitation",
+				where: [{ field: "id", value: invitation.id }],
+			});
+		});
+		db = instance.db;
+		const { client, signInWithUser, ownerHeaders, org } = instance;
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error?.code).toBe("INVITATION_NOT_FOUND");
+
+		const invitationAfter = await db.findOne<{ status: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+		});
+		expect(invitationAfter).toBeNull();
+
+		const members = await db.findMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org.id },
+				{ field: "userId", value: inviteeRes.user.id },
+			],
+		});
+		expect(members).toHaveLength(0);
 	});
 });

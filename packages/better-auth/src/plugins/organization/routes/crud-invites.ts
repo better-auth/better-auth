@@ -738,21 +738,14 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			// Run beforeAcceptInvitation hook
-			if (options?.organizationHooks?.beforeAcceptInvitation) {
-				await options?.organizationHooks.beforeAcceptInvitation({
-					invitation: invitation as unknown as Invitation,
-					user: session.user,
-					organization,
-				});
-			}
-
 			// Claim the invitation atomically so only one concurrent accept wins the
 			// pending -> accepted transition; the guarded update is a single statement
-			// and atomic on every adapter. The membership work then runs in a
-			// transaction so it is all-or-nothing where the adapter supports it, and if
-			// it fails the claim is released back to pending so the invitee can retry
-			// instead of being stranded as accepted with no membership.
+			// and atomic on every adapter. The beforeAcceptInvitation hook and
+			// membership work then run in a transaction so they share the same
+			// transaction boundary and roll back together where the adapter supports
+			// it. If the transaction fails, the claim is released back to pending so
+			// the invitee can retry instead of being stranded as accepted with no
+			// membership.
 			const acceptedI = await adapter.updateInvitation({
 				invitationId: ctx.body.invitationId,
 				status: "accepted",
@@ -766,98 +759,126 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			const member = await runWithTransaction(ctx.context.adapter, async () => {
-				if (
-					ctx.context.orgOptions.teams &&
-					ctx.context.orgOptions.teams.enabled &&
-					"teamId" in acceptedI &&
-					acceptedI.teamId
-				) {
-					const teamIds = (acceptedI.teamId as string).split(",");
-					const onlyOne = teamIds.length === 1;
-
-					for (const teamId of teamIds) {
-						// Confirm the team still belongs to the accepted invitation's
-						// organization before adding the member. This keeps team
-						// membership consistent with the invitation's organization,
-						// including for older invitations and for teams that were
-						// moved or removed between invite and accept.
-						const team = await adapter.findTeamById({
-							teamId,
-							organizationId: acceptedI.organizationId,
+			const acceptResult = await runWithTransaction(
+				ctx.context.adapter,
+				async () => {
+					let currentInvitation = acceptedI;
+					if (options?.organizationHooks?.beforeAcceptInvitation) {
+						await options.organizationHooks.beforeAcceptInvitation({
+							invitation: acceptedI as unknown as Invitation,
+							user: session.user,
+							organization,
 						});
-						if (!team) {
-							throw APIError.from(
-								"BAD_REQUEST",
-								ORGANIZATION_ERROR_CODES.TEAM_NOT_FOUND,
-							);
-						}
-
+						const refreshedInvitation = await adapter.findInvitationById(
+							ctx.body.invitationId,
+						);
 						if (
-							typeof ctx.context.orgOptions.teams.maximumMembersPerTeam !==
-							"undefined"
+							!refreshedInvitation ||
+							refreshedInvitation.status !== "accepted"
 						) {
-							const maximumMembersPerTeam =
-								typeof ctx.context.orgOptions.teams.maximumMembersPerTeam ===
-								"function"
-									? await ctx.context.orgOptions.teams.maximumMembersPerTeam({
-											teamId,
-											session: session,
-											organizationId: acceptedI.organizationId,
-										})
-									: ctx.context.orgOptions.teams.maximumMembersPerTeam;
+							// Return without throwing so any cancellation or deletion made by
+							// the hook commits cleanly and the outer claim-release path does
+							// not revert it back to pending.
+							return null;
+						}
+						currentInvitation = refreshedInvitation;
+					}
 
-							const result = await adapter.addTeamMemberWithLimit({
+					if (
+						ctx.context.orgOptions.teams &&
+						ctx.context.orgOptions.teams.enabled &&
+						"teamId" in currentInvitation &&
+						currentInvitation.teamId
+					) {
+						const teamIds = (currentInvitation.teamId as string).split(",");
+						const onlyOne = teamIds.length === 1;
+
+						for (const teamId of teamIds) {
+							// Confirm the team still belongs to the accepted invitation's
+							// organization before adding the member. This keeps team
+							// membership consistent with the invitation's organization,
+							// including for older invitations and for teams that were
+							// moved or removed between invite and accept.
+							const team = await adapter.findTeamById({
 								teamId,
-								userId: session.user.id,
-								maximumMembersPerTeam,
+								organizationId: currentInvitation.organizationId,
 							});
-							if (result.status === "limitReached") {
+							if (!team) {
 								throw APIError.from(
-									"FORBIDDEN",
-									ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+									"BAD_REQUEST",
+									ORGANIZATION_ERROR_CODES.TEAM_NOT_FOUND,
 								);
 							}
-						} else {
-							await adapter.findOrCreateTeamMember({
-								teamId: teamId,
-								userId: session.user.id,
+
+							if (
+								typeof ctx.context.orgOptions.teams.maximumMembersPerTeam !==
+								"undefined"
+							) {
+								const maximumMembersPerTeam =
+									typeof ctx.context.orgOptions.teams.maximumMembersPerTeam ===
+									"function"
+										? await ctx.context.orgOptions.teams.maximumMembersPerTeam({
+												teamId,
+												session: session,
+												organizationId: currentInvitation.organizationId,
+											})
+										: ctx.context.orgOptions.teams.maximumMembersPerTeam;
+
+								const result = await adapter.addTeamMemberWithLimit({
+									teamId,
+									userId: session.user.id,
+									maximumMembersPerTeam,
+								});
+								if (result.status === "limitReached") {
+									throw APIError.from(
+										"FORBIDDEN",
+										ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+									);
+								}
+							} else {
+								await adapter.findOrCreateTeamMember({
+									teamId: teamId,
+									userId: session.user.id,
+								});
+							}
+						}
+
+						if (onlyOne) {
+							const teamId = teamIds[0]!;
+							const updatedSession = await adapter.setActiveTeam(
+								session.session.token,
+								teamId,
+								ctx,
+							);
+
+							await setSessionCookie(ctx, {
+								session: updatedSession,
+								user: session.user,
 							});
 						}
 					}
 
-					if (onlyOne) {
-						const teamId = teamIds[0]!;
-						const updatedSession = await adapter.setActiveTeam(
-							session.session.token,
-							teamId,
-							ctx,
-						);
+					// Normalize again on accept so invitations that were stored before
+					// roles were trimmed on create cannot produce a padded member role.
+					const createdMember = await adapter.createMember({
+						organizationId: currentInvitation.organizationId,
+						userId: session.user.id,
+						role: parseRoles(currentInvitation.role),
+						createdAt: new Date(),
+					});
 
-						await setSessionCookie(ctx, {
-							session: updatedSession,
-							user: session.user,
-						});
-					}
-				}
+					await adapter.setActiveOrganization(
+						session.session.token,
+						currentInvitation.organizationId,
+						ctx,
+					);
 
-				// Normalize again on accept so invitations that were stored before
-				// roles were trimmed on create cannot produce a padded member role.
-				const createdMember = await adapter.createMember({
-					organizationId: acceptedI.organizationId,
-					userId: session.user.id,
-					role: parseRoles(acceptedI.role),
-					createdAt: new Date(),
-				});
-
-				await adapter.setActiveOrganization(
-					session.session.token,
-					acceptedI.organizationId,
-					ctx,
-				);
-
-				return createdMember;
-			}).catch(async (error) => {
+					return {
+						invitation: currentInvitation,
+						member: createdMember,
+					};
+				},
+			).catch(async (error) => {
 				// The membership work failed; release the claim so the invitation is
 				// pending again and the invitee can retry.
 				await adapter.updateInvitation({
@@ -868,16 +889,25 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				throw error;
 			});
 
+			if (!acceptResult) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+				);
+			}
+
+			const { invitation: finalInvitation, member } = acceptResult;
+
 			if (options?.organizationHooks?.afterAcceptInvitation) {
-				await options?.organizationHooks.afterAcceptInvitation({
-					invitation: acceptedI as unknown as Invitation,
+				await options.organizationHooks.afterAcceptInvitation({
+					invitation: finalInvitation as unknown as Invitation,
 					member,
 					user: session.user,
 					organization,
 				});
 			}
 			return ctx.json({
-				invitation: acceptedI,
+				invitation: finalInvitation,
 				member,
 			});
 		},
