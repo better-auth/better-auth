@@ -1,5 +1,9 @@
 import type { BetterAuthOptions, GenerateIdFn } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	queueAfterTransactionHook,
+} from "@better-auth/core/context";
+import { memoryAdapter } from "@better-auth/memory-adapter";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { createAccessControl } from "../../access";
@@ -576,7 +580,8 @@ describe("invitation teamId must belong to the invitation's organization", async
 						async sendInvitationEmail() {},
 						organizationHooks: {
 							beforeAcceptInvitation: async ({ invitation }) => {
-								await db.update({
+								const txAdapter = await getCurrentAdapter(db);
+								await txAdapter.update({
 									model: "invitation",
 									where: [{ field: "id", value: invitation.id }],
 									update: { teamId: replacementTeamId },
@@ -1925,6 +1930,159 @@ describe("beforeAcceptInvitation transaction boundary", () => {
 			model: "member",
 			where: [
 				{ field: "organizationId", value: org.id },
+				{ field: "userId", value: inviteeRes.user.id },
+			],
+		});
+		expect(members).toHaveLength(0);
+	});
+
+	it("keeps the invitation accepted when a post-commit hook queued during acceptance fails", async () => {
+		const INVITEE_EMAIL = "tx-post-commit-hook-fail@example.com";
+
+		const instance = await setupWithHook(async () => {
+			await queueAfterTransactionHook(async () => {
+				throw new Error("Post-commit hook failed");
+			});
+		});
+		const { client, db, signInWithUser, ownerHeaders, org } = instance;
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error).not.toBeNull();
+
+		const invitationAfter = await db.findOne<{ status: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+		});
+		expect(invitationAfter?.status).toBe("accepted");
+
+		const members = await db.findMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org.id },
+				{ field: "userId", value: inviteeRes.user.id },
+			],
+		});
+		expect(members).toHaveLength(1);
+	});
+
+	it("refuses member creation on memoryAdapter when beforeAcceptInvitation cancels the invitation via the transaction adapter", async () => {
+		const INVITEE_EMAIL = "memory-hook-cancels-invite@example.com";
+		const store: Record<string, any[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+		};
+		let db!: Awaited<ReturnType<typeof getTestInstance>>["db"];
+
+		const instance = await getTestInstance(
+			{
+				database: memoryAdapter(store, { debugLogs: false }),
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => ({
+								data: { ...user, emailVerified: true },
+							}),
+						},
+					},
+				},
+				plugins: [
+					organization({
+						async sendInvitationEmail() {},
+						organizationHooks: {
+							beforeAcceptInvitation: async ({ invitation }) => {
+								const txAdapter = await getCurrentAdapter(db);
+								await txAdapter.update({
+									model: "invitation",
+									where: [{ field: "id", value: invitation.id }],
+									update: { status: "canceled" },
+								});
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+		db = instance.db;
+		const { client, signInWithTestUser, signInWithUser, cookieSetter } =
+			instance;
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Memory Org",
+			slug: "memory-org",
+			fetchOptions: {
+				headers: ownerHeaders,
+				onSuccess: cookieSetter(ownerHeaders),
+			},
+		});
+
+		const invite = await client.organization.inviteMember({
+			organizationId: org.data!.id,
+			email: INVITEE_EMAIL,
+			role: "member",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const invitationId = String(invite.data!.id);
+
+		await client.signUp.email({
+			email: INVITEE_EMAIL,
+			password: PASSWORD,
+			name: "Invitee",
+		});
+		const { headers: inviteeHeaders, res: inviteeRes } = await signInWithUser(
+			INVITEE_EMAIL,
+			PASSWORD,
+		);
+
+		const accept = await client.organization.acceptInvitation({
+			invitationId,
+			fetchOptions: { headers: inviteeHeaders },
+		});
+
+		expect(accept.error?.code).toBe("INVITATION_NOT_FOUND");
+
+		const invitationAfter = await db.findOne<{ status: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitationId }],
+		});
+		expect(invitationAfter?.status).toBe("canceled");
+
+		const members = await db.findMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org.data!.id },
 				{ field: "userId", value: inviteeRes.user.id },
 			],
 		});

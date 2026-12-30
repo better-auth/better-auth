@@ -759,6 +759,8 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
+			let hasAfterCommitError = false;
+			let afterCommitError: unknown;
 			const acceptResult = await runWithTransaction(
 				ctx.context.adapter,
 				async () => {
@@ -878,9 +880,25 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 						member: createdMember,
 					};
 				},
+				{
+					// Capture post-commit hook failures here so they do not enter the
+					// rollback catch below and reset an already-committed invitation
+					// back to pending.
+					onAfterCommitHookError(error) {
+						if (!hasAfterCommitError) {
+							hasAfterCommitError = true;
+							afterCommitError = error;
+						} else {
+							ctx.context.logger.error(
+								"Failed to run an after-commit hook",
+								error,
+							);
+						}
+					},
+				},
 			).catch(async (error) => {
-				// The membership work failed; release the claim so the invitation is
-				// pending again and the invitee can retry.
+				// The membership work failed before committing; release the claim so
+				// the invitation is pending again and the invitee can retry.
 				await adapter.updateInvitation({
 					invitationId: ctx.body.invitationId,
 					status: "pending",
@@ -888,6 +906,10 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				});
 				throw error;
 			});
+
+			if (hasAfterCommitError) {
+				throw afterCommitError;
+			}
 
 			if (!acceptResult) {
 				throw APIError.from(
