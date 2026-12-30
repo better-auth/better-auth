@@ -1267,6 +1267,28 @@ describe("Admin plugin", async () => {
 		expect(afterStopImpersonationRes.data?.users.length).toBeGreaterThan(1);
 	});
 
+	it("should not allow non-admin to revoke a user session", async () => {
+		// A separate session, so a regression here does not sign out `adminHeaders`.
+		const { headers } = await signInWithTestUser();
+		const { data } = await client.getSession({ fetchOptions: { headers } });
+		const { token, userId } = data!.session;
+
+		const res = await client.admin.revokeUserSession(
+			{ sessionToken: token },
+			{ headers: userHeaders },
+		);
+
+		expect(res.error?.status).toBe(403);
+		expect(res.error?.code).toBe(
+			"YOU_ARE_NOT_ALLOWED_TO_REVOKE_USERS_SESSIONS",
+		);
+		const sessions = await client.admin.listUserSessions(
+			{ userId },
+			{ headers: adminHeaders },
+		);
+		expect(sessions.data?.sessions.map((s) => s.token)).toContain(token);
+	});
+
 	it("should allow admin to revoke user session", async () => {
 		const {
 			res: { user },
