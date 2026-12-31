@@ -8,7 +8,7 @@ import {
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { sessionMiddleware } from "../../api";
+import { sensitiveSessionMiddleware } from "../../api";
 import { setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import type { Session, User } from "../../types";
@@ -141,7 +141,7 @@ export const oneTimeToken = (options?: OneTimeTokenOptions | undefined) => {
 				"/one-time-token/generate",
 				{
 					method: "GET",
-					use: [sessionMiddleware],
+					use: [sensitiveSessionMiddleware],
 				},
 				async (c) => {
 					//if request exist, it means it's a client request

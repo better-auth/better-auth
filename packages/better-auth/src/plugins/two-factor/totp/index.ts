@@ -3,7 +3,11 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
-import { sessionMiddleware } from "../../../api";
+import {
+	getAuthoritativeSessionFromCtx,
+	sessionMiddleware,
+} from "../../../api";
+import { isSessionOutsideStore } from "../../../api/state/session-source";
 import type { SymmetricDecryptOptions } from "../../../crypto";
 import { symmetricDecrypt } from "../../../crypto";
 import { shouldRequirePassword } from "../../../utils/password";
@@ -200,7 +204,20 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					code: "TOTP_NOT_CONFIGURED",
 				});
 			}
-			const user = ctx.context.session.user as UserWithTwoFactor;
+			// Reading the TOTP secret exposes a credential, so re-read from the
+			// authoritative store unless the session was built outside the store.
+			const session = (await isSessionOutsideStore(
+				ctx.context.session.session.token,
+			))
+				? ctx.context.session
+				: await getAuthoritativeSessionFromCtx(ctx);
+			if (!session) {
+				throw APIError.from("UNAUTHORIZED", {
+					message: "Unauthorized",
+					code: "UNAUTHORIZED",
+				});
+			}
+			const user = session.user as UserWithTwoFactor;
 			const twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
 				model: twoFactorTable,
 				where: [

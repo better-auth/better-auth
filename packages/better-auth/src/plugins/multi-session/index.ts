@@ -4,7 +4,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import * as z from "zod";
-import { APIError, sessionMiddleware } from "../../api";
+import { APIError, sensitiveSessionMiddleware } from "../../api";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -227,7 +227,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					method: "POST",
 					body: revokeDeviceSessionBodySchema,
 					requireHeaders: true,
-					use: [sessionMiddleware],
+					use: [sensitiveSessionMiddleware],
 					metadata: {
 						openapi: {
 							description: "Revoke a device session",

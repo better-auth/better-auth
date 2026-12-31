@@ -6,7 +6,7 @@ import {
 import { BetterAuthError } from "@better-auth/core/error";
 import type { JSONWebKeySet, JWTPayload } from "jose";
 import * as z from "zod";
-import { APIError, sessionMiddleware } from "../../api";
+import { APIError, sensitiveSessionMiddleware } from "../../api";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
 import { getJwksAdapter, getKeyAlg } from "./adapter";
@@ -244,7 +244,7 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 				{
 					method: "GET",
 					requireHeaders: true,
-					use: [sessionMiddleware],
+					use: [sensitiveSessionMiddleware],
 					metadata: {
 						openapi: {
 							operationId: "getJSONWebToken",
