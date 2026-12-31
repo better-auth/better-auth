@@ -291,6 +291,18 @@ describe("instrumentation", () => {
 		expect(span.events.filter((e) => e.name === "exception")).toHaveLength(1);
 	});
 
+	it("records error status when an async callback rejects with undefined", async () => {
+		await expect(
+			withSpan("test.error.undefined", {}, async () => Promise.reject()),
+		).rejects.toBeUndefined();
+
+		const span = await waitForSpan((s) => s.name === "test.error.undefined");
+		expect(span.status).toMatchObject({
+			code: 2,
+			message: "undefined",
+		});
+	});
+
 	it("withSpan runs without throwing when the package fails to load", async () => {
 		vi.resetModules();
 		vi.doMock("@opentelemetry/api", () => {

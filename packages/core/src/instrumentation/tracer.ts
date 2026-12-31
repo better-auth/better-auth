@@ -37,7 +37,10 @@ function applySpanError(
 	if (span === noopActiveSpan) {
 		return;
 	}
-	if (lastRecordedErrorBySpan.get(span) === err) {
+	if (
+		lastRecordedErrorBySpan.has(span) &&
+		lastRecordedErrorBySpan.get(span) === err
+	) {
 		if (markRedirectOk && isRedirectError(err)) {
 			const { SpanStatusCode } = getOpenTelemetryAPI();
 			span.setStatus({ code: SpanStatusCode.OK });
