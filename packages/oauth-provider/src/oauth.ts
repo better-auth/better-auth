@@ -1,4 +1,7 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { DispatchContext } from "better-auth/api";
@@ -155,9 +158,20 @@ const MAX_ACCESS_TOKEN_MAX_EXPIRES_IN = 10 * 365 * 24 * 60 * 60;
  *
  * @see https://better-auth.com/docs/plugins/oauth-provider
  * @param options - The options for the oAuth Provider plugin.
+ * @param _authOptions - Optional Better Auth options used for type inference
+ * of `user` (including `additionalFields`) in custom claim callbacks.
  * @returns A Better Auth plugin.
  */
-export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
+export const oauthProvider = <
+	AuthOptions extends BetterAuthOptions = BetterAuthOptions,
+	O extends OAuthOptions<Scope[], AuthOptions> = OAuthOptions<
+		Scope[],
+		AuthOptions
+	>,
+>(
+	options: O,
+	_authOptions?: AuthOptions | undefined,
+) => {
 	let clientRegistrationAllowedScopes = options.clientRegistrationAllowedScopes;
 	if (options.clientRegistrationDefaultScopes) {
 		const _allowedScopes = clientRegistrationAllowedScopes
@@ -253,7 +267,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		),
 	]);
 
-	const opts: O & { claims?: string[] } = {
+	const opts: OAuthOptions<Scope[]> & { claims?: string[] } = {
 		codeExpiresIn: DEFAULT_CODE_EXPIRES_IN,
 		accessTokenExpiresIn: 3600, // 1 hour
 		m2mAccessTokenExpiresIn: 3600, // 1 hour
@@ -265,7 +279,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		storeClientSecret: options.disableJwtPlugin ? "encrypted" : "hashed",
 		storeTokens: "hashed",
 		grantTypes: ["authorization_code", "client_credentials", "refresh_token"],
-		...options,
+		...(options as unknown as OAuthOptions<Scope[]>),
 		scopes: Array.from(scopes),
 		claims: Array.from(claims),
 		clientRegistrationAllowedScopes,
@@ -618,7 +632,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 	return {
 		id: "oauth-provider",
 		version: PACKAGE_VERSION,
-		options: opts as NoInfer<O>,
+		options: opts as unknown as NoInfer<O>,
 		onRequest: handleIssuerMetadataRequest,
 		async onPasswordReset({ userId }, ctx) {
 			if (opts.revokeGrantsOnPasswordReset === false) return;

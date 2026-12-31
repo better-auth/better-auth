@@ -15,6 +15,9 @@ import type {
 	TokenEndpointAuthMethod,
 	VerificationValue,
 } from "@better-auth/oauth-provider";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import { betterAuth } from "better-auth";
+import type { BetterAuthOptions, User } from "better-auth/types";
 import { describe, expectTypeOf, it } from "vitest";
 
 type ClientPrivilegeAction = Parameters<
@@ -190,5 +193,121 @@ describe("public oauth-provider types", () => {
 		expectTypeOf<Input["query"]>().not.toHaveProperty("request_uri");
 		expectTypeOf<Input["query"]>().toHaveProperty("acr_values");
 		expectTypeOf<Input["pushed"]>().toEqualTypeOf<boolean>();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10652
+	 */
+	it("infers user additionalFields in custom claim callbacks", () => {
+		const authOptions = {
+			user: {
+				additionalFields: {
+					phoneNumber: { type: "string", required: true },
+					nickname: { type: "string", required: false },
+				},
+			},
+		} satisfies BetterAuthOptions;
+
+		type CustomOptions = OAuthOptions<Scope[], typeof authOptions>;
+		type UserInfoUser = Parameters<
+			NonNullable<CustomOptions["customUserInfoClaims"]>
+		>[0]["user"];
+		type IdTokenUser = Parameters<
+			NonNullable<CustomOptions["customIdTokenClaims"]>
+		>[0]["user"];
+		type AccessTokenUser = Parameters<
+			NonNullable<CustomOptions["customAccessTokenClaims"]>
+		>[0]["user"];
+
+		expectTypeOf<UserInfoUser["phoneNumber"]>().toEqualTypeOf<string>();
+		expectTypeOf<UserInfoUser["nickname"]>().toEqualTypeOf<
+			string | null | undefined
+		>();
+		expectTypeOf<IdTokenUser["phoneNumber"]>().toEqualTypeOf<string>();
+		expectTypeOf<IdTokenUser["nickname"]>().toEqualTypeOf<
+			string | null | undefined
+		>();
+		expectTypeOf<AccessTokenUser>().toEqualTypeOf<
+			UserInfoUser | null | undefined
+		>();
+
+		// Default OAuthOptions preserves the wide Record<string, unknown> user type.
+		expectTypeOf<
+			Parameters<NonNullable<OAuthOptions["customUserInfoClaims"]>>[0]["user"]
+		>().toEqualTypeOf<User & Record<string, unknown>>();
+
+		// Inferred via the optional authOptions argument (matches customSession).
+		const _createAuth = () =>
+			betterAuth({
+				...authOptions,
+				plugins: [
+					oauthProvider(
+						{
+							loginPage: "/sign-in",
+							consentPage: "/consent",
+							customUserInfoClaims: ({ user }) => {
+								expectTypeOf(user.phoneNumber).toEqualTypeOf<string>();
+								expectTypeOf(user.nickname).toEqualTypeOf<
+									string | null | undefined
+								>();
+								return {
+									phoneNumber: user.phoneNumber,
+									nickname: user.nickname,
+								};
+							},
+							customIdTokenClaims: ({ user }) => {
+								expectTypeOf(user.phoneNumber).toEqualTypeOf<string>();
+								expectTypeOf(user.nickname).toEqualTypeOf<
+									string | null | undefined
+								>();
+								return {
+									phoneNumber: user.phoneNumber,
+								};
+							},
+							customAccessTokenClaims: ({ user }) => {
+								expectTypeOf(user?.phoneNumber).toEqualTypeOf<
+									string | undefined
+								>();
+								expectTypeOf(user?.nickname).toEqualTypeOf<
+									string | null | undefined
+								>();
+								return {
+									phoneNumber: user?.phoneNumber,
+								};
+							},
+						},
+						authOptions,
+					),
+				],
+			});
+
+		// Inferred via explicit auth options type argument.
+		const _createAuthWithGeneric = () =>
+			betterAuth({
+				...authOptions,
+				plugins: [
+					oauthProvider<typeof authOptions>({
+						loginPage: "/sign-in",
+						consentPage: "/consent",
+						customUserInfoClaims: ({ user }) => {
+							expectTypeOf(user.phoneNumber).toEqualTypeOf<string>();
+							return { phoneNumber: user.phoneNumber };
+						},
+						customIdTokenClaims: ({ user }) => {
+							expectTypeOf(user.phoneNumber).toEqualTypeOf<string>();
+							return { phoneNumber: user.phoneNumber };
+						},
+						customAccessTokenClaims: ({ user }) => {
+							expectTypeOf(user?.phoneNumber).toEqualTypeOf<
+								string | undefined
+							>();
+							return { phoneNumber: user?.phoneNumber };
+						},
+					}),
+				],
+			});
+
+		expectTypeOf(_createAuth).toBeFunction();
+		expectTypeOf(_createAuthWithGeneric).toBeFunction();
 	});
 });
