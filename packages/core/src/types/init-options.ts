@@ -1374,6 +1374,10 @@ export type BetterAuthOptions = {
 					| StoreIdentifierOption
 					| {
 							default: StoreIdentifierOption;
+							/**
+							 * Strategies per identifier prefix. When several prefixes
+							 * match, the longest one applies.
+							 */
 							overrides?: Record<string, StoreIdentifierOption>;
 					  };
 				/**

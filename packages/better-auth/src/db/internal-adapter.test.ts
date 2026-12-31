@@ -659,6 +659,117 @@ describe("internal adapter test", async () => {
 			expect(plainVerification!.identifier).toBe("magic-link:token-xyz");
 		});
 
+		it.each([
+			["broad prefix first", ["email", "email_verification"]],
+			["specific prefix first", ["email_verification", "email"]],
+		])(
+			"applies the longest matching override with the %s",
+			async (_label, order) => {
+				const strategies: Record<string, "plain" | "hashed"> = {
+					email: "plain",
+					email_verification: "hashed",
+				};
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: {
+						storeIdentifier: {
+							default: "hashed" as const,
+							overrides: Object.fromEntries(
+								order.map((prefix) => [prefix, strategies[prefix]!]),
+							),
+						},
+					},
+				} satisfies BetterAuthOptions;
+
+				await (await getMigrations(opts)).runMigrations();
+				const { internalAdapter } = await init(opts);
+				const store = (identifier: string) =>
+					internalAdapter.createVerificationValue({
+						identifier,
+						value: "value",
+						expiresAt: new Date(Date.now() + 60000),
+					});
+
+				const specific = await store("email_verification-user@example.com");
+				expect(specific!.identifier).not.toContain("user@example.com");
+				const broad = await store("email-otp-user@example.com");
+				expect(broad!.identifier).toBe("email-otp-user@example.com");
+				const found = await internalAdapter.findVerificationValue(
+					"email_verification-user@example.com",
+				);
+				expect(found?.id).toBe(specific!.id);
+			},
+		);
+
+		describe("records stored before the identifier was hashed", () => {
+			const identifier = "sign-in-otp-user@example.com";
+			const setup = async (secondary: boolean) => {
+				const shared = {
+					database: new DatabaseSync(":memory:"),
+					...(secondary
+						? { secondaryStorage: createStringSecondaryStorage(new Map()) }
+						: {}),
+				};
+				const before = {
+					...shared,
+					verification: { storeIdentifier: "plain" as const },
+				} satisfies BetterAuthOptions;
+				const after = {
+					...shared,
+					verification: { storeIdentifier: "hashed" as const },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(before)).runMigrations();
+				const issue = async (opts: BetterAuthOptions, value: string) =>
+					(await init(opts)).internalAdapter.createVerificationValue({
+						identifier,
+						value,
+						createdAt: new Date(
+							value === "old" ? Date.now() - 1000 : Date.now(),
+						),
+						expiresAt: new Date(Date.now() + 60000),
+					});
+				await issue(before, "old");
+				const { internalAdapter } = await init(after);
+				expect(
+					(await internalAdapter.findVerificationValue(identifier))?.value,
+				).toBe("old");
+				await issue(after, "new");
+				return internalAdapter;
+			};
+
+			it.each([
+				["the database", false],
+				["secondary storage", true],
+			])(
+				"are removed from %s when a newer one is consumed",
+				async (_label, secondary) => {
+					const internalAdapter = await setup(secondary);
+					const consumed =
+						await internalAdapter.consumeVerificationValue(identifier);
+
+					expect(consumed?.value).toBe("new");
+					expect(
+						await internalAdapter.consumeVerificationValue(identifier),
+					).toBeNull();
+				},
+			);
+
+			it.each([
+				["the database", false],
+				["secondary storage", true],
+			])(
+				"are removed from %s when the identifier is deleted",
+				async (_label, secondary) => {
+					const internalAdapter = await setup(secondary);
+					await internalAdapter.deleteVerificationByIdentifier(identifier);
+
+					expect(
+						await internalAdapter.findVerificationValue(identifier),
+					).toBeNull();
+				},
+			);
+		});
+
 		it("should fallback to plain lookup for old tokens", async () => {
 			const database = new DatabaseSync(":memory:");
 

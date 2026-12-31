@@ -1514,16 +1514,25 @@ export const createInternalAdapter = (
 				storageOption,
 			);
 
-			if (secondaryStorage) {
-				await secondaryStorage.delete(`verification:${storedIdentifier}`);
-			}
+			// `findVerificationValue` falls back to the plain identifier, so a
+			// record stored before hashing was turned on has to go as well.
+			const storedIdentifiers =
+				storageOption && storageOption !== "plain"
+					? [storedIdentifier, identifier]
+					: [storedIdentifier];
 
-			if (!secondaryStorage || options.verification?.storeInDatabase) {
-				await deleteWithHooks(
-					[{ field: "identifier", value: storedIdentifier }],
-					"verification",
-					undefined,
-				);
+			for (const stored of storedIdentifiers) {
+				if (secondaryStorage) {
+					await secondaryStorage.delete(`verification:${stored}`);
+				}
+
+				if (!secondaryStorage || options.verification?.storeInDatabase) {
+					await deleteWithHooks(
+						[{ field: "identifier", value: stored }],
+						"verification",
+						undefined,
+					);
+				}
 			}
 		},
 		/**
@@ -1629,7 +1638,13 @@ export const createInternalAdapter = (
 									await txAdapter.deleteMany({
 										model: "verification",
 										where: [
-											...where,
+											// Includes records stored under the plain identifier
+											// before hashing was turned on.
+											{
+												field: "identifier",
+												operator: "in",
+												value: identifiersToTry,
+											},
 											{ field: "id", operator: "ne", value: latest.id },
 											// A row created after this read is not stale.
 											{
