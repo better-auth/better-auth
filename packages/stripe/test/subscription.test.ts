@@ -2336,6 +2336,109 @@ describe("stripe subscription", () => {
 			const callArgs = stripeMock.checkout.sessions.create.mock.lastCall?.[0];
 			expect(callArgs?.subscription_data?.trial_period_days).toBeUndefined();
 		});
+
+		const trialStart = 1_700_000_000;
+		const trialEnd = trialStart + 7 * 24 * 60 * 60;
+		test.for([
+			{
+				name: "row already canceled",
+				row: {
+					status: "canceled",
+					trialStart: new Date(trialStart * 1000),
+					trialEnd: new Date(trialEnd * 1000),
+				},
+				stripeSubscription: { status: "canceled" },
+			},
+			{
+				name: "row still active without trial dates",
+				row: { status: "active" },
+				stripeSubscription: {
+					status: "canceled",
+					trial_start: trialStart,
+					trial_end: trialEnd,
+				},
+			},
+		])(
+			"cancel keeps the trial history of a subscription that is no longer active in Stripe ($name)",
+			async ({ row, stripeSubscription }, {
+				stripeMock,
+				memory,
+				stripeOptions,
+			}) => {
+				const { client, auth, sessionSetter } = await getTestInstance(
+					{
+						database: memory,
+						plugins: [
+							stripe({
+								...stripeOptions,
+								subscription: {
+									...stripeOptions.subscription,
+									plans: stripeOptions.subscription.plans.map((plan) => ({
+										...plan,
+										freeTrial: { days: 7 },
+									})),
+								},
+							}),
+						],
+					},
+					{
+						disableTestUser: true,
+						clientOptions: {
+							plugins: [stripeClient({ subscription: true })],
+						},
+					},
+				);
+				const ctx = await auth.$context;
+
+				const userRes = await client.signUp.email(
+					{ ...testUser, email: "trial-ended-cancel@email.com" },
+					{ throw: true },
+				);
+				const headers = new Headers();
+				await client.signIn.email(
+					{ ...testUser, email: "trial-ended-cancel@email.com" },
+					{ throw: true, onSuccess: sessionSetter(headers) },
+				);
+
+				await ctx.adapter.create({
+					model: "subscription",
+					data: {
+						plan: "starter",
+						referenceId: userRes.user.id,
+						stripeCustomerId: "cus_mock123",
+						stripeSubscriptionId: "sub_trial_ended",
+						...row,
+					},
+				});
+				stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+					id: "sub_trial_ended",
+					...stripeSubscription,
+				});
+
+				const cancelRes = await client.subscription.cancel({
+					subscriptionId: "sub_trial_ended",
+					returnUrl: "/",
+					fetchOptions: { headers },
+				});
+				expect(cancelRes.error?.code).toBe("SUBSCRIPTION_NOT_FOUND");
+
+				const storedSub = await ctx.adapter.findOne<Subscription>({
+					model: "subscription",
+					where: [{ field: "stripeSubscriptionId", value: "sub_trial_ended" }],
+				});
+				expect(storedSub?.status).toBe("canceled");
+				expect(storedSub?.trialStart).toEqual(new Date(trialStart * 1000));
+
+				stripeMock.checkout.sessions.create.mockClear();
+				const upgradeRes = await client.subscription.upgrade({
+					plan: "premium",
+					fetchOptions: { headers },
+				});
+				expect(upgradeRes.data?.url).toBeDefined();
+				const callArgs = stripeMock.checkout.sessions.create.mock.lastCall?.[0];
+				expect(callArgs?.subscription_data?.trial_period_days).toBeUndefined();
+			},
+		);
 	});
 
 	describe("restore subscription", () => {
@@ -2563,6 +2666,11 @@ describe("stripe subscription", () => {
 				},
 			});
 
+			stripeMock.subscriptionSchedules.retrieve.mockResolvedValueOnce({
+				id: "sub_schedule_pending",
+				status: "active",
+				metadata: { source: "@better-auth/stripe" },
+			});
 			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
 				id: "sub_restore_schedule",
 				status: "active",
@@ -2588,6 +2696,73 @@ describe("stripe subscription", () => {
 				where: [{ field: "referenceId", value: userRes.user.id }],
 			});
 			expect(updatedSub?.stripeScheduleId).toBeNull();
+		});
+
+		test("should not release a subscription schedule the plugin did not create", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			vi.clearAllMocks();
+
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{
+					database: memory,
+					plugins: [stripe(stripeOptions)],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [stripeClient({ subscription: true })],
+					},
+				},
+			);
+			const ctx = await auth.$context;
+
+			const userRes = await client.signUp.email(
+				{
+					email: "restore-external-schedule@test.com",
+					password: "password",
+					name: "Test",
+				},
+				{ throw: true },
+			);
+
+			const headers = new Headers();
+			await client.signIn.email(
+				{ email: "restore-external-schedule@test.com", password: "password" },
+				{ throw: true, onSuccess: sessionSetter(headers) },
+			);
+
+			await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userRes.user.id,
+					stripeCustomerId: "cus_restore_external",
+					stripeSubscriptionId: "sub_restore_external",
+					status: "active",
+					plan: "premium",
+					stripeScheduleId: "sub_sched_external",
+				},
+			});
+
+			stripeMock.subscriptionSchedules.retrieve.mockResolvedValueOnce({
+				id: "sub_sched_external",
+				status: "active",
+				metadata: {},
+			});
+
+			const restoreRes = await client.subscription.restore({
+				fetchOptions: { headers },
+			});
+
+			expect(restoreRes.error?.code).toBe("SUBSCRIPTION_NOT_PENDING_CHANGE");
+			expect(stripeMock.subscriptionSchedules.release).not.toHaveBeenCalled();
+			const storedSub = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "referenceId", value: userRes.user.id }],
+			});
+			expect(storedSub?.stripeScheduleId).toBe("sub_sched_external");
 		});
 
 		test("should reject restore when no pending cancel and no pending schedule", async ({
