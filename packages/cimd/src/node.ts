@@ -2,6 +2,7 @@ import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { nextTick } from "node:process";
 import { Readable } from "node:stream";
 import {
 	classifyHost,
@@ -194,15 +195,22 @@ export const fetchClientMetadataResource: ClientMetadataResourceFetch = async (
 				 * so the full list goes back to let Node fall back when the first
 				 * family is unreachable, without a second DNS query. The legacy form
 				 * returns only the first validated address.
+				 * Like `dns.lookup`, it answers on a later tick, so a connect that fails
+				 * at once reaches the request's error listener.
 				 *
 				 * @see https://nodejs.org/api/net.html#socketconnectoptions-connectlistener
 				 * @see https://nodejs.org/api/dns.html#dnslookuphostname-options-callback
 				 */
 				lookup: (_hostname, options, callback) => {
 					if (options.all) {
-						callback(null, addresses);
+						nextTick(callback, null, addresses);
 					} else {
-						callback(null, pinnedAddress.address, pinnedAddress.family);
+						nextTick(
+							callback,
+							null,
+							pinnedAddress.address,
+							pinnedAddress.family,
+						);
 					}
 				},
 			},

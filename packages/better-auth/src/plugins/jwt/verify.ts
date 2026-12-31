@@ -3,7 +3,7 @@ import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { base64 } from "@better-auth/utils/base64";
 import type { JWTPayload } from "jose";
 import { importJWK, jwtVerify } from "jose";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import type { JwtOptions } from "./types";
 
 /**
@@ -46,7 +46,7 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		}
 
 		const publicKey = JSON.parse(key.publicKey);
-		const alg = key.alg ?? getDefaultKeyAlg(options);
+		const alg = getKeyAlg(key, options);
 		const cryptoKey = await importJWK(publicKey, alg);
 
 		const baseURLOrigin =

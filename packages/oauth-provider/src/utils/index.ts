@@ -21,7 +21,7 @@ import {
 	isExtensionTokenEndpointAuthMethod,
 } from "../extensions";
 import type { oauthProvider } from "../oauth";
-import { canonicalizeOAuthQueryParams } from "../signed-query";
+import { canonicalizeOAuthQueryParams, toBase64Url } from "../signed-query";
 import type {
 	ClientDiscovery,
 	Confirmation,
@@ -390,10 +390,16 @@ export async function verifyOAuthQueryParams(
 		canonicalizeOAuthQueryParams(queryParams).toString(),
 		secret,
 	);
+	// A standard base64 `sig` can carry `+`, which reads back as a space once
+	// something in front of the server decodes the query. Restore it, then
+	// compare both sides in base64url so either alphabet matches.
 	return (
 		sigs.length === 1 &&
 		!!sig &&
-		constantTimeEqual(sig, verifySig) &&
+		constantTimeEqual(
+			toBase64Url(sig.replace(/ /g, "+")),
+			toBase64Url(verifySig),
+		) &&
 		new Date(exp * 1000) >= new Date()
 	);
 }
@@ -414,6 +420,9 @@ export function assertNotTrustedClient(
 	}
 }
 
+// RFC 6749 A.1
+const CLIENT_ID = /^[\x20-\x7E]+$/;
+
 /**
  * Get a client by ID, checking trusted clients first, then database
  */
@@ -422,6 +431,7 @@ export async function getClient(
 	options: OAuthOptions<Scope[]>,
 	clientId: string,
 ) {
+	if (!CLIENT_ID.test(clientId)) return null;
 	const trustedClientCache = getTrustedClientCache(options);
 	const trustedClient = trustedClientCache.get(clientId);
 	if (trustedClient && !trustedClient.clientDiscoveryId) {
@@ -787,6 +797,14 @@ export async function normalizeClientAuthenticationParameters(
 }
 
 /**
+ * The `WWW-Authenticate` challenge for a failed `Basic` client authentication.
+ * RFC 7617 §2 requires the `realm` parameter, and RFC 6749 §5.2 requires the
+ * challenge on a 401 `invalid_client` for a client that authenticated through
+ * the `Authorization` header.
+ */
+export const BASIC_CHALLENGE = 'Basic realm="oauth"';
+
+/**
  * Headers for a response that carries an authentication challenge.
  * `WWW-Authenticate` is not a CORS-safelisted response header, so browsers
  * hide it from cross-origin clients, such as a browser MCP client registering
@@ -813,7 +831,7 @@ function basicToClientCredentials(authorization: string) {
 				error_description: "invalid authorization header format",
 				error: "invalid_client",
 			},
-			challengeHeaders("Basic"),
+			challengeHeaders(BASIC_CHALLENGE),
 		);
 	}
 }
@@ -873,11 +891,13 @@ function throwInvalidClient(
 		scheme?: string;
 	},
 ): never {
+	const scheme = authentication?.scheme;
 	const attemptedBasicAuthentication =
+		scheme?.toLowerCase() === "basic" ||
 		authentication?.method === "client_secret_basic";
-	const challengeScheme =
-		authentication?.scheme ??
-		(attemptedBasicAuthentication ? "Basic" : undefined);
+	const challengeScheme = attemptedBasicAuthentication
+		? BASIC_CHALLENGE
+		: scheme;
 	throw new APIError(
 		challengeScheme ? "UNAUTHORIZED" : "BAD_REQUEST",
 		{

@@ -1539,6 +1539,41 @@ export const getNormalTestSuiteTests = (
 			expect(result[0]!.id).toBe(literalRegexUser.id);
 			expect(result[0]!.name.includes(".*")).toBe(true);
 		},
+		"findMany - contains, starts_with and ends_with should match LIKE wildcards literally":
+			async () => {
+				const userTemplate = await generate("user");
+				const literal = await adapter.create<User>({
+					model: "user",
+					data: { ...userTemplate, name: "a_b%c\\d[x]" },
+					forceAllowId: true,
+				});
+				// Each decoy matches a query below only if `%`, `_`, `\` or (on MSSQL)
+				// `[` act as LIKE wildcards or escapes instead of literal characters.
+				for (const name of ["aXbYc\\dx", "aXbz", "noise c\\dx", "plain dx"]) {
+					await adapter.create<User>({
+						model: "user",
+						data: { ...(await generate("user")), name },
+						forceAllowId: true,
+					});
+				}
+
+				const queries = [
+					{ value: "_b%c", operator: "contains" },
+					{ value: "a_b", operator: "starts_with" },
+					{ value: "%c\\d[x]", operator: "ends_with" },
+					{ value: "d[x]", operator: "contains" },
+				] as const;
+				for (const { value, operator } of queries) {
+					const result = await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "name", value, operator }],
+					});
+					expect(
+						result.map((u) => u.id),
+						`${operator} "${value}"`,
+					).toEqual([literal.id]);
+				}
+			},
 		"findMany - should find many models with ends_with operator": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
 			for (const user of users) {
@@ -1680,6 +1715,69 @@ export const getNormalTestSuiteTests = (
 				expect(result3.length).toBe(1);
 				expect(result3[0]!.email).toBe("john@example.com");
 				expect(result3[0]!.name).toBe("john doe");
+			},
+		/**
+		 * Mixing default/`AND` conditions with `OR` must apply as
+		 * `(AND group) AND (OR group)`. Dropping the OR group leaks AND-only
+		 * rows; a left-to-right fold leaks OR-only rows.
+		 *
+		 * @see https://github.com/better-auth/better-auth/issues/12536
+		 */
+		"findMany - mixed AND/OR where applies as (AND group) AND (OR group)":
+			async () => {
+				const keep = "keep.png";
+				const other = "other.png";
+				const aliceKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Alice",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const bobKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Bob",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const carolKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Carol",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const aliceOther = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Alice",
+						image: other,
+					},
+					forceAllowId: true,
+				});
+
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [
+						{ field: "image", value: keep },
+						{ field: "name", value: "Alice", connector: "OR" },
+						{ field: "name", value: "Bob", connector: "OR" },
+					],
+				});
+
+				expect(sortModels(result).map((user) => user.id)).toEqual(
+					sortModels([aliceKeep, bobKeep]).map((user) => user.id),
+				);
+				expect(result.map((user) => user.id)).not.toContain(carolKeep.id);
+				expect(result.map((user) => user.id)).not.toContain(aliceOther.id);
 			},
 		"findMany - should find many models with contains operator (using symbol)":
 			async () => {
@@ -2237,6 +2335,23 @@ export const getNormalTestSuiteTests = (
 				where: [{ field: "identifier", value: verification.identifier }],
 			});
 			expect(result).toBeNull();
+		},
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/11737
+		 */
+		"delete - should not delete any rows when where is empty": async () => {
+			const users = (await insertRandom("user", 2)).map((x) => x[0]);
+			await adapter.delete({
+				model: "user",
+				where: [],
+			});
+			for (const user of users) {
+				const result = await adapter.findOne<User>({
+					model: "user",
+					where: [{ field: "id", value: user.id }],
+				});
+				expect(result).not.toBeNull();
+			}
 		},
 		"deleteMany - should delete many models": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);

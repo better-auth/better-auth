@@ -1,3 +1,4 @@
+import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { BetterAuthPlugin, Status } from "better-auth";
 import { createAuthMiddleware, isAPIError } from "better-auth/api";
@@ -487,7 +488,9 @@ function createSCIMPlugin(options: SCIMOptions) {
 			],
 		},
 		schema: {
-			...(options.managedConnections ? managedSCIMSchema : {}),
+			...((options.managedConnections
+				? managedSCIMSchema
+				: {}) as BetterAuthPluginDBSchema),
 			scimConnectionBinding: {
 				fields: {
 					connectionId: {
@@ -971,4 +974,5 @@ export type {
 } from "./managed-connections";
 export { SCIM_MANAGED_CREATION_REQUEST_ID_CONFLICT } from "./managed-connections";
 export { SCIM_REQUIRES_NATIVE_TRANSACTIONS } from "./transaction";
+export type { SCIMDiscoveryAttribute } from "./user-schemas";
 export { acquireActiveSCIMUserLink };

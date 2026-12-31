@@ -54,6 +54,7 @@
 
 export { ar } from "./ar";
 export { bn } from "./bn";
+export { ca } from "./ca";
 export { de } from "./de";
 export { en } from "./en";
 export { es } from "./es";

@@ -201,6 +201,34 @@ export const auth = betterAuth({
   or run our latest CLI version `npx auth@latest generate` to generate a new Prisma schema with the relations.
 </Callout>
 
+## Transactions
+
+[Transactions](/docs/concepts/database#transactions) are off by default. Check that your database and driver support interactive transactions, then set `transaction` to `true`:
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  database: prismaAdapter(prisma, {
+    provider: "postgresql",
+    transaction: true, // [!code highlight]
+  }),
+});
+```
+
+Cloudflare D1 doesn't support interactive transactions, so leave this off there.
+
+## String filters
+
+`contains`, `starts_with`, and `ends_with` match a substring, prefix, or suffix of the field.
+
+On PostgreSQL, MySQL, CockroachDB, and MongoDB, the value is matched as written.
+
+<Callout type="info">
+  On SQLite and SQL Server, `_` and `%` in the value still follow Prisma's SQL
+  pattern matching. A search for `a_b` can also match `axb`. On SQL Server, `[`
+  can also match a set of characters. Prefer a different filter when you need
+  an exact substring on those databases.
+</Callout>
+
 ## Additional Information
 
 * If you're looking for performance improvements or tips, take a look at our guide to <Link href="/docs/guides/optimizing-for-performance">performance optimizations</Link>.

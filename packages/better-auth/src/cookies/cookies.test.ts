@@ -2501,3 +2501,68 @@ describe("getCookieCache expiry (compact strategy)", () => {
 		expect(cache).toBeNull();
 	});
 });
+
+describe("compact cookie cache signature", () => {
+	it("should not read a cookie cache whose text differs from what was signed", async () => {
+		const secret = "better-auth.secret";
+		const { client, auth, testUser, cookieSetter } = await getTestInstance({
+			secret,
+			user: {
+				additionalFields: {
+					staffLevel: {
+						type: "number",
+						required: false,
+						input: false,
+					},
+				},
+			},
+			session: {
+				cookieCache: {
+					enabled: true,
+					strategy: "compact",
+				},
+			},
+		});
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+		const cookie = headers.get("cookie")!;
+		const signed = parseCookies(cookie).get("better-auth.session_data")!;
+		const config = {
+			secret,
+			isSecure: false,
+		};
+		const cache = await getCookieCache(headers, config);
+		expect(cache?.user).toMatchObject({
+			email: testUser.email,
+			staffLevel: null,
+		});
+
+		const text = new TextDecoder().decode(base64Url.decode(signed));
+		const edited = base64Url.encode(
+			new TextEncoder().encode(
+				text.replace('"staffLevel":null', '"staffLevel":1e999'),
+			),
+			{ padding: false },
+		);
+		const editedHeaders = new Headers({
+			cookie: cookie.replace(signed, edited),
+		});
+
+		const session = await auth.api.getSession({
+			headers: editedHeaders,
+		});
+		expect(session?.user).toMatchObject({
+			email: testUser.email,
+			staffLevel: null,
+		});
+		expect(await getCookieCache(editedHeaders, config)).toBeNull();
+	});
+});

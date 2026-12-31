@@ -4,6 +4,7 @@ import {
 	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { isDevelopment } from "@better-auth/core/env";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
@@ -295,16 +296,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				});
 			};
 
-			const dbUser =
-				await ctx.context.internalAdapter.findUserByEmail(normalizedEmail);
-			if (dbUser?.user) {
+			const handleExistingUser = async (existingUser: User) => {
 				ctx.context.logger.info(`Sign-up attempt for existing email: ${email}`);
 				if (shouldReturnGenericDuplicateResponse) {
-					/**
-					 * Hash the password to reduce timing differences
-					 * between existing and non-existing emails.
-					 */
-					await ctx.context.password.hash(password);
 					const onExistingUserSignUp =
 						ctx.context.options.emailAndPassword?.onExistingUserSignUp;
 					if (onExistingUserSignUp) {
@@ -312,7 +306,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						await queueAfterTransactionHook(
 							async () => {
 								await ctx.context.runInBackgroundOrAwait(
-									onExistingUserSignUp({ user: dbUser.user }, request),
+									onExistingUserSignUp({ user: existingUser }, request),
 								);
 							},
 							{
@@ -330,6 +324,16 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					"UNPROCESSABLE_ENTITY",
 					BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
 				);
+			};
+
+			const dbUser =
+				await ctx.context.internalAdapter.findUserByEmail(normalizedEmail);
+			if (dbUser?.user) {
+				if (shouldReturnGenericDuplicateResponse) {
+					// Equalize timing without holding a database transaction open.
+					await ctx.context.password.hash(password);
+				}
+				return handleExistingUser(dbUser.user);
 			}
 
 			/**
@@ -341,7 +345,15 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			 */
 			const hash = await ctx.context.password.hash(password);
 
+			let duplicateCreateError: unknown;
 			const result = await runWithTransaction(ctx.context.adapter, async () => {
+				// The initial lookup was before hashing; recheck now that another
+				// request may have created this email in the meantime.
+				const existing =
+					await ctx.context.internalAdapter.findUserByEmail(normalizedEmail);
+				if (existing?.user) {
+					return { kind: "existing" as const, existingUser: existing.user };
+				}
 				let createdUser: User;
 				try {
 					createdUser = await ctx.context.internalAdapter.createUser(
@@ -366,8 +378,15 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						// same opaque success as an existing email to prevent account
 						// enumeration.
 						if (e.statusCode === 403 && shouldReturnGenericDuplicateResponse) {
-							return { genericDuplicate: true as const };
+							return { kind: "generic" as const };
 						}
+						throw e;
+					}
+					// On adapters with concurrent transactions, a unique-key conflict
+					// can still occur after the second lookup. Let the transaction
+					// roll back before looking up the winning user.
+					if (isUniqueViolation(e)) {
+						duplicateCreateError = e;
 						throw e;
 					}
 					if (isDevelopment()) {
@@ -429,7 +448,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				}
 
 				if (shouldSkipAutoSignIn) {
-					return { createdUser, session: null };
+					return { kind: "created" as const, createdUser, session: null };
 				}
 
 				const session = await ctx.context.internalAdapter.createSession(
@@ -446,10 +465,31 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					);
 				}
 
-				return { createdUser, session };
+				return { kind: "created" as const, createdUser, session };
+			}).catch(async (error: unknown) => {
+				if (
+					duplicateCreateError === undefined ||
+					error !== duplicateCreateError
+				) {
+					throw error;
+				}
+				const existing =
+					await ctx.context.internalAdapter.findUserByEmail(normalizedEmail);
+				if (existing?.user) {
+					return { kind: "existing" as const, existingUser: existing.user };
+				}
+				ctx.context.logger?.error("Failed to create user", error);
+				throw APIError.from(
+					"UNPROCESSABLE_ENTITY",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+				);
 			});
 
-			if ("genericDuplicate" in result) {
+			if (result.kind === "existing") {
+				return handleExistingUser(result.existingUser);
+			}
+
+			if (result.kind === "generic") {
 				return buildGenericDuplicateResponse();
 			}
 

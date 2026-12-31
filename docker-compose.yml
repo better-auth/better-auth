@@ -148,7 +148,7 @@ services:
     # Pin off `:latest` (SQL Server 2025). 2025 images intermittently crash
     # during startup (Reason 0x00000002) before accepting connections.
     # @see https://github.com/microsoft/mssql-docker/issues/974
-    image: mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+    image: mcr.microsoft.com/mssql/server:2022-latest
     container_name: mssql
     environment:
       MSSQL_SA_PASSWORD: "Password123!"

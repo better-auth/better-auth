@@ -26,6 +26,7 @@ import type {
 	Scope,
 } from "./types";
 import {
+	BASIC_CHALLENGE,
 	challengeHeaders,
 	destructureCredentials,
 	extractClientCredentials,
@@ -623,7 +624,10 @@ async function resolveIntrospectionSub(
 	const issuerClientId = (payload.client_id ?? payload.azp) as
 		| string
 		| undefined;
-	if (!issuerClientId) return payload;
+	// A `client_credentials` token names its client as the subject. A client
+	// has no pairwise identifier, so only a user subject is re-derived. This
+	// relies on client IDs and user IDs being distinct server-generated values.
+	if (!issuerClientId || payload.sub === issuerClientId) return payload;
 	const issuingClient =
 		issuerClientId === introspectingClient.clientId
 			? introspectingClient
@@ -674,7 +678,7 @@ export async function introspectEndpoint(
 				error_description: "missing required credentials",
 				error: "invalid_client",
 			},
-			challengeHeaders("Basic"),
+			challengeHeaders(BASIC_CHALLENGE),
 		);
 	}
 

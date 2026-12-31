@@ -108,9 +108,6 @@ describe("SchemaMismatchError", () => {
 		expect(error.source).toBe("database");
 	});
 
-	/**
-	 * @see https://www.better-auth.com/docs/guides/1-7-upgrade-guide
-	 */
 	it.each(["account", "accounts", "plugin_tokens"])(
 		"does not assume the origin or index name of %s.issuer",
 		(table) => {
@@ -135,9 +132,6 @@ describe("SchemaMismatchError", () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/guide/create-a-plugin#schema
- */
 describe("shared physical tables", () => {
 	it.each([false, true])(
 		"checks shared tables regardless of model order (reversed=%s)",

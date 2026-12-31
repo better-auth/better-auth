@@ -201,6 +201,110 @@ describe("sign-up with custom fields", async () => {
 	});
 });
 
+describe("sign-up input: false field with a function defaultValue", () => {
+	const approved = {
+		type: "boolean",
+		required: false,
+		input: false,
+		defaultValue: () => false,
+	} as const;
+
+	it("should store the resolved default when the client sends the key", async () => {
+		const seen: unknown[] = [];
+		const { auth, db } = await getTestInstance(
+			{
+				user: {
+					additionalFields: {
+						approved,
+					},
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								seen.push(user.approved);
+							},
+						},
+					},
+				},
+			},
+			{
+				disableTestUser: true,
+			},
+		);
+
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "function-default@test.com",
+					password: "password",
+					name: "Function Default",
+					//@ts-expect-error
+					approved: true,
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				approved: false,
+			},
+		});
+
+		expect(seen).toEqual([false]);
+		const stored = await db.findOne<{ approved: boolean }>({
+			model: "user",
+			where: [
+				{
+					field: "email",
+					value: "function-default@test.com",
+				},
+			],
+		});
+		expect(stored?.approved).toBe(false);
+	});
+
+	it("should answer an existing email normally when the client sends the key", async () => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				user: {
+					additionalFields: {
+						approved,
+					},
+				},
+			},
+			{
+				disableTestUser: true,
+			},
+		);
+		const body = {
+			email: "function-default-existing@test.com",
+			password: "password",
+			name: "Function Default",
+		};
+		const first = await auth.api.signUpEmail({
+			body,
+		});
+
+		const second = auth.api.signUpEmail({
+			body: {
+				...body,
+				//@ts-expect-error
+				approved: true,
+			},
+		});
+		await expect(second).resolves.toMatchObject({
+			user: {
+				approved: false,
+			},
+		});
+		const { user } = await second;
+		expect(user.id).not.toBe(first.user.id);
+	});
+});
+
 /**
  * @see https://github.com/better-auth/better-auth/issues/11642
  */
@@ -1291,6 +1395,143 @@ describe("sign-up side effects run after the commit", async () => {
 });
 
 describe("sign-up transaction scope", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** @see https://github.com/better-auth/better-auth/issues/12837 */
+	it.each([true, false])(
+		"preserves duplicate sign-up behavior when another request wins during hashing (generic response: %s)",
+		async (genericResponse) => {
+			const onExistingUserSignUp = vi.fn();
+			const { auth, db } = await getTestInstance(
+				{
+					emailAndPassword: {
+						enabled: true,
+						requireEmailVerification: genericResponse,
+						onExistingUserSignUp,
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const originalHash = ctx.password.hash;
+			let notifyHashStarted!: () => void;
+			let releaseHash!: () => void;
+			const hashStarted = new Promise<void>((resolve) => {
+				notifyHashStarted = resolve;
+			});
+			const hashGate = new Promise<void>((resolve) => {
+				releaseHash = resolve;
+			});
+			vi.spyOn(ctx.password, "hash").mockImplementationOnce(async (...args) => {
+				notifyHashStarted();
+				await hashGate;
+				return originalHash(...args);
+			});
+			const body = {
+				email: "concurrent-sign-up@test.com",
+				password: "password123",
+				name: "Concurrent sign-up",
+			};
+			const pending = auth.api.signUpEmail({ body });
+			try {
+				await hashStarted;
+				await auth.api.signUpEmail({ body });
+			} finally {
+				releaseHash();
+			}
+
+			if (genericResponse) {
+				await expect(pending).resolves.toMatchObject({
+					token: null,
+					user: { email: body.email },
+				});
+				expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
+			} else {
+				await expect(pending).rejects.toMatchObject({
+					statusCode: 422,
+					body: {
+						code: BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL.code,
+					},
+				});
+			}
+			expect(await db.findMany({ model: "user" })).toHaveLength(1);
+			expect(await db.findMany({ model: "account" })).toHaveLength(1);
+		},
+	);
+
+	/** @see https://github.com/better-auth/better-auth/issues/12837 */
+	it.each([true, false])(
+		"handles an email unique constraint race after both lookups miss (generic response: %s)",
+		async (genericResponse) => {
+			const { auth, db } = await getTestInstance(
+				{
+					emailAndPassword: {
+						enabled: true,
+						requireEmailVerification: genericResponse,
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const body = {
+				email: "unique-sign-up@test.com",
+				password: "password123",
+				name: "Unique sign-up",
+			};
+			await auth.api.signUpEmail({ body });
+			const ctx = await auth.$context;
+			vi.spyOn(ctx.internalAdapter, "findUserByEmail")
+				.mockResolvedValueOnce(null)
+				.mockResolvedValueOnce(null);
+			const pending = auth.api.signUpEmail({ body });
+			if (genericResponse) {
+				await expect(pending).resolves.toMatchObject({
+					token: null,
+					user: { email: body.email },
+				});
+			} else {
+				await expect(pending).rejects.toMatchObject({
+					statusCode: 422,
+					body: {
+						code: BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL.code,
+					},
+				});
+			}
+			expect(await db.findMany({ model: "user" })).toHaveLength(1);
+			expect(await db.findMany({ model: "account" })).toHaveLength(1);
+		},
+	);
+
+	it.each([
+		Object.assign(new Error("Other unique field"), { code: "P2002" }),
+		new Error("Adapter unavailable"),
+	])("does not hide an unrelated create-user error (%s)", async (error) => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		vi.spyOn(ctx.internalAdapter, "createUser").mockRejectedValueOnce(error);
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "unrelated-error@test.com",
+					password: "password123",
+					name: "Unrelated error",
+				},
+			}),
+		).rejects.toMatchObject({
+			statusCode: 422,
+			body: { code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code },
+		});
+	});
+
 	it("does not hold the database transaction open across password hashing or session cookie signing", async () => {
 		const { auth } = await getTestInstance(
 			{

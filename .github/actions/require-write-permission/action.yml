@@ -1,0 +1,41 @@
+name: Require write permission
+description: Fails unless every listed user has write or admin permission on this repository.
+
+inputs:
+  users:
+    description: GitHub logins to check, separated by whitespace.
+    required: true
+  token:
+    description: Token that can read collaborator permissions.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        USERS: ${{ inputs.users }}
+      run: |
+        read -r -a logins <<< "$(awk '{ for (i = 1; i <= NF; i++) if (!seen[$i]++) printf "%s ", $i }' <<< "$USERS")"
+        # A blank expression must not pass as "nobody to check".
+        if [ "${#logins[@]}" -eq 0 ]; then
+          echo "::error::No user to check"
+          exit 1
+        fi
+        for user in "${logins[@]}"; do
+          # The login goes into an API path, so it must not carry '/', '?' or '%'.
+          if [[ ! "$user" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$ ]]; then
+            echo "::error::${user} is not a valid GitHub login"
+            exit 1
+          fi
+          if ! permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${user}/permission" --jq .permission); then
+            echo "::error::Could not read the permission of ${user}"
+            exit 1
+          fi
+          case "$permission" in
+            admin|write) ;;
+            *) echo "::error::${user} has ${permission} permission, write is required"; exit 1 ;;
+          esac
+        done

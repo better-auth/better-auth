@@ -798,3 +798,28 @@ describe("CIMD - origin binding of metadata URIs", async () => {
 		expect(storedClient).toBeNull();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13309
+ */
+it("initializes a second instance built from the same plugin objects", async () => {
+	const plugins = [
+		jwt(),
+		oauthProvider({
+			loginPage: "/login",
+			consentPage: "/consent",
+			scopes: ["openid"],
+		}),
+		cimd({
+			fetchClientMetadataResource: async () => Response.json({}),
+		}),
+	];
+	await getTestInstance({ plugins });
+	const { auth } = await getTestInstance({ plugins });
+
+	const provider = (await auth.$context).getPlugin("oauth-provider");
+	const discoveryIds = (provider?.options.extensions ?? []).flatMap(
+		(extension) => [extension.clientDiscovery ?? []].flat().map(({ id }) => id),
+	);
+	expect(discoveryIds).toEqual(["cimd"]);
+});
