@@ -660,14 +660,14 @@ describe("internal adapter test", async () => {
 		});
 
 		it.each([
-			["broad prefix first", ["email", "email-verification"]],
-			["specific prefix first", ["email-verification", "email"]],
+			["broad prefix first", ["email", "email_verification"]],
+			["specific prefix first", ["email_verification", "email"]],
 		])(
 			"applies the longest matching override with the %s",
 			async (_label, order) => {
 				const strategies: Record<string, "plain" | "hashed"> = {
 					email: "plain",
-					"email-verification": "hashed",
+					email_verification: "hashed",
 				};
 				const opts = {
 					database: new DatabaseSync(":memory:"),
@@ -690,12 +690,12 @@ describe("internal adapter test", async () => {
 						expiresAt: new Date(Date.now() + 60000),
 					});
 
-				const specific = await store("email-verification-user@example.com");
+				const specific = await store("email_verification-user@example.com");
 				expect(specific!.identifier).not.toContain("user@example.com");
 				const broad = await store("email-otp-user@example.com");
 				expect(broad!.identifier).toBe("email-otp-user@example.com");
 				const found = await internalAdapter.findVerificationValue(
-					"email-verification-user@example.com",
+					"email_verification-user@example.com",
 				);
 				expect(found?.id).toBe(specific!.id);
 			},
