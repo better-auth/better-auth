@@ -50,6 +50,7 @@ export const railway = (options: RailwayOptions) => {
 				state,
 				codeVerifier,
 				redirectURI,
+				prompt: options.prompt,
 				additionalParams,
 			});
 		},
