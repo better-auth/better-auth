@@ -3,7 +3,7 @@ import type { BetterAuthOptions } from "../types";
 import { getOpenTelemetryAPI } from "./api";
 import { ATTR_HTTP_RESPONSE_STATUS_CODE } from "./attributes";
 import type { ActiveSpan } from "./noop";
-import { noopWithSpan } from "./noop";
+import { noopActiveSpan, noopWithSpan } from "./noop";
 
 const INSTRUMENTATION_SCOPE = "better-auth";
 const INSTRUMENTATION_VERSION = import.meta.env?.BETTER_AUTH_VERSION ?? "1.0.0";
@@ -27,7 +27,18 @@ function isRedirectError(err: unknown): boolean {
 	return false;
 }
 
-function endSpanWithError(span: Span, err: unknown) {
+const recordedErrorSpans = new WeakSet<ActiveSpan>();
+
+/**
+ * Records an error (or 3xx redirect status) on an active span without ending
+ * it. Repeated calls for the same span are ignored so errors caught by a
+ * router and errors rethrown out of `withSpan` are never double-recorded.
+ */
+export function recordSpanError(span: ActiveSpan, err: unknown): void {
+	if (span === noopActiveSpan || recordedErrorSpans.has(span)) {
+		return;
+	}
+	recordedErrorSpans.add(span);
 	const { SpanStatusCode } = getOpenTelemetryAPI();
 	if (isRedirectError(err)) {
 		span.setAttribute(
@@ -42,6 +53,10 @@ function endSpanWithError(span: Span, err: unknown) {
 			message: String((err as Error)?.message ?? err),
 		});
 	}
+}
+
+function endSpanWithError(span: Span, err: unknown) {
+	recordSpanError(span, err);
 	span.end();
 }
 

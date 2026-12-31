@@ -10,11 +10,14 @@
  * Public surface must stay identical to `./index` (enforced by `pure.test.ts`).
  */
 import type { BetterAuthOptions } from "../types";
-import { noopWithSpan as withSpan } from "./noop";
+import {
+	noopRecordSpanError as recordSpanError,
+	noopWithSpan as withSpan,
+} from "./noop";
 
 export * from "./attributes";
 export type { ActiveSpan } from "./noop";
-export { withSpan };
+export { recordSpanError, withSpan };
 
 /**
  * Selects the span runner for an auth instance.

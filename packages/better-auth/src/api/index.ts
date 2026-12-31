@@ -60,7 +60,11 @@ import {
 	verifyEmail,
 	verifyPassword,
 } from "./routes";
-import { setActiveHttpSpan, updateActiveHttpRequest } from "./state/http-span";
+import {
+	setActiveHttpSpan,
+	setRouterDispatchActive,
+	updateActiveHttpRequest,
+} from "./state/http-span";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
 function isRoutable(endpoint: Endpoint) {
@@ -319,20 +323,64 @@ export function getEndpoints<Option extends BetterAuthOptions>(
 		middlewares,
 	};
 }
+function extractRoutePath(rawUrl: string, basePath: string): string | null {
+	let pathname: string;
+	try {
+		pathname = new URL(rawUrl).pathname;
+	} catch {
+		return null;
+	}
+	const normalizedBasePath =
+		basePath && basePath !== "/" ? basePath.replace(/\/+$/, "") : "";
+	let path: string;
+	if (normalizedBasePath) {
+		if (!pathname.startsWith(`${normalizedBasePath}/`)) {
+			return null;
+		}
+		path = pathname.slice(normalizedBasePath.length);
+	} else {
+		path = pathname;
+	}
+	if (path.length === 0 || /\/{2,}/.test(path)) {
+		return null;
+	}
+	return path;
+}
+
+function splitRouteSegments(path: string): string[] {
+	return path === "/" ? [] : path.slice(1).split("/");
+}
+
+function matchSingleSegment(
+	patternPart: string,
+	pathPart: string,
+): "literal" | "dynamic" | null {
+	if (patternPart === pathPart) return "literal";
+	if (patternPart.startsWith(":") || patternPart === "*") {
+		return pathPart.length > 0 ? "dynamic" : null;
+	}
+	return null;
+}
+
 function matchEndpointRoute(
 	endpoints: Record<string, Endpoint>,
 	method: string,
-	normalizedPath: string,
+	routePath: string | null,
 	skipTrailingSlashes: boolean,
 ): { route: string; operationId: string } | null {
-	const candidatePath =
-		skipTrailingSlashes &&
-		normalizedPath.length > 1 &&
-		normalizedPath.endsWith("/")
-			? normalizedPath.slice(0, -1)
-			: normalizedPath;
+	if (!routePath) return null;
+	const cleanPath =
+		routePath.length > 1 && routePath.endsWith("/")
+			? routePath.slice(0, -1)
+			: routePath;
+	const pathParts = splitRouteSegments(cleanPath);
 	const upperMethod = method.toUpperCase();
-	let parameterizedMatch: { route: string; operationId: string } | null = null;
+	let bestMatch: {
+		route: string;
+		operationId: string;
+		tier: number;
+		literals: number;
+	} | null = null;
 
 	for (const [key, endpoint] of Object.entries(endpoints)) {
 		if (!isRoutable(endpoint)) continue;
@@ -346,33 +394,94 @@ function matchEndpointRoute(
 			);
 			if (!matchesMethod) continue;
 		}
-		if (endpoint.path === candidatePath) {
+		if (
+			!skipTrailingSlashes &&
+			routePath.endsWith("/") !== endpoint.path.endsWith("/")
+		) {
+			continue;
+		}
+		const cleanPattern =
+			endpoint.path.length > 1 && endpoint.path.endsWith("/")
+				? endpoint.path.slice(0, -1)
+				: endpoint.path;
+		if (
+			cleanPattern === cleanPath &&
+			!cleanPattern.includes(":") &&
+			!cleanPattern.includes("*")
+		) {
 			return {
 				route: endpoint.path,
 				operationId: getOperationId(endpoint, key),
 			};
 		}
-		if (
-			!parameterizedMatch &&
-			(endpoint.path.includes(":") || endpoint.path.includes("*"))
-		) {
-			const patternParts = endpoint.path.split("/");
-			const pathParts = candidatePath.split("/");
-			if (patternParts.length === pathParts.length) {
-				const matches = patternParts.every(
-					(part, idx) =>
-						part.startsWith(":") || part === "*" || part === pathParts[idx],
-				);
-				if (matches) {
-					parameterizedMatch = {
-						route: endpoint.path,
-						operationId: getOperationId(endpoint, key),
-					};
+		if (!cleanPattern.includes(":") && !cleanPattern.includes("*")) {
+			continue;
+		}
+		const patternParts = splitRouteSegments(cleanPattern);
+		const catchAllIndex = patternParts.findIndex(
+			(part) => part === "**" || part.startsWith("**"),
+		);
+		let tier = 0;
+		let literals = 0;
+		if (catchAllIndex !== -1) {
+			const prefix = patternParts.slice(0, catchAllIndex);
+			const suffix = patternParts.slice(catchAllIndex + 1);
+			if (pathParts.length < prefix.length + suffix.length) continue;
+			let matched = true;
+			for (let i = 0; i < prefix.length; i++) {
+				const kind = matchSingleSegment(prefix[i]!, pathParts[i]!);
+				if (!kind) {
+					matched = false;
+					break;
 				}
+				if (kind === "literal") literals++;
 			}
+			if (!matched) continue;
+			const suffixOffset = pathParts.length - suffix.length;
+			for (let i = 0; i < suffix.length; i++) {
+				const kind = matchSingleSegment(
+					suffix[i]!,
+					pathParts[suffixOffset + i]!,
+				);
+				if (!kind) {
+					matched = false;
+					break;
+				}
+				if (kind === "literal") literals++;
+			}
+			if (!matched) continue;
+			tier = 1;
+		} else if (patternParts.length === pathParts.length) {
+			let matched = true;
+			for (let i = 0; i < patternParts.length; i++) {
+				const kind = matchSingleSegment(patternParts[i]!, pathParts[i]!);
+				if (!kind) {
+					matched = false;
+					break;
+				}
+				if (kind === "literal") literals++;
+			}
+			if (!matched) continue;
+			tier = 2;
+		} else {
+			continue;
+		}
+		if (
+			!bestMatch ||
+			tier > bestMatch.tier ||
+			(tier === bestMatch.tier && literals > bestMatch.literals)
+		) {
+			bestMatch = {
+				route: endpoint.path,
+				operationId: getOperationId(endpoint, key),
+				tier,
+				literals,
+			};
 		}
 	}
-	return parameterizedMatch;
+	return bestMatch
+		? { route: bestMatch.route, operationId: bestMatch.operationId }
+		: null;
 }
 
 export const router = <Option extends BetterAuthOptions>(
@@ -384,7 +493,24 @@ export const router = <Option extends BetterAuthOptions>(
 	const basePath = new URL(ctx.baseURL).pathname;
 	const skipTrailingSlashes = options.advanced?.skipTrailingSlashes ?? false;
 
-	const createdRouter = createRouter(api, {
+	const routerEndpoints: Record<string, Endpoint> = {};
+	for (const [key, endpoint] of Object.entries(
+		api as Record<string, Endpoint>,
+	)) {
+		const wrapped = (async (context: Parameters<Endpoint>[0]) => {
+			await setRouterDispatchActive(true);
+			try {
+				return await endpoint(context);
+			} finally {
+				await setRouterDispatchActive(false);
+			}
+		}) as Endpoint;
+		wrapped.path = endpoint.path;
+		wrapped.options = endpoint.options;
+		routerEndpoints[key] = wrapped;
+	}
+
+	const createdRouter = createRouter(routerEndpoints, {
 		routerContext: ctx,
 		openapi: {
 			disabled: true,
@@ -516,12 +642,12 @@ export const router = <Option extends BetterAuthOptions>(
 	});
 
 	const handler = async (req: Request): Promise<Response> => {
-		const normalizedPath = normalizePathname(req.url, basePath);
+		const routePath = extractRoutePath(req.url, basePath);
 		const method = req.method.toUpperCase();
 		const matched = matchEndpointRoute(
 			api as Record<string, Endpoint>,
 			method,
-			normalizedPath,
+			routePath,
 			skipTrailingSlashes,
 		);
 		const spanName = matched ? `${method} ${matched.route}` : method;
@@ -553,6 +679,7 @@ export const router = <Option extends BetterAuthOptions>(
 
 	return {
 		...createdRouter,
+		endpoints: api,
 		handler,
 	};
 };

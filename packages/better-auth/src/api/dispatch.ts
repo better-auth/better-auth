@@ -9,6 +9,7 @@ import {
 	ATTR_HTTP_ROUTE,
 	ATTR_OPERATION_ID,
 	createWithSpan,
+	recordSpanError,
 } from "@better-auth/core/instrumentation";
 import type { Endpoint, EndpointContext, InputContext } from "better-call";
 import { kAPIErrorHeaderSymbol, toResponse } from "better-call";
@@ -504,7 +505,12 @@ export async function dispatchAuthEndpoint(
 		activeHttpSpan.updateName(`${methodName} ${route}`);
 		activeHttpSpan.setAttribute(ATTR_HTTP_ROUTE, route);
 		activeHttpSpan.setAttribute(ATTR_OPERATION_ID, operationId);
-		return execute();
+		try {
+			return await execute();
+		} catch (err) {
+			recordSpanError(activeHttpSpan, err);
+			throw err;
+		}
 	}
 
 	return withSpan(

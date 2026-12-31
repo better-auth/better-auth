@@ -1,7 +1,9 @@
-import type { Span, Tracer } from "@opentelemetry/api";
+import type { Exception, Span, SpanStatus, Tracer } from "@opentelemetry/api";
 
 export interface ActiveSpan {
 	setAttribute(key: string, value: string | number | boolean): void;
+	setStatus(status: SpanStatus): void;
+	recordException(exception: Exception): void;
 	updateName(name: string): void;
 }
 
@@ -78,7 +80,9 @@ function createNoopOpenTelemetryAPI(): OpenTelemetryAPI {
 export const noopOpenTelemetryAPI: OpenTelemetryAPI =
 	createNoopOpenTelemetryAPI();
 
-const noopActiveSpan: ActiveSpan = createNoopSpan();
+export const noopActiveSpan: ActiveSpan = createNoopSpan();
+
+export function noopRecordSpanError(_span: ActiveSpan, _err: unknown): void {}
 
 /**
  * Executes a function without creating an OpenTelemetry span.

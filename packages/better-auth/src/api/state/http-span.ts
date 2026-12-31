@@ -4,11 +4,13 @@ import type { ActiveSpan } from "@better-auth/core/instrumentation";
 interface HttpSpanState {
 	span: ActiveSpan | null;
 	request: Request | null;
+	readyToClaim: boolean;
 }
 
 const { get } = defineRequestState<HttpSpanState>(() => ({
 	span: null,
 	request: null,
+	readyToClaim: false,
 }));
 
 /**
@@ -23,6 +25,7 @@ export async function setActiveHttpSpan(
 	const state = await get();
 	state.span = span;
 	state.request = request;
+	state.readyToClaim = false;
 }
 
 /**
@@ -38,6 +41,20 @@ export async function updateActiveHttpRequest(request: Request) {
 }
 
 /**
+ * Arms or disarms top-level HTTP span claiming around the router's direct
+ * endpoint invocation so earlier `onRequest` / middleware calls to `auth.api.*`
+ * cannot consume or mislabel the root request span.
+ *
+ * @internal
+ */
+export async function setRouterDispatchActive(active: boolean) {
+	const state = await get().catch(() => null);
+	if (state) {
+		state.readyToClaim = active && state.span !== null;
+	}
+}
+
+/**
  * Claims the root HTTP span for the top-level router dispatch matching
  * `request`, clearing it so any nested `auth.api.*` calls create child spans.
  *
@@ -48,11 +65,17 @@ export async function claimActiveHttpSpan(
 ): Promise<ActiveSpan | null> {
 	if (!request) return null;
 	const state = await get().catch(() => null);
-	if (!state || !state.span || state.request !== request) {
+	if (
+		!state ||
+		!state.readyToClaim ||
+		!state.span ||
+		state.request !== request
+	) {
 		return null;
 	}
 	const span = state.span;
 	state.span = null;
 	state.request = null;
+	state.readyToClaim = false;
 	return span;
 }
