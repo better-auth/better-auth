@@ -1,4 +1,4 @@
-import type { BetterAuthOptions } from "@better-auth/core";
+import type { BetterAuthOptions, BunSqlClient } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { Dialect } from "kysely";
 import {
@@ -10,10 +10,33 @@ import {
 } from "kysely";
 import type { DatabaseIndexIntrospector, KyselyDatabaseType } from "./types";
 
+function isBunSqlClient(db: BetterAuthOptions["database"]): db is BunSqlClient {
+	return (
+		typeof db === "function" &&
+		"reserve" in db &&
+		"unsafe" in db &&
+		typeof db.reserve === "function" &&
+		typeof db.unsafe === "function"
+	);
+}
+
 export function getKyselyDatabaseType(
 	db: BetterAuthOptions["database"],
 ): KyselyDatabaseType | null {
 	if (!db) {
+		return null;
+	}
+	if (isBunSqlClient(db)) {
+		const adapter = db.options?.adapter ?? "postgres";
+		if (adapter === "postgres") {
+			return "postgres";
+		}
+		if (adapter === "mysql" || adapter === "mariadb") {
+			return "mysql";
+		}
+		if (adapter === "sqlite") {
+			return "sqlite";
+		}
 		return null;
 	}
 	if ("dialect" in db) {
@@ -135,7 +158,13 @@ export const createKyselyAdapter = async (config: BetterAuthOptions) => {
 		transaction = true;
 	}
 
-	if ("connect" in db) {
+	if (isBunSqlClient(db)) {
+		const { BunSqlDialect } = await import("./bun-sql-dialect");
+		dialect = new BunSqlDialect({
+			sql: db,
+		});
+		transaction = true;
+	} else if ("connect" in db) {
 		dialect = new PostgresDialect({
 			pool: db,
 		});

@@ -272,7 +272,8 @@ Most of the features of Better Auth will not work correctly.`,
 	const { publish } = await createTelemetry(options, {
 		adapter: adapter.id,
 		database:
-			typeof options.database === "function"
+			typeof options.database === "function" &&
+			!("reserve" in options.database && "unsafe" in options.database)
 				? "adapter"
 				: getDatabaseType(options.database),
 	});

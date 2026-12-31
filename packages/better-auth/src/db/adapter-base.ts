@@ -20,7 +20,10 @@ export async function getBaseAdapter(
 		}, {});
 		const { memoryAdapter } = await import("@better-auth/memory-adapter");
 		adapter = memoryAdapter(memoryDB)(options);
-	} else if (typeof options.database === "function") {
+	} else if (
+		typeof options.database === "function" &&
+		!("reserve" in options.database && "unsafe" in options.database)
+	) {
 		adapter = options.database(options);
 	} else {
 		adapter = await handleDirectDatabase(options);
