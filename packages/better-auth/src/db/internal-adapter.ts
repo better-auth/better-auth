@@ -927,78 +927,157 @@ export const createInternalAdapter = (
 			sessionToken: string,
 			session: Partial<Session> & Record<string, any>,
 		) => {
+			const writeSecondarySession = async (
+				updatedSession: Session,
+				user: User,
+			) => {
+				if (!secondaryStorage) return;
+				const now = Date.now();
+				const expiresMs = new Date(updatedSession.expiresAt).getTime();
+				const sessionTTL = getTTLSeconds(expiresMs, now);
+
+				if (sessionTTL > 0) {
+					await secondaryStorage.set(
+						sessionToken,
+						JSON.stringify({
+							session: updatedSession,
+							user,
+						}),
+						sessionTTL,
+					);
+
+					const list = await getActiveSessionReferences(updatedSession.userId);
+					const filtered = list
+						.filter((s) => s.token !== sessionToken && s.expiresAt > now)
+						.concat([{ token: sessionToken, expiresAt: expiresMs }]);
+
+					await setActiveSessionReferences(
+						updatedSession.userId,
+						filtered,
+						now,
+					);
+				} else {
+					await secondaryStorage.delete(sessionToken);
+					const list = await getActiveSessionReferences(updatedSession.userId);
+					const filtered = list.filter(
+						(s) => s.token !== sessionToken && s.expiresAt > now,
+					);
+					await setActiveSessionReferences(
+						updatedSession.userId,
+						filtered,
+						now,
+					);
+				}
+			};
+
+			const deleteSecondarySession = async () => {
+				if (!secondaryStorage) return;
+				const currentSession = await secondaryStorage.get(sessionToken);
+				const parsedSession = currentSession
+					? safeJSONParse<{ session: Session; user: User }>(currentSession)
+					: null;
+				await secondaryStorage.delete(sessionToken);
+				if (parsedSession?.session.userId) {
+					const now = Date.now();
+					const list = await getActiveSessionReferences(
+						parsedSession.session.userId,
+					);
+					const filtered = list.filter(
+						(s) => s.token !== sessionToken && s.expiresAt > now,
+					);
+					await setActiveSessionReferences(
+						parsedSession.session.userId,
+						filtered,
+						now,
+					);
+				}
+			};
+
+			const where: Where[] =
+				secondaryStorage &&
+				options.session?.storeSessionInDatabase &&
+				ctx.options.session?.preserveSessionInDatabase
+					? [
+							{ field: "token", value: sessionToken },
+							{ field: "expiresAt", value: new Date(), operator: "gt" },
+						]
+					: [{ field: "token", value: sessionToken }];
+
 			const updatedSession = await updateWithHooks<Session>(
 				session,
-				[{ field: "token", value: sessionToken }],
+				where,
 				"session",
 				secondaryStorage
-					? {
-							async fn(data) {
-								const currentSession = await secondaryStorage.get(sessionToken);
-								if (!currentSession) {
-									return null;
-								}
+					? options.session?.storeSessionInDatabase
+						? {
+								// Update the database first so a refresh from a stale
+								// eventually-consistent secondary-storage read cannot
+								// recreate a revoked session.
+								executeMainFn: true,
+								async onUpdated(updated) {
+									const currentSession =
+										await secondaryStorage.get(sessionToken);
+									const parsedSession = currentSession
+										? safeJSONParse<{
+												session: Session;
+												user: User;
+											}>(currentSession)
+										: null;
+									const user =
+										parsedSession?.user ?? (await findUser(updated.userId));
+									if (!user) return;
+									const parsedUpdated = parseSessionOutput(ctx.options, {
+										...updated,
+										expiresAt: new Date(updated.expiresAt),
+										createdAt: new Date(updated.createdAt),
+										updatedAt: new Date(updated.updatedAt),
+									});
+									await writeSecondarySession(parsedUpdated, user);
+								},
+								async onNotFound() {
+									await deleteSecondarySession();
+								},
+							}
+						: {
+								async fn(data) {
+									const currentSession =
+										await secondaryStorage.get(sessionToken);
+									if (!currentSession) {
+										return null;
+									}
 
-								const parsedSession = safeJSONParse<{
-									session: Session;
-									user: User;
-								}>(currentSession);
-								if (!parsedSession) return null;
+									const parsedSession = safeJSONParse<{
+										session: Session;
+										user: User;
+									}>(currentSession);
+									if (!parsedSession) return null;
 
-								const mergedSession = {
-									...parsedSession.session,
-									...data,
-									expiresAt: new Date(
-										data.expiresAt ?? parsedSession.session.expiresAt,
-									),
-									createdAt: new Date(parsedSession.session.createdAt),
-									updatedAt: new Date(
-										data.updatedAt ?? parsedSession.session.updatedAt,
-									),
-								};
+									const mergedSession = {
+										...parsedSession.session,
+										...data,
+										expiresAt: new Date(
+											data.expiresAt ?? parsedSession.session.expiresAt,
+										),
+										createdAt: new Date(parsedSession.session.createdAt),
+										updatedAt: new Date(
+											data.updatedAt ?? parsedSession.session.updatedAt,
+										),
+									};
 
-								const updatedSession = parseSessionOutput(
-									ctx.options,
-									mergedSession,
-								);
-
-								const now = Date.now();
-								const expiresMs = new Date(updatedSession.expiresAt).getTime();
-								const sessionTTL = getTTLSeconds(expiresMs, now);
-
-								if (sessionTTL > 0) {
-									await secondaryStorage.set(
-										sessionToken,
-										JSON.stringify({
-											session: updatedSession,
-											user: parsedSession.user,
-										}),
-										sessionTTL,
+									const updatedSession = parseSessionOutput(
+										ctx.options,
+										mergedSession,
 									);
 
-									const listKey = `active-sessions-${updatedSession.userId}`;
-									const listRaw = await secondaryStorage.get(listKey);
-									const list: { token: string; expiresAt: number }[] = listRaw
-										? safeJSONParse(listRaw) || []
-										: [];
-
-									const filtered = list
-										.filter(
-											(s) => s.token !== sessionToken && s.expiresAt > now,
-										)
-										.concat([{ token: sessionToken, expiresAt: expiresMs }]);
-
-									await setActiveSessionReferences(
-										updatedSession.userId,
-										filtered,
-										now,
+									await writeSecondarySession(
+										updatedSession,
+										parsedSession.user,
 									);
-								}
 
-								return updatedSession;
-							},
-							executeMainFn: options.session?.storeSessionInDatabase,
-						}
+									return updatedSession;
+								},
+								executeMainFn: false,
+							}
 					: undefined,
 			);
 			return updatedSession;
