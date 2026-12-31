@@ -27,7 +27,7 @@ function isRedirectError(err: unknown): boolean {
 	return false;
 }
 
-const recordedErrorsBySpan = new WeakMap<ActiveSpan, Set<unknown>>();
+const lastRecordedErrorBySpan = new WeakMap<ActiveSpan, unknown>();
 
 function applySpanError(
 	span: ActiveSpan,
@@ -37,15 +37,14 @@ function applySpanError(
 	if (span === noopActiveSpan) {
 		return;
 	}
-	let seen = recordedErrorsBySpan.get(span);
-	if (seen?.has(err)) {
+	if (lastRecordedErrorBySpan.get(span) === err) {
+		if (markRedirectOk && isRedirectError(err)) {
+			const { SpanStatusCode } = getOpenTelemetryAPI();
+			span.setStatus({ code: SpanStatusCode.OK });
+		}
 		return;
 	}
-	if (!seen) {
-		seen = new Set();
-		recordedErrorsBySpan.set(span, seen);
-	}
-	seen.add(err);
+	lastRecordedErrorBySpan.set(span, err);
 	const { SpanStatusCode } = getOpenTelemetryAPI();
 	if (isRedirectError(err)) {
 		span.setAttribute(
@@ -65,10 +64,10 @@ function applySpanError(
 }
 
 /**
- * Records an error on an active span without ending it. Deduplicates per
- * `(span, err)` so an error rethrown out of `withSpan` is not recorded twice,
- * while a later error (e.g. from `onResponse` after a redirect) can still mark
- * the root span as failed.
+ * Records an error on an active span without ending it. Deduplicates against
+ * the most recently recorded error on `span` so an error rethrown out of
+ * `withSpan` is not recorded twice, while a later error (e.g. from `onResponse`
+ * after a redirect) can still mark the root span as failed.
  */
 export function recordSpanError(span: ActiveSpan, err: unknown): void {
 	applySpanError(span, err, false);
@@ -76,6 +75,7 @@ export function recordSpanError(span: ActiveSpan, err: unknown): void {
 
 function endSpanWithError(span: Span, err: unknown) {
 	applySpanError(span, err, true);
+	lastRecordedErrorBySpan.delete(span);
 	span.end();
 }
 
@@ -114,6 +114,7 @@ export function withSpan<T>(
 			if (result instanceof Promise) {
 				return result
 					.then((value) => {
+						lastRecordedErrorBySpan.delete(span);
 						span.end();
 						return value;
 					})
@@ -122,6 +123,7 @@ export function withSpan<T>(
 						throw err;
 					}) as Promise<T>;
 			}
+			lastRecordedErrorBySpan.delete(span);
 			span.end();
 			return result;
 		} catch (err) {

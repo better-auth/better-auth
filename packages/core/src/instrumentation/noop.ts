@@ -54,8 +54,10 @@ function createNoopTracer(noopSpan: Span): Tracer {
 	return { startActiveSpan } as Tracer;
 }
 
+const noopSpan: Span = createNoopSpan();
+
 function createNoopTraceAPI() {
-	const noopTracer = createNoopTracer(createNoopSpan());
+	const noopTracer = createNoopTracer(noopSpan);
 	return {
 		getTracer(_name?: string, _version?: string) {
 			return noopTracer;
@@ -80,7 +82,7 @@ function createNoopOpenTelemetryAPI(): OpenTelemetryAPI {
 export const noopOpenTelemetryAPI: OpenTelemetryAPI =
 	createNoopOpenTelemetryAPI();
 
-export const noopActiveSpan: ActiveSpan = createNoopSpan();
+export const noopActiveSpan: ActiveSpan = noopSpan;
 
 export function noopRecordSpanError(_span: ActiveSpan, _err: unknown): void {}
 
