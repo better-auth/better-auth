@@ -4,6 +4,20 @@ import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { logger } from "@better-auth/core/env";
 import type { MemoryDB } from "@better-auth/memory-adapter";
 
+export function isBunSqlDatabase(
+	database: BetterAuthOptions["database"],
+): boolean {
+	return (
+		typeof database === "function" &&
+		"reserve" in database &&
+		"unsafe" in database &&
+		"close" in database &&
+		typeof database.reserve === "function" &&
+		typeof database.unsafe === "function" &&
+		typeof database.close === "function"
+	);
+}
+
 export async function getBaseAdapter(
 	options: BetterAuthOptions,
 	handleDirectDatabase: (
@@ -20,7 +34,10 @@ export async function getBaseAdapter(
 		}, {});
 		const { memoryAdapter } = await import("@better-auth/memory-adapter");
 		adapter = memoryAdapter(memoryDB)(options);
-	} else if (typeof options.database === "function") {
+	} else if (
+		typeof options.database === "function" &&
+		!isBunSqlDatabase(options.database)
+	) {
 		adapter = options.database(options);
 	} else {
 		adapter = await handleDirectDatabase(options);

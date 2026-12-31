@@ -27,7 +27,7 @@ import type { BaseVerification } from "../db/schema/verification";
 import type { Logger } from "../env";
 import type { SocialProviderList, SocialProviders } from "../social-providers";
 import type { AuthContext, GenericEndpointContext } from "./context";
-import type { D1Database } from "./database";
+import type { BunSqlClient, D1Database } from "./database";
 import type { Awaitable, LiteralString, LiteralUnion } from "./helper";
 import type { BetterAuthPlugin } from "./plugin";
 
@@ -629,6 +629,7 @@ export type BetterAuthOptions = {
 				| BunDatabase
 				| DatabaseSync
 				| D1Database
+				| BunSqlClient
 				| {
 						dialect: Dialect;
 						type: KyselyDatabaseType;
