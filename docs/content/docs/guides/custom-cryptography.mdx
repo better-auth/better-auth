@@ -1,0 +1,152 @@
+---
+icon: guidesCustomCryptography
+sidebarTitle: "Custom Cryptography"
+title: Choosing Your Own Cryptography
+description: Rotate secrets, bring your own password hashing, choose how JWTs are signed, and encrypt or hash the values Better Auth stores.
+---
+
+On December 2, 2026, the Office of the National Cyber Director, the NSA and CISA published a [joint statement on recent advances in cryptographic and cybersecurity capabilities](https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities). It says frontier AI models have made discoveries that "impact the security of some cryptography currently in use." It also says these advances "do not present an immediate and widespread threat" to that cryptography, and asks industry to upgrade its systems quickly. The statement builds on Executive Order 14412, which speeds up the U.S. move to post-quantum cryptography.
+
+The statement does not name an algorithm, and no Better Auth default is known to be broken. You don't need to change anything today. But teams with compliance requirements, a post-quantum plan, or a key management service (KMS) will want to know where they can choose the cryptography themselves. This guide lists those places.
+
+## What Better Auth uses by default
+
+Better Auth's defaults are modern, widely reviewed algorithms, such as `XChaCha20-Poly1305` for encryption and `scrypt` for password hashing. Still, your security requirements may differ from ours, and the right algorithm today may not be the right one in a few months to years. The rest of this guide shows how to take control: rotating your secret, bringing your own password hashing, choosing how tokens are signed, and encrypting or hashing the values Better Auth stores, either with built-in options or with your own functions.
+
+## Rotating your secret
+
+Better Auth encrypts and signs data with keys derived from your secret. With `secrets` you can add a new key version without breaking what was encrypted before. The first entry encrypts new data, and older entries are only used to decrypt.
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  secrets: [
+    { version: 2, value: process.env.AUTH_SECRET_V2! },
+    { version: 1, value: process.env.AUTH_SECRET_V1! },
+  ],
+});
+```
+
+You can also set `BETTER_AUTH_SECRETS=2:<secret>,1:<secret>`. Keep your original `BETTER_AUTH_SECRET` (or `secret`) set as well. Data encrypted before you adopted `secrets` can only be decrypted with it. See [Secret Rotation](/docs/reference/security#secret-rotation).
+
+## Password hashing
+
+Better Auth hashes passwords with `scrypt`. It isn't weakened by these advances, so you don't need to replace it. If a compliance policy or migration requires a different algorithm, such as `Argon2id` or a FIPS-validated module, supply your own `hash` and `verify`:
+
+```ts title="auth.ts"
+import { hashPassword, verifyPassword } from "./my-crypto";
+
+export const auth = betterAuth({
+  emailAndPassword: {
+    enabled: true,
+    password: {
+      hash: (password) => hashPassword(password),
+      verify: ({ hash, password }) => verifyPassword(hash, password),
+    },
+  },
+});
+```
+
+If users already have passwords, make `verify` accept the old `scrypt` hashes as well as your new format. Otherwise those users can't sign in.
+
+## Session cookie cache
+
+The [cookie cache](/docs/concepts/session-management#cookie-cache-strategies) has three encodings. `compact` (the default) and `jwt` sign the session data. `jwe` encrypts it, so the browser cannot read what's inside.
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  session: {
+    cookieCache: { enabled: true, strategy: "jwe" },
+  },
+});
+```
+
+## JWT plugin
+
+The [JWT plugin](/docs/plugins/jwt) signs tokens with keys published through JWKS. None of the supported signing algorithms are post-quantum yet. You can:
+
+* **Choose the algorithm.** `keyPairConfig` sets the default: `EdDSA`, `ES256`, `ES512`, `PS256` or `RS256`. `keyPairConfigs` creates keys for extra algorithms, so you can add a new one alongside the old one.
+* **Keep private keys encrypted.** Private keys are encrypted in the database by default. Leave `disablePrivateKeyEncryption` off.
+* **Sign outside Better Auth.** With `jwt.sign` and `jwks.remoteUrl`, a KMS or HSM holds the keys and signs the tokens, so private keys never touch your database. Set `keyPairConfig.alg` to the algorithm your KMS signs with. It must be one of the algorithms above.
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    keyPairConfig: { alg: "ES512" },
+    keyPairConfigs: [{ alg: "EdDSA" }],
+  },
+});
+```
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    remoteUrl: "https://kms.example.com/.well-known/jwks.json",
+    keyPairConfig: { alg: "ES256" },
+  },
+  jwt: {
+    sign: (payload, header) => kms.sign(payload, header),
+  },
+});
+```
+
+<Callout type="info">
+  We plan to add `ML-DSA`, a NIST-standardized post-quantum signature algorithm, as an opt-in algorithm for the JWT plugin. It will be available on runtimes that support it.
+</Callout>
+
+## OAuth tokens from social providers
+
+Access and refresh tokens from providers like Google or GitHub are stored as plain text by default (for backward compatibility with existing data). With `encryptOAuthTokens` they are encrypted with `XChaCha20-Poly1305` before storage. See [Token Encryption](/docs/concepts/users-accounts#token-encryption).
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  account: { encryptOAuthTokens: true },
+});
+```
+
+## Verification tokens
+
+Values in the verification table, such as password reset tokens, are stored in plain text by default (for backward compatibility with existing data). You can hash them with the built-in hash or your own:
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  verification: {
+    storeIdentifier: { hash: (identifier) => myHash(identifier) },
+  },
+});
+```
+
+## Plugins
+
+Several plugins let you store secrets with built-in encryption or hashing, or with your own functions:
+
+| Plugin                                         | Option                               | Choices                                                                                                                            |
+| ---------------------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| [Two-factor](/docs/plugins/2fa)                | `backupCodeOptions.storeBackupCodes` | `"plain"`, `"encrypted"`, or your own `{ encrypt, decrypt }`                                                                       |
+| [Email OTP](/docs/plugins/email-otp)           | `storeOTP`                           | `"plain"`, `"hashed"`, `"encrypted"`, your own `{ hash }`, or your own `{ encrypt, decrypt }`                                      |
+| [OAuth Provider](/docs/plugins/oauth-provider) | `storeClientSecret`                  | `"hashed"` or your own `{ hash, verify }`. With `disableJwtPlugin: true`, `"encrypted"` or your own `{ encrypt, decrypt }` instead |
+| [OAuth Provider](/docs/plugins/oauth-provider) | `storeTokens`                        | `"hashed"` or your own `{ hash }`                                                                                                  |
+| [OAuth Provider](/docs/plugins/oauth-provider) | `formatRefreshToken`                 | Your own `{ encrypt, decrypt }`, for example JWE refresh tokens                                                                    |
+
+For example, to encrypt two-factor backup codes with your KMS:
+
+```ts title="auth.ts"
+twoFactor({
+  backupCodeOptions: {
+    storeBackupCodes: {
+      encrypt: (code) => kms.encrypt(code),
+      decrypt: (code) => kms.decrypt(code),
+    },
+  },
+});
+```
+
+When you switch to a new format, make sure values stored in the old format can still be decrypted or verified. Otherwise existing backup codes and refresh tokens stop working.
+
+## What to do now
+
+1. Make sure `BETTER_AUTH_SECRET` is long and random, and set up `secrets` so you can rotate it.
+2. Turn on encryption or hashing for any stored values you currently keep in plain text.
+3. If you issue JWTs, list the algorithms your clients accept, so you can add a new one without breaking them.
+4. If you use a KMS or HSM, move JWT signing and value encryption into it with the options above.
+
+Questions or requirements we don't cover yet? Open an issue on [GitHub](https://github.com/better-auth/better-auth).

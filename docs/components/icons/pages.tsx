@@ -7,6 +7,7 @@ import {
 	Database,
 	FileBoxIcon,
 	Gauge,
+	KeyRound,
 	Logs,
 	Mail,
 	Phone,
@@ -530,6 +531,7 @@ export const pageIcons = {
 		</svg>
 	),
 	guidesOptimizingForPerformance: () => <Gauge className="size-4" />,
+	guidesCustomCryptography: () => <KeyRound className="size-4" />,
 	guidesV17UpgradeGuide: () => <ScrollTextIcon className="size-4" />,
 	guidesNextAuthMigrationGuide: () => (
 		<svg
