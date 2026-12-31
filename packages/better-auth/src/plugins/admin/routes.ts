@@ -16,6 +16,7 @@ import {
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
 import { getDate } from "../../utils/date";
+import { normalizeFilterValue } from "../../utils/filter";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -865,7 +866,10 @@ export const listUsers = (opts: AdminOptions) =>
 				where.push({
 					field: ctx.query.filterField || "email",
 					operator: ctx.query.filterOperator || "eq",
-					value: ctx.query.filterValue,
+					value: normalizeFilterValue(
+						ctx.query.filterOperator,
+						ctx.query.filterValue,
+					),
 				});
 			}
 

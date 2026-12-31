@@ -160,6 +160,22 @@ describe("listMembers", async () => {
 		expect(members.data?.total).toBe(11);
 	});
 
+	it("should filter the members with a single-value 'in' list", async () => {
+		const members = await client.organization.listMembers({
+			fetchOptions: {
+				headers,
+			},
+			query: {
+				filterField: "role",
+				filterOperator: "in",
+				filterValue: ["owner"],
+			},
+		});
+		expect(members.error).toBeNull();
+		expect(members.data?.members.map((m) => m.role)).toEqual(["owner"]);
+		expect(members.data?.total).toBe(1);
+	});
+
 	it("should filter the members with 'not_in' operator", async () => {
 		const members = await client.organization.listMembers({
 			fetchOptions: {
