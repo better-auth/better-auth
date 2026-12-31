@@ -1835,14 +1835,19 @@ describe("secondary storage - stale session refresh after revocation", () => {
 			update: { createdAt: roundedCreatedAt },
 		});
 
-		await internalAdapter.updateSession(token, {
-			expiresAt: new Date(Date.now() + 10 * 24 * 3600 * 1000),
+		const nextExpiry = new Date(Date.now() + 10 * 24 * 3600 * 1000);
+		const updated = await internalAdapter.updateSession(token, {
+			expiresAt: nextExpiry,
 			updatedAt: new Date(),
 		});
+		expect(updated).not.toBeNull();
 
 		const afterRefresh = safeJSONParse<{ session: Session; user: unknown }>(
 			store.get(token)!,
 		)!;
+		expect(new Date(afterRefresh.session.expiresAt).getTime()).toBe(
+			nextExpiry.getTime(),
+		);
 		expect(new Date(afterRefresh.session.createdAt).getTime()).toBe(
 			preciseCreatedAt.getTime(),
 		);
