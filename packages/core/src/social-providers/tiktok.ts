@@ -214,6 +214,7 @@ export const tiktok = (options: TiktokOptions) => {
 				return null;
 			}
 
+			const userMap = await options.mapProfileToUser?.(profile);
 			return {
 				user: {
 					email:
@@ -226,6 +227,7 @@ export const tiktok = (options: TiktokOptions) => {
 						profile.data.user.display_name || profile.data.user.username || "",
 					image: profile.data.user.avatar_large_url,
 					emailVerified: false,
+					...userMap,
 				},
 				data: profile,
 			};

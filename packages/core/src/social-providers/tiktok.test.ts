@@ -105,4 +105,37 @@ describe("tiktok.getUserInfo", () => {
 
 		expect(result?.user.email).toBe("tiktok-user-1@tiktok.placeholder.invalid");
 	});
+
+	it("applies mapProfileToUser over the default user fields", async () => {
+		const profile = {
+			data: {
+				user: {
+					open_id: "tiktok-user-1",
+					avatar_large_url: "https://example.com/avatar.png",
+					display_name: "TikTok User",
+					username: "tiktok-user",
+				},
+			},
+		};
+		mockedBetterFetch.mockResolvedValue({ data: profile, error: null });
+		const mapProfileToUser = vi.fn(async () => ({
+			name: "Mapped User",
+			handle: "tiktok-user",
+		}));
+
+		const result = await tiktok({
+			clientKey: "tiktok-app",
+			clientSecret: "tiktok-secret",
+			mapProfileToUser,
+		}).getUserInfo({ accessToken: "access-token" });
+
+		expect(mapProfileToUser).toHaveBeenCalledExactlyOnceWith(profile);
+		expect(result?.user).toEqual({
+			name: "Mapped User",
+			handle: "tiktok-user",
+			email: "tiktok-user-1@tiktok.placeholder.invalid",
+			image: "https://example.com/avatar.png",
+			emailVerified: false,
+		});
+	});
 });
