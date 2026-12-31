@@ -1,3 +1,4 @@
+import { createAuthMiddleware } from "@better-auth/core/api";
 import { describe, expect, it } from "vitest";
 import { jwt } from "../../plugins/jwt";
 import { jwtClient } from "../../plugins/jwt/client";
@@ -8,6 +9,7 @@ import { oneTimeTokenClient } from "../../plugins/one-time-token/client";
 import { twoFactor } from "../../plugins/two-factor";
 import { twoFactorClient } from "../../plugins/two-factor/client";
 import { getTestInstance } from "../../test-utils/test-instance";
+import { markSessionOutsideStore } from "../state/session-source";
 
 /**
  * @see https://github.com/better-auth/better-auth/issues/10232
@@ -221,5 +223,93 @@ describe("authoritative session reads on core and plugin routes", () => {
 		);
 		expect(updateRes.error).toBeNull();
 		expect(updateRes.data).toMatchObject({ status: true });
+	});
+
+	it("preserves sessions marked outside the store on /token, /one-time-token/generate, and /multi-session/revoke", async () => {
+		const syntheticToken = "synthetic-api-key-session-token";
+		let syntheticUserId = "";
+		let syntheticUserEmail = "";
+
+		const { auth, client, testUser, cookieSetter } = await getTestInstance(
+			{
+				session: {
+					cookieCache: {
+						enabled: true,
+					},
+				},
+				plugins: [jwt(), oneTimeToken(), multiSession()],
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						if (ctx.headers?.get("x-synthetic-auth") !== "1") return;
+						const user =
+							await ctx.context.internalAdapter.findUserById(syntheticUserId);
+						if (!user) return;
+						const now = new Date();
+						await markSessionOutsideStore(syntheticToken);
+						ctx.context.session = {
+							session: {
+								id: "synthetic-session-id",
+								token: syntheticToken,
+								userId: user.id,
+								expiresAt: new Date(now.getTime() + 60_000),
+								createdAt: now,
+								updatedAt: now,
+							},
+							user,
+						};
+					}),
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [jwtClient(), oneTimeTokenClient(), multiSessionClient()],
+				},
+			},
+		);
+
+		const signInHeaders = new Headers();
+		const signInRes = await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(signInHeaders) },
+		);
+		syntheticUserId = signInRes.data!.user.id;
+		syntheticUserEmail = signInRes.data!.user.email;
+		expect(syntheticUserEmail).toBe(testUser.email);
+
+		const sessionRes = await client.getSession({
+			fetchOptions: { headers: signInHeaders },
+		});
+		const deviceSessionToken = sessionRes.data!.session.token;
+
+		const syntheticHeaders = new Headers({ "x-synthetic-auth": "1" });
+		const tokenRes = await client.token({
+			fetchOptions: { headers: syntheticHeaders },
+		});
+		expect(tokenRes.error).toBeNull();
+		expect(tokenRes.data?.token).toBeTruthy();
+
+		const ottRes = await client.oneTimeToken.generate({
+			fetchOptions: { headers: syntheticHeaders },
+		});
+		expect(ottRes.error).toBeNull();
+		expect(ottRes.data?.token).toBeTruthy();
+
+		// Carry only the multi-session device cookie + synthetic header (no active
+		// main session cookie) to verify /multi-session/revoke keeps working for
+		// outside-store sessions.
+		const multiCookie = (signInHeaders.get("cookie") ?? "")
+			.split(";")
+			.map((part) => part.trim())
+			.filter((part) => part.includes("_multi-"))
+			.join("; ");
+		const revokeHeaders = new Headers({
+			"x-synthetic-auth": "1",
+			cookie: multiCookie,
+		});
+		const revokeRes = await auth.api.revokeDeviceSession({
+			body: { sessionToken: deviceSessionToken },
+			headers: revokeHeaders,
+		});
+		expect(revokeRes).toEqual({ status: true });
 	});
 });
