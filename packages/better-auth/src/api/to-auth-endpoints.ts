@@ -12,6 +12,7 @@ import type {
 	InputContext,
 } from "better-call";
 import {
+	applyPerRequestSecureCookies,
 	pickSource,
 	resolveDynamicTrustedProxyHeaders,
 	resolveRequestContext,
@@ -95,7 +96,7 @@ export function toAuthEndpoints<const E extends Record<string, Endpoint>>(
 				if (pendingSchemaCheck) await pendingSchemaCheck;
 				const authContext = isDynamicBaseURLConfig(rawContext.options.baseURL)
 					? await resolveDynamicContext(rawContext, context)
-					: rawContext;
+					: applyPerRequestSecureCookies(rawContext, pickSource(context));
 
 				return dispatchAuthEndpoint(endpoint, {
 					...context,
