@@ -7,7 +7,7 @@ import {
 	ATTR_HTTP_ROUTE,
 	ATTR_OPERATION_ID,
 } from "@better-auth/core/instrumentation";
-import { trace } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import {
 	InMemorySpanExporter,
@@ -83,11 +83,13 @@ describe("endpoints instrumentation", () => {
 		provider = new NodeTracerProvider({
 			spanProcessors: [new SimpleSpanProcessor(exporter)],
 		});
-		trace.setGlobalTracerProvider(provider);
+		provider.register();
 	});
 
 	afterAll(async () => {
 		await provider.shutdown();
+		context.disable();
+		trace.disable();
 	});
 
 	beforeEach(() => {
@@ -262,5 +264,135 @@ describe("endpoints instrumentation", () => {
 			(s) => s.name === "GET /route-with-params/:slug",
 		);
 		expect(span.attributes[ATTR_HTTP_ROUTE]).toBe("/route-with-params/:slug");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/9269
+	 */
+	describe("HTTP lifecycle root span", () => {
+		it("emits a root span with 429 status when rate limiting rejects a request", async () => {
+			const instance = await createTestInstance({
+				rateLimit: {
+					enabled: true,
+					window: 60,
+					max: 1,
+					customRules: {
+						"/get-session": {
+							window: 60,
+							max: 1,
+						},
+					},
+				},
+			});
+
+			const first = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+					headers: { "x-forwarded-for": "203.0.113.10" },
+				}),
+			);
+			expect(first.status).toBe(200);
+			exporter.reset();
+
+			const limited = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+					headers: { "x-forwarded-for": "203.0.113.10" },
+				}),
+			);
+			expect(limited.status).toBe(429);
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/get-session",
+				[ATTR_OPERATION_ID]: "getSession",
+				[ATTR_HTTP_RESPONSE_STATUS_CODE]: 429,
+			});
+		});
+
+		it("emits a root span with 404 status for disabled paths", async () => {
+			const instance = await createTestInstance({
+				disabledPaths: ["/get-session"],
+			});
+
+			const res = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+				}),
+			);
+			expect(res.status).toBe(404);
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/get-session",
+				[ATTR_HTTP_RESPONSE_STATUS_CODE]: 404,
+			});
+		});
+
+		it("parents onRequest and onResponse plugin spans under the root request span", async () => {
+			const instance = await createTestInstance();
+			await instance.client.getSession();
+
+			const rootSpan = await waitForSpan((s) => s.name === "GET /get-session");
+			const onRequestSpan = await waitForSpan(
+				(s) => s.name === "onRequest test-plugin",
+			);
+			const onResponseSpan = await waitForSpan(
+				(s) => s.name === "onResponse test-plugin",
+			);
+
+			expect(rootSpan.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]).toBe(200);
+			expect(onRequestSpan.parentSpanContext?.spanId).toBe(
+				rootSpan.spanContext().spanId,
+			);
+			expect(onResponseSpan.parentSpanContext?.spanId).toBe(
+				rootSpan.spanContext().spanId,
+			);
+			expect(onRequestSpan.spanContext().traceId).toBe(
+				rootSpan.spanContext().traceId,
+			);
+			expect(onResponseSpan.spanContext().traceId).toBe(
+				rootSpan.spanContext().traceId,
+			);
+		});
+
+		it("records error status on the root span when rate-limit storage throws in onRequest", async () => {
+			const instance = await createTestInstance({
+				rateLimit: {
+					enabled: true,
+					customStorage: {
+						consume: async () => {
+							throw new Error("rate limit store unavailable");
+						},
+					},
+				},
+			});
+
+			await expect(
+				instance.auth.handler(
+					new Request("http://localhost:3000/api/auth/get-session", {
+						method: "GET",
+						headers: { "x-forwarded-for": "203.0.113.11" },
+					}),
+				),
+			).rejects.toThrow("rate limit store unavailable");
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.status).toMatchObject({
+				code: 2,
+				message: "rate limit store unavailable",
+			});
+		});
+
+		it("still emits a span for direct auth.api calls outside the HTTP router", async () => {
+			const instance = await createTestInstance();
+			await instance.auth.api.getSession({ headers: new Headers() });
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/get-session",
+				[ATTR_OPERATION_ID]: "getSession",
+			});
+		});
 	});
 });

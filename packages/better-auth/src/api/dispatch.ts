@@ -15,6 +15,7 @@ import { kAPIErrorHeaderSymbol, toResponse } from "better-call";
 import { createDefu } from "defu";
 import { isAPIError } from "../utils/is-api-error";
 import { isRequestLike } from "../utils/url";
+import { claimActiveHttpSpan } from "./state/http-span";
 
 /**
  * Input accepted by {@link dispatchAuthEndpoint}. `context` must already be a
@@ -372,136 +373,146 @@ export async function dispatchAuthEndpoint(
 		headers: input.headers ? new Headers(input.headers) : undefined,
 	};
 
+	const execute = () =>
+		runWithEndpointContext(internalContext, async () => {
+			const { beforeHooks, afterHooks } = getHooks(internalContext.context);
+			const before = await runBeforeHooks(
+				internalContext,
+				beforeHooks,
+				endpoint,
+				operationId,
+			);
+			if (
+				"context" in before &&
+				before.context &&
+				typeof before.context === "object"
+			) {
+				const { headers, ...rest } = before.context as { headers: Headers };
+				// Request-header overrides from the hook merge into the request
+				// headers; response headers are already accumulated separately.
+				if (headers) {
+					if (!internalContext.headers) {
+						internalContext.headers = new Headers();
+					}
+					const requestHeaders = internalContext.headers;
+					headers.forEach((value, key) => {
+						requestHeaders.set(key, value);
+					});
+				}
+				internalContext = defuReplaceArrays(rest, internalContext);
+			} else if (before) {
+				// A before hook short-circuited. Serialize the response headers it
+				// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
+				const responseHeaders = internalContext.context.responseHeaders;
+				return shouldReturnResponse
+					? toResponse(before, { headers: responseHeaders })
+					: input.returnHeaders
+						? { headers: responseHeaders, response: before }
+						: before;
+			}
+
+			internalContext.asResponse = false;
+			internalContext.returnHeaders = true;
+			internalContext.returnStatus = true;
+			const result = (await runWithEndpointContext(internalContext, () =>
+				withSpan(
+					`handler ${route}`,
+					{
+						[ATTR_HTTP_ROUTE]: route,
+						[ATTR_OPERATION_ID]: operationId,
+					},
+					() => (endpoint as any)(internalContext as any),
+				),
+			).catch((e: unknown) => {
+				if (isAPIError(e)) {
+					return {
+						response: e,
+						status: e.statusCode,
+						headers: mergeAPIErrorHeaders(e),
+					};
+				}
+				throw e;
+			})) as
+				| Response
+				| { headers: Headers | null; response: any; status?: number };
+
+			// A raw Response skips after hooks and post-processing.
+			if (result instanceof Response) {
+				return result;
+			}
+
+			internalContext.context.returned = result.response;
+			// Merge onto what the before hooks set, so the handler wins on overlap.
+			mergeResponseHeaders(internalContext.context, result.headers);
+
+			const after = await runAfterHooks(
+				internalContext,
+				afterHooks,
+				endpoint,
+				operationId,
+			);
+			if (after.response !== undefined) {
+				result.response = after.response;
+			}
+			result.headers = after.headers ?? result.headers;
+
+			if (
+				isAPIError(result.response) &&
+				shouldPublishLog(internalContext.context.logger.level, "debug")
+			) {
+				result.response.stack = result.response.errorStack;
+			}
+
+			if (isAPIError(result.response) && !shouldReturnResponse) {
+				// Non-response path: re-throw the raw APIError to `auth.api.*`
+				// callers, attaching the merged headers so an outer pipeline sees
+				// the same set we would have written on a response.
+				if (result.headers) {
+					Object.defineProperty(result.response, kAPIErrorHeaderSymbol, {
+						enumerable: false,
+						configurable: true,
+						writable: false,
+						value: result.headers,
+					});
+				}
+				throw result.response;
+			}
+
+			return shouldReturnResponse
+				? toResponse(result.response, {
+						headers: result.headers ?? undefined,
+						status: result.status,
+					})
+				: input.returnHeaders
+					? input.returnStatus
+						? {
+								headers: result.headers,
+								response: result.response,
+								status: result.status,
+							}
+						: {
+								headers: result.headers,
+								response: result.response,
+							}
+					: input.returnStatus
+						? { response: result.response, status: result.status }
+						: result.response;
+		});
+
+	const activeHttpSpan = await claimActiveHttpSpan(input.request);
+	if (activeHttpSpan) {
+		activeHttpSpan.updateName(`${methodName} ${route}`);
+		activeHttpSpan.setAttribute(ATTR_HTTP_ROUTE, route);
+		activeHttpSpan.setAttribute(ATTR_OPERATION_ID, operationId);
+		return execute();
+	}
+
 	return withSpan(
 		`${methodName} ${route}`,
 		{
 			[ATTR_HTTP_ROUTE]: route,
 			[ATTR_OPERATION_ID]: operationId,
 		},
-		async () =>
-			runWithEndpointContext(internalContext, async () => {
-				const { beforeHooks, afterHooks } = getHooks(internalContext.context);
-				const before = await runBeforeHooks(
-					internalContext,
-					beforeHooks,
-					endpoint,
-					operationId,
-				);
-				if (
-					"context" in before &&
-					before.context &&
-					typeof before.context === "object"
-				) {
-					const { headers, ...rest } = before.context as { headers: Headers };
-					// Request-header overrides from the hook merge into the request
-					// headers; response headers are already accumulated separately.
-					if (headers) {
-						if (!internalContext.headers) {
-							internalContext.headers = new Headers();
-						}
-						const requestHeaders = internalContext.headers;
-						headers.forEach((value, key) => {
-							requestHeaders.set(key, value);
-						});
-					}
-					internalContext = defuReplaceArrays(rest, internalContext);
-				} else if (before) {
-					// A before hook short-circuited. Serialize the response headers it
-					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
-					const responseHeaders = internalContext.context.responseHeaders;
-					return shouldReturnResponse
-						? toResponse(before, { headers: responseHeaders })
-						: input.returnHeaders
-							? { headers: responseHeaders, response: before }
-							: before;
-				}
-
-				internalContext.asResponse = false;
-				internalContext.returnHeaders = true;
-				internalContext.returnStatus = true;
-				const result = (await runWithEndpointContext(internalContext, () =>
-					withSpan(
-						`handler ${route}`,
-						{
-							[ATTR_HTTP_ROUTE]: route,
-							[ATTR_OPERATION_ID]: operationId,
-						},
-						() => (endpoint as any)(internalContext as any),
-					),
-				).catch((e: unknown) => {
-					if (isAPIError(e)) {
-						return {
-							response: e,
-							status: e.statusCode,
-							headers: mergeAPIErrorHeaders(e),
-						};
-					}
-					throw e;
-				})) as
-					| Response
-					| { headers: Headers | null; response: any; status?: number };
-
-				// A raw Response skips after hooks and post-processing.
-				if (result instanceof Response) {
-					return result;
-				}
-
-				internalContext.context.returned = result.response;
-				// Merge onto what the before hooks set, so the handler wins on overlap.
-				mergeResponseHeaders(internalContext.context, result.headers);
-
-				const after = await runAfterHooks(
-					internalContext,
-					afterHooks,
-					endpoint,
-					operationId,
-				);
-				if (after.response !== undefined) {
-					result.response = after.response;
-				}
-				result.headers = after.headers ?? result.headers;
-
-				if (
-					isAPIError(result.response) &&
-					shouldPublishLog(internalContext.context.logger.level, "debug")
-				) {
-					result.response.stack = result.response.errorStack;
-				}
-
-				if (isAPIError(result.response) && !shouldReturnResponse) {
-					// Non-response path: re-throw the raw APIError to `auth.api.*`
-					// callers, attaching the merged headers so an outer pipeline sees
-					// the same set we would have written on a response.
-					if (result.headers) {
-						Object.defineProperty(result.response, kAPIErrorHeaderSymbol, {
-							enumerable: false,
-							configurable: true,
-							writable: false,
-							value: result.headers,
-						});
-					}
-					throw result.response;
-				}
-
-				return shouldReturnResponse
-					? toResponse(result.response, {
-							headers: result.headers ?? undefined,
-							status: result.status,
-						})
-					: input.returnHeaders
-						? input.returnStatus
-							? {
-									headers: result.headers,
-									response: result.response,
-									status: result.status,
-								}
-							: {
-									headers: result.headers,
-									response: result.response,
-								}
-						: input.returnStatus
-							? { response: result.response, status: result.status }
-							: result.response;
-			}),
+		execute,
 	);
 }

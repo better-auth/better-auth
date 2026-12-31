@@ -13,6 +13,7 @@ import type { BetterAuthOptions } from "../types";
 import { noopWithSpan as withSpan } from "./noop";
 
 export * from "./attributes";
+export type { ActiveSpan } from "./noop";
 export { withSpan };
 
 /**

@@ -4,6 +4,11 @@ import type {
 	BetterAuthOptions,
 	BetterAuthPlugin,
 } from "@better-auth/core";
+import type { RequestStateWeakMap } from "@better-auth/core/context";
+import {
+	hasRequestState,
+	runWithRequestState,
+} from "@better-auth/core/context";
 import type { InternalLogger } from "@better-auth/core/env";
 import { logger } from "@better-auth/core/env";
 import {
@@ -11,6 +16,7 @@ import {
 	ATTR_HOOK_TYPE,
 	ATTR_HTTP_RESPONSE_STATUS_CODE,
 	ATTR_HTTP_ROUTE,
+	ATTR_OPERATION_ID,
 	createWithSpan,
 } from "@better-auth/core/instrumentation";
 import { normalizePathname } from "@better-auth/core/utils/url";
@@ -18,6 +24,7 @@ import type { Endpoint, Middleware } from "better-call";
 import { createRouter } from "better-call";
 import type { OverrideMerge, UnionToIntersection } from "../types";
 import { isAPIError } from "../utils/is-api-error";
+import { getOperationId } from "./dispatch";
 import { originCheckMiddleware } from "./middlewares";
 import { onRequestRateLimit } from "./rate-limiter";
 import {
@@ -53,6 +60,7 @@ import {
 	verifyEmail,
 	verifyPassword,
 } from "./routes";
+import { setActiveHttpSpan, updateActiveHttpRequest } from "./state/http-span";
 import { toAuthEndpoints } from "./to-auth-endpoints";
 
 function isRoutable(endpoint: Endpoint) {
@@ -311,6 +319,62 @@ export function getEndpoints<Option extends BetterAuthOptions>(
 		middlewares,
 	};
 }
+function matchEndpointRoute(
+	endpoints: Record<string, Endpoint>,
+	method: string,
+	normalizedPath: string,
+	skipTrailingSlashes: boolean,
+): { route: string; operationId: string } | null {
+	const candidatePath =
+		skipTrailingSlashes &&
+		normalizedPath.length > 1 &&
+		normalizedPath.endsWith("/")
+			? normalizedPath.slice(0, -1)
+			: normalizedPath;
+	const upperMethod = method.toUpperCase();
+	let parameterizedMatch: { route: string; operationId: string } | null = null;
+
+	for (const [key, endpoint] of Object.entries(endpoints)) {
+		if (!isRoutable(endpoint)) continue;
+		const endpointMethod = endpoint.options?.method;
+		if (endpointMethod) {
+			const methods = Array.isArray(endpointMethod)
+				? endpointMethod
+				: [endpointMethod];
+			const matchesMethod = methods.some(
+				(m) => m === "*" || m.toUpperCase() === upperMethod,
+			);
+			if (!matchesMethod) continue;
+		}
+		if (endpoint.path === candidatePath) {
+			return {
+				route: endpoint.path,
+				operationId: getOperationId(endpoint, key),
+			};
+		}
+		if (
+			!parameterizedMatch &&
+			(endpoint.path.includes(":") || endpoint.path.includes("*"))
+		) {
+			const patternParts = endpoint.path.split("/");
+			const pathParts = candidatePath.split("/");
+			if (patternParts.length === pathParts.length) {
+				const matches = patternParts.every(
+					(part, idx) =>
+						part.startsWith(":") || part === "*" || part === pathParts[idx],
+				);
+				if (matches) {
+					parameterizedMatch = {
+						route: endpoint.path,
+						operationId: getOperationId(endpoint, key),
+					};
+				}
+			}
+		}
+	}
+	return parameterizedMatch;
+}
+
 export const router = <Option extends BetterAuthOptions>(
 	ctx: AuthContext,
 	options: Option,
@@ -318,8 +382,9 @@ export const router = <Option extends BetterAuthOptions>(
 	const withSpan = createWithSpan(options);
 	const { api, middlewares } = getEndpoints(ctx, options);
 	const basePath = new URL(ctx.baseURL).pathname;
+	const skipTrailingSlashes = options.advanced?.skipTrailingSlashes ?? false;
 
-	return createRouter(api, {
+	const createdRouter = createRouter(api, {
 		routerContext: ctx,
 		openapi: {
 			disabled: true,
@@ -333,7 +398,7 @@ export const router = <Option extends BetterAuthOptions>(
 			...middlewares,
 		],
 		allowedMediaTypes: ["application/json"],
-		skipTrailingSlashes: options.advanced?.skipTrailingSlashes ?? false,
+		skipTrailingSlashes,
 		async onRequest(req) {
 			//handle disabled paths
 			const disabledPaths = ctx.options.disabledPaths || [];
@@ -367,6 +432,7 @@ export const router = <Option extends BetterAuthOptions>(
 					}
 					if (response && "request" in response) {
 						currentRequest = response.request;
+						await updateActiveHttpRequest(currentRequest);
 					}
 				}
 			}
@@ -448,6 +514,47 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 		},
 	});
+
+	const handler = async (req: Request): Promise<Response> => {
+		const normalizedPath = normalizePathname(req.url, basePath);
+		const method = req.method.toUpperCase();
+		const matched = matchEndpointRoute(
+			api as Record<string, Endpoint>,
+			method,
+			normalizedPath,
+			skipTrailingSlashes,
+		);
+		const spanName = matched ? `${method} ${matched.route}` : method;
+		const initialAttributes: Record<string, string | number | boolean> = matched
+			? {
+					[ATTR_HTTP_ROUTE]: matched.route,
+					[ATTR_OPERATION_ID]: matched.operationId,
+				}
+			: {};
+
+		const execute = () =>
+			withSpan(spanName, initialAttributes, async (span) => {
+				await setActiveHttpSpan(span, req);
+				try {
+					const response = await createdRouter.handler(req);
+					span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, response.status);
+					return response;
+				} finally {
+					await setActiveHttpSpan(null, null);
+				}
+			});
+
+		if (await hasRequestState()) {
+			return execute();
+		}
+		const store: RequestStateWeakMap = new WeakMap();
+		return runWithRequestState(store, execute);
+	};
+
+	return {
+		...createdRouter,
+		handler,
+	};
 };
 
 export {

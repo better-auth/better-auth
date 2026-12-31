@@ -2,6 +2,7 @@ import type { Span } from "@opentelemetry/api";
 import type { BetterAuthOptions } from "../types";
 import { getOpenTelemetryAPI } from "./api";
 import { ATTR_HTTP_RESPONSE_STATUS_CODE } from "./attributes";
+import type { ActiveSpan } from "./noop";
 import { noopWithSpan } from "./noop";
 
 const INSTRUMENTATION_SCOPE = "better-auth";
@@ -55,17 +56,17 @@ function endSpanWithError(span: Span, err: unknown) {
 export function withSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => T,
+	fn: (span: ActiveSpan) => T,
 ): T;
 export function withSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => Promise<T>,
+	fn: (span: ActiveSpan) => Promise<T>,
 ): Promise<T>;
 export function withSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => T | Promise<T>,
+	fn: (span: ActiveSpan) => T | Promise<T>,
 ): T | Promise<T> {
 	const { trace } = getOpenTelemetryAPI();
 	const tracer = trace.getTracer(
@@ -75,7 +76,7 @@ export function withSpan<T>(
 
 	return tracer.startActiveSpan(name, { attributes }, (span) => {
 		try {
-			const result = fn();
+			const result = fn(span);
 			if (result instanceof Promise) {
 				return result
 					.then((value) => {

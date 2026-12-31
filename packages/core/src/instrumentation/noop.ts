@@ -1,5 +1,10 @@
 import type { Span, Tracer } from "@opentelemetry/api";
 
+export interface ActiveSpan {
+	setAttribute(key: string, value: string | number | boolean): void;
+	updateName(name: string): void;
+}
+
 export type OpenTelemetryAPI = Pick<
 	typeof import("@opentelemetry/api"),
 	"trace" | "SpanStatusCode"
@@ -73,23 +78,25 @@ function createNoopOpenTelemetryAPI(): OpenTelemetryAPI {
 export const noopOpenTelemetryAPI: OpenTelemetryAPI =
 	createNoopOpenTelemetryAPI();
 
+const noopActiveSpan: ActiveSpan = createNoopSpan();
+
 /**
  * Executes a function without creating an OpenTelemetry span.
  */
 export function noopWithSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => T,
+	fn: (span: ActiveSpan) => T,
 ): T;
 export function noopWithSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => Promise<T>,
+	fn: (span: ActiveSpan) => Promise<T>,
 ): Promise<T>;
 export function noopWithSpan<T>(
 	_name: string,
 	_attributes: Record<string, string | number | boolean>,
-	fn: () => T | Promise<T>,
+	fn: (span: ActiveSpan) => T | Promise<T>,
 ): T | Promise<T> {
-	return fn();
+	return fn(noopActiveSpan);
 }
