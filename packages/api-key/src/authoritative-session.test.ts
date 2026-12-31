@@ -136,4 +136,74 @@ describe("api-key authoritative session reads", () => {
 		});
 		expect(verified.key?.name).toBe("initial-key");
 	});
+
+	it("preserves API-key-only requests across all management routes when enableSessionForAPIKeys is enabled", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				session: {
+					cookieCache: {
+						enabled: true,
+					},
+				},
+				plugins: [
+					apiKey({
+						enableSessionForAPIKeys: true,
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [apiKeyClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const adminKey = await auth.api.createApiKey({
+			body: {
+				name: "automation-key",
+			},
+			headers,
+		});
+
+		const apiKeyHeaders = new Headers({
+			"x-api-key": adminKey.key,
+		});
+
+		const createdRes = await client.apiKey.create(
+			{ name: "created-via-api-key" },
+			{ headers: apiKeyHeaders },
+		);
+		expect(createdRes.error).toBeNull();
+		const managedKeyId = createdRes.data!.id;
+
+		const getRes = await client.apiKey.get({
+			query: { id: managedKeyId },
+			fetchOptions: { headers: apiKeyHeaders },
+		});
+		expect(getRes.error).toBeNull();
+		expect(getRes.data?.name).toBe("created-via-api-key");
+
+		const listRes = await client.apiKey.list({
+			fetchOptions: { headers: apiKeyHeaders },
+		});
+		expect(listRes.error).toBeNull();
+		expect(
+			listRes.data?.apiKeys.some((entry) => entry.id === managedKeyId),
+		).toBe(true);
+
+		const updateRes = await client.apiKey.update(
+			{ keyId: managedKeyId, name: "updated-via-api-key" },
+			{ headers: apiKeyHeaders },
+		);
+		expect(updateRes.error).toBeNull();
+		expect(updateRes.data?.name).toBe("updated-via-api-key");
+
+		const deleteRes = await client.apiKey.delete(
+			{ keyId: managedKeyId },
+			{ headers: apiKeyHeaders },
+		);
+		expect(deleteRes.error).toBeNull();
+		expect(deleteRes.data?.success).toBe(true);
+	});
 });

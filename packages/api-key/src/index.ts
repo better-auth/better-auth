@@ -12,6 +12,7 @@ import type { PredefinedApiKeyOptions } from "./routes";
 import { createApiKeyRoutes, deleteAllExpiredApiKeys } from "./routes";
 import { validateApiKey } from "./routes/verify-api-key";
 import { apiKeySchema } from "./schema";
+import { markSyntheticApiKeySession } from "./session";
 import type { ApiKeyConfigurationOptions, ApiKeyOptions } from "./types";
 import { getDate } from "./utils";
 import { PACKAGE_VERSION } from "./version";
@@ -260,6 +261,7 @@ export function apiKey(
 						};
 
 						await markSessionOutsideStore(key);
+						await markSyntheticApiKeySession(key);
 						ctx.context.session = session;
 
 						if (ctx.path === "/get-session") {

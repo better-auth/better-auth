@@ -2,7 +2,6 @@ import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import { getAuthoritativeSessionFromCtx } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import {
@@ -12,6 +11,7 @@ import {
 } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
+import { getAuthoritativeApiKeySession } from "../session";
 import type { ApiKey } from "../types";
 import { getDate } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
@@ -279,7 +279,7 @@ export function updateApiKey({
 			// the authoritative store rather than the signed cookie-cache snapshot,
 			// matching create-api-key. A revoked session must not modify a key within
 			// the cookie-cache window.
-			const session = await getAuthoritativeSessionFromCtx(ctx);
+			const session = await getAuthoritativeApiKeySession(ctx);
 			const authRequired = ctx.request || ctx.headers;
 			const user =
 				authRequired && !session
