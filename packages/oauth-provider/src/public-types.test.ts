@@ -309,5 +309,83 @@ describe("public oauth-provider types", () => {
 
 		expectTypeOf(_createAuth).toBeFunction();
 		expectTypeOf(_createAuthWithGeneric).toBeFunction();
+
+		// Legacy explicit first type argument remains OAuthOptions (no breaking change).
+		const _createAuthWithLegacyGeneric = () =>
+			betterAuth({
+				plugins: [
+					oauthProvider<{ loginPage: string; consentPage: string }>({
+						loginPage: "/sign-in",
+						consentPage: "/consent",
+					}),
+					oauthProvider<OAuthOptions<Scope[]>>({
+						loginPage: "/sign-in",
+						consentPage: "/consent",
+						customUserInfoClaims: ({ user }) => {
+							expectTypeOf(user).toEqualTypeOf<
+								User & Record<string, unknown>
+							>();
+							return { sub: user.id };
+						},
+					}),
+				],
+			});
+
+		// Pre-typed OAuthOptions object passed with one argument (no second arg).
+		const typedOAuthOptions: OAuthOptions<Scope[], typeof authOptions> = {
+			loginPage: "/sign-in",
+			consentPage: "/consent",
+			customUserInfoClaims: ({ user }) => {
+				expectTypeOf(user.phoneNumber).toEqualTypeOf<string>();
+				return { phoneNumber: user.phoneNumber };
+			},
+			customIdTokenClaims: ({ user }) => {
+				expectTypeOf(user.phoneNumber).toEqualTypeOf<string>();
+				return { phoneNumber: user.phoneNumber };
+			},
+			customAccessTokenClaims: ({ user }) => {
+				expectTypeOf(user?.phoneNumber).toEqualTypeOf<string | undefined>();
+				return { phoneNumber: user?.phoneNumber };
+			},
+		};
+		const _createAuthWithPreTypedOptions = () =>
+			betterAuth({
+				...authOptions,
+				plugins: [oauthProvider(typedOAuthOptions)],
+			});
+
+		// Default 1-arg call keeps User & Record<string, unknown>.
+		const _createAuthWithDefault = () =>
+			betterAuth({
+				plugins: [
+					oauthProvider({
+						loginPage: "/sign-in",
+						consentPage: "/consent",
+						customUserInfoClaims: ({ user }) => {
+							expectTypeOf(user).toEqualTypeOf<
+								User & Record<string, unknown>
+							>();
+							return { sub: user.id };
+						},
+					}),
+				],
+			});
+
+		// Real type errors in unannotated callbacks must still be rejected.
+		const _rejectInvalidCallback = () =>
+			oauthProvider({
+				loginPage: "/sign-in",
+				consentPage: "/consent",
+				customUserInfoClaims: ({ user }) => {
+					// @ts-expect-error user.name is string, not number
+					const bad: number = user.name;
+					return { bad };
+				},
+			});
+
+		expectTypeOf(_createAuthWithLegacyGeneric).toBeFunction();
+		expectTypeOf(_createAuthWithPreTypedOptions).toBeFunction();
+		expectTypeOf(_createAuthWithDefault).toBeFunction();
+		expectTypeOf(_rejectInvalidCallback).toBeFunction();
 	});
 });

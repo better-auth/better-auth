@@ -1533,10 +1533,61 @@ export type OAuthTokenRevokedEvent = {
  * `additionalFields` and plugin-defined user fields) when `AuthOptions` is
  * narrowed.
  */
-type InferOAuthUser<AuthOptions extends BetterAuthOptions = BetterAuthOptions> =
-	BetterAuthOptions extends AuthOptions
-		? User & Record<string, unknown>
-		: User<AuthOptions["user"], AuthOptions["plugins"]>;
+export type InferOAuthUser<
+	AuthOptions extends BetterAuthOptions = BetterAuthOptions,
+> = BetterAuthOptions extends AuthOptions
+	? User & Record<string, unknown>
+	: User<AuthOptions["user"], AuthOptions["plugins"]>;
+
+type ExtractClaimUser<Callback> =
+	NonNullable<Callback> extends (info: infer Info) => unknown
+		? Info extends { user?: infer U }
+			? Exclude<U, null | undefined> extends User
+				? Exclude<U, null | undefined>
+				: User & Record<string, unknown>
+			: User & Record<string, unknown>
+		: User & Record<string, unknown>;
+
+/**
+ * Accepts an `OAuthOptions` object whose claim callbacks take any `User`
+ * subtype (for example a pre-typed `OAuthOptions<Scope[], typeof authOptions>`
+ * passed to `oauthProvider(opts)` without the second argument).
+ */
+export type OAuthOptionsWithCustomUser<
+	O,
+	Scopes extends readonly Scope[] = Scope[],
+> = Omit<
+	OAuthOptions<Scopes>,
+	"customUserInfoClaims" | "customIdTokenClaims" | "customAccessTokenClaims"
+> & {
+	customUserInfoClaims?: (info: {
+		user: ExtractClaimUser<
+			O extends { customUserInfoClaims?: infer C } ? C : undefined
+		>;
+		scopes: Scopes;
+		jwt: JWTPayload;
+		requestedClaims: string[];
+		grantId?: string;
+	}) => Awaitable<Record<string, any>>;
+	customIdTokenClaims?: (info: {
+		user: ExtractClaimUser<
+			O extends { customIdTokenClaims?: infer C } ? C : undefined
+		>;
+		scopes: Scopes;
+		metadata?: Record<string, any>;
+		grantId?: string;
+	}) => Awaitable<Record<string, any>>;
+	customAccessTokenClaims?: (info: {
+		user?: ExtractClaimUser<
+			O extends { customAccessTokenClaims?: infer C } ? C : undefined
+		> | null;
+		referenceId?: string;
+		scopes: Scopes;
+		resources?: string[];
+		metadata?: Record<string, any>;
+		grantId?: string;
+	}) => Awaitable<Record<string, any>>;
+};
 
 export interface OAuthOptions<
 	Scopes extends readonly Scope[] = InternallySupportedScopes[],

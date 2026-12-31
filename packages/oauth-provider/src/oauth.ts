@@ -69,7 +69,7 @@ import { schema } from "./schema";
 import { DEFAULT_CODE_EXPIRES_IN, readSignedOAuthQuery } from "./signed-query";
 import { STANDARD_CLAIM_NAMES, STANDARD_CLAIMS } from "./standard-claims";
 import { revokeUserTokens, tokenEndpoint } from "./token";
-import type { OAuthOptions, Scope } from "./types";
+import type { OAuthOptions, OAuthOptionsWithCustomUser, Scope } from "./types";
 import {
 	clientRegistrationRequestSchema,
 	RedirectUriSyntaxSchema,
@@ -153,39 +153,25 @@ function getServerContextSignedQueryIssuedAt(value: unknown) {
 // which a larger value pushes beyond what a `Date` or a database column holds.
 const MAX_ACCESS_TOKEN_MAX_EXPIRES_IN = 10 * 365 * 24 * 60 * 60;
 
-/**
- * oAuth 2.1 provider plugin for Better Auth.
- *
- * @see https://better-auth.com/docs/plugins/oauth-provider
- * @param options - The options for the oAuth Provider plugin.
- * @param _authOptions - Optional Better Auth options used for type inference
- * of `user` (including `additionalFields`) in custom claim callbacks.
- * @returns A Better Auth plugin.
- */
-export const oauthProvider = <
-	AuthOptions extends BetterAuthOptions = BetterAuthOptions,
-	O extends OAuthOptions<Scope[], AuthOptions> = OAuthOptions<
-		Scope[],
-		AuthOptions
-	>,
->(
+function createOAuthProvider<O extends Record<string, any> | undefined>(
 	options: O,
-	_authOptions?: AuthOptions | undefined,
-) => {
-	let clientRegistrationAllowedScopes = options.clientRegistrationAllowedScopes;
-	if (options.clientRegistrationDefaultScopes) {
+) {
+	const typedOptions = options as unknown as OAuthOptions<Scope[]>;
+	let clientRegistrationAllowedScopes =
+		typedOptions.clientRegistrationAllowedScopes;
+	if (typedOptions.clientRegistrationDefaultScopes) {
 		const _allowedScopes = clientRegistrationAllowedScopes
 			? new Set([
 					...clientRegistrationAllowedScopes,
-					...options.clientRegistrationDefaultScopes,
+					...typedOptions.clientRegistrationDefaultScopes,
 				])
-			: new Set([...options.clientRegistrationDefaultScopes]);
+			: new Set([...typedOptions.clientRegistrationDefaultScopes]);
 		clientRegistrationAllowedScopes = Array.from(_allowedScopes);
 	}
 
 	// Validate scopes
 	const scopes = new Set(
-		(options.scopes ?? DEFAULT_OAUTH_SCOPES).filter((val) => val.length),
+		(typedOptions.scopes ?? DEFAULT_OAUTH_SCOPES).filter((val) => val.length),
 	);
 	if (clientRegistrationAllowedScopes) {
 		for (const sc of clientRegistrationAllowedScopes) {
@@ -196,7 +182,8 @@ export const oauthProvider = <
 			}
 		}
 	}
-	const acrValuesSupported = options.authenticationContext?.acrValuesSupported;
+	const acrValuesSupported =
+		typedOptions.authenticationContext?.acrValuesSupported;
 	if (
 		acrValuesSupported &&
 		(acrValuesSupported.length === 0 || acrValuesSupported.includes(""))
@@ -205,30 +192,30 @@ export const oauthProvider = <
 			"authenticationContext.acrValuesSupported must list at least one non-empty acr value",
 		);
 	}
-	for (const sc of options.advertisedMetadata?.scopes_supported ?? []) {
+	for (const sc of typedOptions.advertisedMetadata?.scopes_supported ?? []) {
 		if (!scopes?.has(sc)) {
 			throw new BetterAuthError(
 				`advertisedMetadata.scopes_supported ${sc} not found in scopes`,
 			);
 		}
 	}
-	if (options.requireOpenId && !scopes.has("openid")) {
+	if (typedOptions.requireOpenId && !scopes.has("openid")) {
 		throw new BetterAuthError("requireOpenId requires openid in scopes");
 	}
 
 	const configuredResourceIdentifiers = new Set(
-		(options.resources ?? []).map((resource) =>
+		(typedOptions.resources ?? []).map((resource) =>
 			typeof resource === "string" ? resource : resource.identifier,
 		),
 	);
 	for (const [optionName, identifiers] of [
 		[
 			"clientRegistrationDefaultResources",
-			options.clientRegistrationDefaultResources,
+			typedOptions.clientRegistrationDefaultResources,
 		],
 		[
 			"clientRegistrationAllowedResources",
-			options.clientRegistrationAllowedResources,
+			typedOptions.clientRegistrationAllowedResources,
 		],
 	] as const) {
 		for (const identifier of identifiers ?? []) {
@@ -240,7 +227,7 @@ export const oauthProvider = <
 		}
 	}
 
-	for (const resource of options.resources ?? []) {
+	for (const resource of typedOptions.resources ?? []) {
 		if (typeof resource === "string") continue;
 		if (resource.allowedScopes?.length === 0) {
 			throw new BetterAuthError(
@@ -276,10 +263,10 @@ export const oauthProvider = <
 		allowUnauthenticatedClientRegistration: false,
 		allowDynamicClientRegistration: false,
 		disableJwtPlugin: false,
-		storeClientSecret: options.disableJwtPlugin ? "encrypted" : "hashed",
+		storeClientSecret: typedOptions.disableJwtPlugin ? "encrypted" : "hashed",
 		storeTokens: "hashed",
 		grantTypes: ["authorization_code", "client_credentials", "refresh_token"],
-		...(options as unknown as OAuthOptions<Scope[]>),
+		...typedOptions,
 		scopes: Array.from(scopes),
 		claims: Array.from(claims),
 		clientRegistrationAllowedScopes,
@@ -2080,4 +2067,36 @@ export const oauthProvider = <
 				: []),
 		],
 	} satisfies BetterAuthPlugin;
-};
+}
+
+type OAuthProviderPlugin<O extends Record<string, any> | undefined> =
+	ReturnType<typeof createOAuthProvider<O>>;
+
+/**
+ * oAuth 2.1 provider plugin for Better Auth.
+ *
+ * @see https://better-auth.com/docs/plugins/oauth-provider
+ * @param options - The options for the oAuth Provider plugin.
+ * @param authOptions - Optional Better Auth options used for type inference
+ * of `user` (including `additionalFields`) in custom claim callbacks.
+ * @returns A Better Auth plugin.
+ */
+export function oauthProvider<O extends OAuthOptions<Scope[]>>(
+	options: O,
+): OAuthProviderPlugin<O>;
+export function oauthProvider<O extends OAuthOptionsWithCustomUser<O>>(
+	options: O,
+): OAuthProviderPlugin<O>;
+export function oauthProvider<
+	AuthOptions extends BetterAuthOptions = BetterAuthOptions,
+	O extends OAuthOptions<Scope[], AuthOptions> = OAuthOptions<
+		Scope[],
+		AuthOptions
+	>,
+>(options: O, authOptions?: AuthOptions | undefined): OAuthProviderPlugin<O>;
+export function oauthProvider(
+	options: OAuthOptions<Scope[]> | OAuthOptionsWithCustomUser<unknown>,
+	_authOptions?: BetterAuthOptions | undefined,
+) {
+	return createOAuthProvider(options);
+}
