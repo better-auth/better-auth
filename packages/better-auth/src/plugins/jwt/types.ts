@@ -213,7 +213,7 @@ export interface JwtOptions {
 		 * This will override the default createJwk from the database
 		 *
 		 * @param data - The key to create
-		 * @returns The created key
+		 * @returns The created key with `privateKey` in the same format as received
 		 */
 		createJwk?: (
 			data: Omit<Jwk, "id">,
@@ -244,11 +244,11 @@ export type JWKOptions =
 	  }
 	| {
 			alg: "PS256"; // RSA-PSS with SHA-256
-			modulusLength?: number | undefined; // Default to 2048 or higher
+			modulusLength?: number | undefined; // Defaults to 3072, at least 2048
 	  }
 	| {
 			alg: "RS256"; // RSA with SHA-256
-			modulusLength?: number | undefined; // Default to 2048 or higher
+			modulusLength?: number | undefined; // Defaults to 3072, at least 2048
 	  };
 
 export type JWSAlgorithms = JWKOptions["alg"];

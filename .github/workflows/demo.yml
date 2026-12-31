@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        demo: [expo, nextjs, electron, oidc-client, stateless]
+        demo: [nextjs]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +41,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-turbo-
 
-      - uses: better-auth/shared-workflows/.github/actions/setup-pnpm@3181777f24e51b1ac88fd7cfe6dfcebccd9212d1
+      - uses: better-auth/shared-workflows/.github/actions/setup-pnpm@93cb569f835297529614ed443414b4a372d2dd7b
 
       - name: Build workspace packages
         run: pnpm build

@@ -125,17 +125,16 @@ export const generateDrizzleSchema: SchemaGenerator = async ({
 		usePlural: adapterConfig?.usePlural,
 	});
 	const resolvedIndexesByTable = resolveDatabaseSchemaIndexes(
-		Object.keys(tables)
-			.filter((tableKey) => !tables[tableKey]!.disableMigrations)
-			.map((tableKey) => ({
-				fields: tables[tableKey]!.fields,
-				indexes: tables[tableKey]!.indexes,
+		Object.entries(tables)
+			.filter(([, table]) => !table.disableMigrations)
+			.map(([tableKey, table]) => ({
+				fields: table.fields,
+				indexes: table.indexes,
 				tableName: getModelName(tableKey),
 			})),
 	);
 
-	for (const tableKey in tables) {
-		const table = tables[tableKey]!;
+	for (const [tableKey, table] of Object.entries(tables)) {
 		if (table.disableMigrations) continue;
 		const modelName = getModelName(tableKey);
 		const fields = table.fields;
@@ -342,12 +341,6 @@ export const generateDrizzleSchema: SchemaGenerator = async ({
 									name: getDatabaseFieldIndexName(modelName, fieldName, false),
 									on: [fieldName],
 								});
-							} else if (attr.index && attr.unique) {
-								indexes.push({
-									type: "uniqueIndex",
-									name: getDatabaseFieldIndexName(modelName, fieldName, true),
-									on: [fieldName],
-								});
 							}
 
 							if (
@@ -419,8 +412,8 @@ export const generateDrizzleSchema: SchemaGenerator = async ({
 
 	// Build schema object import for defineRelationsPart
 	const schemaObjectKeys: string[] = [];
-	for (const tableKey in tables) {
-		if (tables[tableKey]!.disableMigrations) continue;
+	for (const [tableKey, table] of Object.entries(tables)) {
+		if (table.disableMigrations) continue;
 		const modelName = getModelName(tableKey);
 		schemaObjectKeys.push(modelName);
 	}
@@ -440,8 +433,7 @@ export const generateDrizzleSchema: SchemaGenerator = async ({
 	const relationsMap = new Map<string, RelationDef[]>();
 
 	// Process all tables to build relations
-	for (const tableKey in tables) {
-		const table = tables[tableKey]!;
+	for (const [tableKey, table] of Object.entries(tables)) {
 		if (table.disableMigrations) continue;
 		const modelName = getModelName(tableKey);
 		const modelRelations: RelationDef[] = [];
@@ -778,11 +770,7 @@ function generateImport({
 			(table.indexes?.some((index) => !index.unique) ?? false),
 	);
 	const hasUniqueIndexes = Object.values(tables).some(
-		(table) =>
-			Object.values(table.fields).some(
-				(field) => field.unique && field.index,
-			) ||
-			(table.indexes?.some((index) => index.unique) ?? false),
+		(table) => table.indexes?.some((index) => index.unique) ?? false,
 	);
 	if (hasIndexes) {
 		coreImports.push("index");

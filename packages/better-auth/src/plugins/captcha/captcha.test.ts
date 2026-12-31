@@ -725,32 +725,44 @@ describe("captcha", async () => {
 			});
 		});
 
-		it("should still apply captcha when a protected pathname contains duplicate slashes", async () => {
-			const { auth } = await getTestInstance({
-				plugins: [
-					captcha({
-						provider: "cloudflare-turnstile",
-						secretKey: "xx-secret-key",
-					}),
-				],
-			});
+		it.for([
+			{
+				mount: "the default mount",
+				baseURL: "http://localhost:3000",
+				path: "/api/auth/sign-in//email",
+			},
+			{
+				mount: "a baseURL path mount",
+				baseURL: "http://localhost:3000/custom/auth",
+				path: "/custom/auth/sign-in//email",
+			},
+		])(
+			"should not dispatch a protected pathname with duplicate slashes under $mount",
+			async ({ baseURL, path }) => {
+				const { auth } = await getTestInstance({
+					baseURL,
+					plugins: [
+						captcha({
+							provider: "cloudflare-turnstile",
+							secretKey: "xx-secret-key",
+						}),
+					],
+				});
 
-			const res = await auth.handler(
-				new Request("http://localhost:3000/api/auth/sign-in//email", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({
-						email: "test@test.com",
-						password: "test123456",
+				const res = await auth.handler(
+					new Request(`http://localhost:3000${path}`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							email: "test@test.com",
+							password: "test123456",
+						}),
 					}),
-				}),
-			);
+				);
 
-			expect(res.status).toBe(400);
-			expect(await res.json()).toMatchObject({
-				code: "MISSING_RESPONSE",
-			});
-		});
+				expect(res.status).toBe(404);
+			},
+		);
 
 		it("should still apply captcha when a protected pathname has a trailing slash", async () => {
 			const { auth } = await getTestInstance({
@@ -821,6 +833,118 @@ describe("captcha", async () => {
 			);
 
 			expect(res.status).not.toBe(400);
+		});
+	});
+
+	describe("base path from baseURL", () => {
+		it.for([
+			{
+				name: "the baseURL path",
+				options: { baseURL: "http://localhost:3000/custom/auth" },
+				path: "/custom/auth/sign-in/email",
+			},
+			{
+				name: "the baseURL path over basePath",
+				options: {
+					baseURL: "http://localhost:3000/custom/auth",
+					basePath: "/api/auth",
+				},
+				path: "/custom/auth/sign-in/email",
+			},
+			{
+				name: "the baseURL path with a wildcard entry",
+				options: { baseURL: "http://localhost:3000/custom/auth" },
+				endpoints: ["/sign-in/*"],
+				path: "/custom/auth/sign-in/email",
+			},
+			{
+				name: "the baseURL path with skipTrailingSlashes",
+				options: {
+					baseURL: "http://localhost:3000/custom/auth",
+					advanced: { skipTrailingSlashes: true },
+				},
+				path: "/custom/auth/sign-in/email/",
+			},
+			{
+				name: "the baseURL path with a single-dot segment",
+				options: { baseURL: "http://localhost:3000/custom/auth" },
+				path: "/custom/auth/./sign-in/email",
+			},
+			{
+				name: "the baseURL path with a double-dot segment",
+				options: { baseURL: "http://localhost:3000/custom/auth" },
+				path: "/custom/auth/x/../sign-in/email",
+			},
+			{
+				name: "a dynamic fallback path",
+				options: {
+					baseURL: {
+						allowedHosts: ["app.example.com"],
+						fallback: "http://localhost:3000/custom/auth",
+					},
+				},
+				path: "/custom/auth/sign-in/email",
+			},
+		])(
+			"should apply captcha under the mount from $name",
+			async ({ options, endpoints, path }) => {
+				const { auth } = await getTestInstance({
+					...options,
+					plugins: [
+						captcha({
+							provider: "cloudflare-turnstile",
+							secretKey: "xx-secret-key",
+							endpoints,
+						}),
+					],
+				});
+
+				const res = await auth.handler(
+					new Request(`http://localhost:3000${path}`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							email: "test@test.com",
+							password: "test123456",
+						}),
+					}),
+				);
+
+				expect(res.status).toBe(400);
+				expect(await res.json()).toMatchObject({
+					code: "MISSING_RESPONSE",
+				});
+			},
+		);
+
+		it("should strip the mount only at a path segment boundary", async () => {
+			const { auth } = await getTestInstance({
+				plugins: [
+					captcha({
+						provider: "cloudflare-turnstile",
+						secretKey: "xx-secret-key",
+						endpoints: ["/x/**"],
+					}),
+				],
+			});
+			mockBetterFetch.mockClear();
+
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/authx/sign-in/email", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-captcha-response": "captcha-token",
+					},
+					body: JSON.stringify({
+						email: "test@test.com",
+						password: "test123456",
+					}),
+				}),
+			);
+
+			expect(res.status).toBe(404);
+			expect(mockBetterFetch).not.toHaveBeenCalled();
 		});
 	});
 

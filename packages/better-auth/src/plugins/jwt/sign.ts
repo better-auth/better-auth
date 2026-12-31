@@ -3,7 +3,7 @@ import { BetterAuthError } from "@better-auth/core/error";
 import type { JWTPayload } from "jose";
 import { importJWK, SignJWT } from "jose";
 import { symmetricDecrypt } from "../../crypto";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getDefaultKeyAlg, getJwksAdapter, getKeyAlg } from "./adapter";
 import type { JWSAlgorithms, JwtOptions, ResolvedSigningKey } from "./types";
 import { createJwk, toExpJWT } from "./utils";
 
@@ -124,15 +124,13 @@ export async function resolveSigningKey(
 		}
 		if (overrides.signingAlgorithm !== undefined) {
 			// Legacy rows persisted before the `alg` column existed have
-			// `alg: null` and inherit `keyPairConfig.alg` per schema.ts. Mirror
-			// the same fallback adapter.getLatestKeyByAlg uses so a pinned
-			// (kid, alg) pair where the row matches the configured default
-			// algorithm doesn't spuriously throw.
-			const configAlg = getDefaultKeyAlg(options);
-			const effectiveAlg = key.alg ?? configAlg;
-			if (effectiveAlg !== overrides.signingAlgorithm) {
+			// `alg: null`. Mirror the lookup adapter.getLatestKeyByAlg uses so
+			// a pinned (kid, alg) pair matching the row's own key doesn't
+			// spuriously throw.
+			const keyAlg = getKeyAlg(key, options);
+			if (keyAlg !== overrides.signingAlgorithm) {
 				throw new BetterAuthError(
-					`signJWT: signingKeyId "${overrides.signingKeyId}" has alg "${key.alg ?? `unset (inherits keyPairConfig.alg "${configAlg}")`}" but signingAlgorithm was set to "${overrides.signingAlgorithm}".`,
+					`signJWT: signingKeyId "${overrides.signingKeyId}" has alg "${keyAlg}" but signingAlgorithm was set to "${overrides.signingAlgorithm}".`,
 				);
 			}
 		}
@@ -193,9 +191,23 @@ export async function resolveSigningKey(
 		// provisioned for audience pinning. Falls back to `getLatestKey()`
 		// when no key with the primary alg exists yet (fresh deploy).
 		const primaryAlg = getDefaultKeyAlg(options);
-		key =
-			(await adapter.getLatestKeyByAlg(ctx, primaryAlg)) ??
-			(await adapter.getLatestKey(ctx));
+		key = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
+		if (!key) {
+			const latest = await adapter.getLatestKey(ctx);
+			// A key lazy-minted for a pinned `keyPairConfigs` alg must not
+			// stand in for the primary key, or the first pinned call on an
+			// empty JWKS moves every unpinned token onto that alg. Falling
+			// through mints the primary key below. A custom `getJwks` keyring
+			// is operator-managed and may never return a minted key, so it
+			// keeps reusing its newest key.
+			const latestAlg = latest && getKeyAlg(latest, options);
+			const mintedForPinning =
+				!options?.adapter?.getJwks &&
+				latestAlg !== undefined &&
+				latestAlg !== primaryAlg &&
+				options?.jwks?.keyPairConfigs?.some((c) => c.alg === latestAlg);
+			key = mintedForPinning ? undefined : latest;
+		}
 	}
 
 	if (!key || (key.expiresAt && key.expiresAt < new Date())) {
@@ -224,7 +236,7 @@ export async function resolveSigningKey(
 				);
 			})
 		: key.privateKey;
-	const alg = key.alg ?? getDefaultKeyAlg(options);
+	const alg = getKeyAlg(key, options);
 	const privateKey = await importJWK(JSON.parse(privateWebKey), alg);
 	return { alg, kid: key.id, privateKey };
 }

@@ -12,6 +12,7 @@ import {
 	decodeJwt,
 	exportJWK,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
 	SignJWT,
 } from "jose";
@@ -27,6 +28,7 @@ import { inferAdditionalFields } from "../additional-fields/client";
 import { jwt } from ".";
 import { jwtClient } from "./client";
 import { createCookieCacheSigner } from "./cookie-cache";
+import { signJWT } from "./sign";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
 
@@ -268,13 +270,18 @@ describe("jwt", async () => {
 				alg: "ES512",
 			},
 		},
+		/**
+		 * `n` lengths are the base64url form of a 3072-bit modulus.
+		 *
+		 * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+		 */
 		{
 			keyPairConfig: {
 				alg: "PS256",
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "PS256",
 			},
 		},
@@ -284,7 +291,7 @@ describe("jwt", async () => {
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "RS256",
 			},
 		},
@@ -1100,7 +1107,17 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		if (!token) {
 			throw new Error("Cookie-cache JWT not found");
 		}
+		// The stored RSA key signs RS256, so a PS256 header must not be honored.
+		const rsaPrivateJwk = await exportJWK(rsaKey.privateKey);
+		const pssKey = await importJWK(rsaPrivateJwk, "PS256");
 		const headerSigned = await new SignJWT(decodeJwt(token))
+			.setProtectedHeader({
+				alg: "PS256",
+				kid: "rsa-key-without-alg",
+				typ: SESSION_COOKIE_JWT_TYPE,
+			})
+			.sign(pssKey);
+		const keySigned = await new SignJWT(decodeJwt(token))
 			.setProtectedHeader({
 				alg: "RS256",
 				kid: "rsa-key-without-alg",
@@ -1111,7 +1128,38 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		const signer = createCookieCacheSigner(jwtOptions);
 
 		await expect(signer.verify(ctx, token)).resolves.not.toBeNull();
+		await expect(signer.verify(ctx, keySigned)).resolves.not.toBeNull();
 		await expect(signer.verify(ctx, headerSigned)).resolves.toBeNull();
+	});
+});
+
+describe("jwt - JWKS output", async () => {
+	it("publishes RSA keys without the configured crv", async () => {
+		const options = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
+				keyPairConfigs: [{ alg: "RS256" }],
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(options)],
+		});
+		const ctx = { context: await auth.$context } as GenericEndpointContext;
+		await auth.api.signJWT({ body: { payload: { sub: "u1" } } });
+		await signJWT(ctx, {
+			options,
+			payload: { sub: "u1" },
+			signingAlgorithm: "RS256",
+		});
+
+		const jwks = await auth.api.getJwks();
+		const rsaKey = jwks.keys.find((key) => key.kty === "RSA");
+		expect(rsaKey).toMatchObject({ alg: "RS256" });
+		expect(rsaKey).not.toHaveProperty("crv");
+		expect(jwks.keys.find((key) => key.kty === "OKP")).toMatchObject({
+			alg: "EdDSA",
+			crv: "Ed25519",
+		});
 	});
 });
 
@@ -1159,4 +1207,22 @@ describe("jwt - unresolved issuer and audience", async () => {
 			expect.stringContaining("verifying a JWT without checking its issuer"),
 		);
 	});
+});
+
+/**
+ * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+ */
+it.each<[JWKOptions, number]>([
+	[{ alg: "RS256" }, 3072],
+	[{ alg: "PS256", modulusLength: undefined }, 3072],
+	[{ alg: "RS256", modulusLength: 2048 }, 2048],
+])("generates %o with a %i-bit modulus", async (keyPairConfig, bits) => {
+	const { publicWebKey } = await generateExportedKeyPair({
+		jwks: {
+			keyPairConfig,
+		},
+	});
+	expect(Buffer.from(publicWebKey.n ?? "", "base64url").byteLength * 8).toBe(
+		bits,
+	);
 });

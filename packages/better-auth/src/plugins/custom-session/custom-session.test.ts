@@ -500,6 +500,48 @@ describe("Custom Session Plugin Tests", async () => {
 		expectTypeOf<keyof SessionData>().toEqualTypeOf<"custom">();
 	});
 
+	it("should keep optional user and session fields optional in the client getSession type", async () => {
+		const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
+			{
+				plugins: [
+					customSession(
+						async ({
+							user,
+							session,
+						}): Promise<{
+							role: string;
+							user?: typeof user | undefined;
+							session?: typeof session | null | undefined;
+						}> => {
+							return {
+								role: "guest",
+							};
+						},
+					),
+				],
+			},
+		);
+
+		const client = createAuthClient({
+			baseURL: "http://localhost:3000",
+			plugins: [customSessionClient<typeof auth>()],
+			fetchOptions: { customFetchImpl },
+		});
+
+		const { headers } = await signInWithTestUser();
+		const { data } = await client.getSession({ fetchOptions: { headers } });
+		type SessionData = NonNullable<typeof data>;
+
+		expect(data).toEqual({ role: "guest" });
+		expectTypeOf<{ role: string }>().toExtend<SessionData>();
+		expectTypeOf<
+			NonNullable<SessionData["user"]>["id"]
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			NonNullable<SessionData["session"]>["id"]
+		>().toEqualTypeOf<string>();
+	});
+
 	it("should infer both customSessionClient and inferAdditionalFields when combined", async () => {
 		const { auth } = await getTestInstance({
 			user: {

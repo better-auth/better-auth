@@ -102,9 +102,7 @@ export function getSetCookie(header: string, prevCookie?: string | undefined) {
 		}
 		if (!expires && expiresAt) {
 			const date =
-				expiresAt instanceof Date
-					? expiresAt
-					: new Date(String(expiresAt));
+				expiresAt instanceof Date ? expiresAt : new Date(String(expiresAt));
 			if (!Number.isNaN(date.getTime())) {
 				expires = date;
 			}

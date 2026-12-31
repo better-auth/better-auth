@@ -23,11 +23,15 @@ export function useStore<
 >(store: SomeStore): DeepReadonly<UnwrapNestedRefs<ShallowRef<Value>>> {
 	const state = shallowRef();
 
-	const unsubscribe = store.subscribe((value) => {
-		state.value = value;
-	});
-
-	if (getCurrentScope()) onScopeDispose(unsubscribe);
+	// No window means SSR, where scopes are never disposed and a subscription would outlive the request.
+	if (typeof window === "undefined") {
+		state.value = store.get();
+	} else {
+		const unsubscribe = store.subscribe((value) => {
+			state.value = value;
+		});
+		if (getCurrentScope()) onScopeDispose(unsubscribe);
+	}
 
 	if (process.env.NODE_ENV !== "production") {
 		registerStore(store);

@@ -6,6 +6,7 @@ import type {
 	TokenEndpointSecretAuthentication,
 } from "./token-endpoint-auth";
 import { applyTokenEndpointAuth } from "./token-endpoint-auth";
+import { parseScopeField } from "./utils";
 
 interface ClientCredentialsTokenRequestInput {
 	options: AwaitableFunction<ProviderOptions>;
@@ -113,7 +114,7 @@ export async function clientCredentialsToken({
 		access_token: string;
 		expires_in?: number | undefined;
 		token_type?: string | undefined;
-		scope?: string | undefined;
+		scope?: unknown;
 	}>(tokenEndpoint, {
 		method: "POST",
 		body,
@@ -125,7 +126,7 @@ export async function clientCredentialsToken({
 	const tokens: OAuth2Tokens = {
 		accessToken: data.access_token,
 		tokenType: data.token_type,
-		scopes: data.scope?.split(" "),
+		scopes: data.scope == null ? undefined : parseScopeField(data.scope),
 	};
 
 	if (data.expires_in) {

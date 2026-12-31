@@ -158,7 +158,7 @@ The SIWE plugin accepts the following configuration options:
 * **emailDomainName**: A custom email domain for wallet-derived addresses. If omitted, the plugin uses `{walletAddress}@siwe.placeholder.invalid`
 * **anonymous**: Whether to allow anonymous sign-ins without requiring an email. Default is `true`
 * **getNonce**: Function to generate a globally unique nonce for each sign-in attempt. You must implement this function to return a cryptographically secure ERC-4361 nonce: 8-250 alphanumeric characters. Must return a `Promise<string>`
-* **verifyMessage**: Function to verify the signature over the SIWE message. It only needs to perform signature recovery for the supplied address (e.g. viem's `verifyMessage`) and return `Promise<boolean>` — the plugin independently validates the message's nonce, domain, address, Chain ID, and time bounds before creating a session
+* **verifyMessage**: Function to verify the signature over the SIWE message for the supplied address on the signed Chain ID, for example with viem's `publicClient.verifyMessage`, which also accepts smart contract wallets. Must return `Promise<boolean>`. The plugin independently validates the message's nonce, domain, address, Chain ID, and time bounds before creating a session
 * **ensLookup**: Optional function to lookup ENS names and avatars for Ethereum addresses
 
 ### Client Options
@@ -197,8 +197,13 @@ Here's a complete example showing how to implement SIWE authentication:
 import { betterAuth } from "better-auth";
 import { siwe } from "better-auth/plugins";
 import { generateRandomString } from "better-auth/crypto";
-import { verifyMessage, createPublicClient, http } from "viem";
+import { createPublicClient, http } from "viem";
 import { mainnet } from "viem/chains";
+
+const publicClient = createPublicClient({
+  chain: mainnet,
+  transport: http(),
+});
 
 export const auth = betterAuth({
   database: {
@@ -213,15 +218,15 @@ export const auth = betterAuth({
         // Generate a cryptographically secure random nonce
         return generateRandomString(32, "a-z", "A-Z", "0-9");
       },
-      verifyMessage: async ({ message, signature, address }) => {
+      verifyMessage: async ({ message, signature, address, chainId }) => {
+        // Smart contract wallet signatures are checked on the client's chain
+        if (chainId !== mainnet.id) return false;
         try {
-          // Verify the signature using viem (recommended)
-          const isValid = await verifyMessage({
+          return await publicClient.verifyMessage({
             address: address as `0x${string}`,
             message,
             signature: signature as `0x${string}`,
           });
-          return isValid;
         } catch (error) {
           console.error("SIWE verification failed:", error);
           return false;
@@ -231,17 +236,12 @@ export const auth = betterAuth({
         try {
           // Optional: lookup ENS name and avatar using viem
           // You can use viem's ENS utilities here
-          const client = createPublicClient({
-            chain: mainnet,
-            transport: http(),
-          });
-
-          const ensName = await client.getEnsName({
+          const ensName = await publicClient.getEnsName({
             address: walletAddress as `0x${string}`,
           });
 
           const ensAvatar = ensName
-            ? await client.getEnsAvatar({
+            ? await publicClient.getEnsAvatar({
                 name: ensName,
               })
             : null;

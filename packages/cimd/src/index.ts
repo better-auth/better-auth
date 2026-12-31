@@ -1,8 +1,11 @@
-import type { ClientDiscovery } from "@better-auth/oauth-provider";
+import type {
+	ClientDiscovery,
+	OAuthProviderExtension,
+} from "@better-auth/oauth-provider";
 import { extendOAuthProvider } from "@better-auth/oauth-provider";
 import type { BetterAuthPlugin } from "better-auth";
 import { CIMD_CLIENT_DISCOVERY_ID } from "./client-store";
-import { createCimdResolver } from "./resolver";
+import { createCimdResolver, resolveMetadataStaleIfErrorMs } from "./resolver";
 import type { CimdOptions } from "./types";
 import { isCimdClientIdUrlCandidate } from "./validate-metadata-document";
 import { PACKAGE_VERSION } from "./version";
@@ -27,11 +30,17 @@ export function createCimdClientDiscovery(
 	options: CimdOptions,
 ): ClientDiscovery {
 	const resolver = createCimdResolver(options);
+	const staleIfErrorMs = resolveMetadataStaleIfErrorMs(
+		options.metadataStaleIfError,
+	);
 	return {
 		id: CIMD_CLIENT_DISCOVERY_ID,
 		matches: isCimdClientIdUrlCandidate,
 		resolve: resolver,
 		fetchClientMetadataResource: options.fetchClientMetadataResource,
+		isCrossOriginJwksUriAllowed: options.isCrossOriginJwksUriAllowed,
+		jwksStaleIfError:
+			staleIfErrorMs === null ? undefined : staleIfErrorMs / 1000,
 		discoveryMetadata: { client_id_metadata_document_supported: true },
 	};
 }
@@ -49,13 +58,15 @@ export function createCimdClientDiscovery(
  * and {@link https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration#client-id-metadata-documents | the MCP authorization spec}.
  */
 export const cimd = (options: CimdOptions) => {
-	const discovery = createCimdClientDiscovery(options);
+	const extension = {
+		clientDiscovery: createCimdClientDiscovery(options),
+	} satisfies OAuthProviderExtension;
 
 	return {
 		id: "cimd",
 		version: PACKAGE_VERSION,
 		init(ctx) {
-			extendOAuthProvider(ctx, { clientDiscovery: discovery });
+			extendOAuthProvider(ctx, extension);
 		},
 	} satisfies BetterAuthPlugin;
 };

@@ -473,7 +473,9 @@ describe("oauth-provider extensions", async () => {
 		expect((response.error as { error?: string } | undefined)?.error).toBe(
 			"invalid_client",
 		);
-		expect(responseHeaders?.get("WWW-Authenticate")).toBe("Basic");
+		expect(responseHeaders?.get("WWW-Authenticate")).toBe(
+			'Basic realm="oauth"',
+		);
 	});
 
 	it("authorizes against the resolved record, not the strategy", async () => {
@@ -1024,9 +1026,6 @@ describe("oauth-provider extensions", async () => {
 		expect(metadata.shared_metadata_field).toBe("first");
 	});
 
-	/**
-	 * @see https://www.better-auth.com/docs/plugins/oauth-provider/reference#provider-extensions
-	 */
 	it("warns when two extensions contribute the same metadata key", async () => {
 		const makeMetadataExtensionPlugin = (
 			id: string,

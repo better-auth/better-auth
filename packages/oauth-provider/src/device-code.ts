@@ -24,6 +24,7 @@ import type {
 import type { Confirmation } from "./types/oauth";
 import { ResourceUriSchema } from "./types/zod";
 import {
+	BASIC_CHALLENGE,
 	getAuthEndpointUrl,
 	getClient,
 	getOAuthProviderPlugin,
@@ -182,7 +183,7 @@ async function exchangeOAuthDeviceCode(
 			const resources = requestedResources ?? boundResources;
 			// Validate before the atomic claim: an invalid target must not consume a
 			// one-time code that can still be exchanged with its authorized resources.
-			await resolveResourcePolicy(ctx, input.opts, {
+			const policy = await resolveResourcePolicy(ctx, input.opts, {
 				resource: resources,
 				clientId: authorization.client.clientId,
 				requestedScopes: authorization.scopes,
@@ -201,6 +202,7 @@ async function exchangeOAuthDeviceCode(
 				client: authorization.client,
 				scopes: authorization.scopes,
 				resources,
+				policy,
 			});
 			return { resources, ...dpop };
 		},
@@ -228,7 +230,7 @@ function buildOAuthDeviceGrant() {
 				headers: {
 					"WWW-Authenticate": {
 						description: "Basic client authentication challenge",
-						schema: { type: "string", example: "Basic" },
+						schema: { type: "string", example: BASIC_CHALLENGE },
 					},
 				},
 				content: {
@@ -338,7 +340,7 @@ function buildOAuthDeviceGrant() {
 				clientId: authenticated.clientId,
 				deviceCodeFields: {
 					oauthClientId: authenticated.clientId,
-					resources: toResourceList(resource) ?? null,
+					resources: toResourceList(resource),
 				},
 			};
 		},

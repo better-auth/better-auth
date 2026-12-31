@@ -3,7 +3,6 @@ shiki
 samlify
 libsql
 sqld
-nativewind
 nanostores
 fumadocs
 kysely
@@ -19,7 +18,6 @@ vaul
 embla
 cmdk
 nums
-wouter
 viem
 vitest
 jsxs
@@ -52,3 +50,5 @@ nextjs
 botid
 eusend
 workerd
+sendora
+sendlayer

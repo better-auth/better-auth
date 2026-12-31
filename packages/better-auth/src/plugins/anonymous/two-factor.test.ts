@@ -55,8 +55,6 @@ describe("anonymous linking waits for a pending second factor", () => {
 
 /**
  * A trusted device completes sign-in without another second-factor challenge.
- *
- * @see https://www.better-auth.com/docs/plugins/2fa#trusted-devices
  */
 it.for(["anonymous-first", "two-factor-first"] as const)(
 	"links the anonymous account when a trusted device completes two-factor sign-in (%s)",

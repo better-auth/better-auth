@@ -1,4 +1,5 @@
 import { getCurrentAdapter } from "@better-auth/core/context";
+import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import type { DBAdapter, DBTransactionAdapter } from "better-auth";
@@ -1299,4 +1300,4 @@ export const managedSCIMSchema = {
 			createdAt: { type: "date", required: true },
 		},
 	},
-} as const;
+} satisfies BetterAuthPluginDBSchema;
