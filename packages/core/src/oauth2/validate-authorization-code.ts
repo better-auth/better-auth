@@ -135,11 +135,13 @@ export async function validateAuthorizationCode({
 	additionalParams = {},
 	resource,
 }: ValidateAuthorizationCodeInput) {
+	const resolvedOptions =
+		typeof options === "function" ? await options() : options;
 	const { body, headers: requestHeaders } = await authorizationCodeRequest({
 		code,
 		codeVerifier,
 		redirectURI,
-		options,
+		options: resolvedOptions,
 		authentication,
 		tokenEndpointAuth,
 		tokenEndpoint,
@@ -153,6 +155,9 @@ export async function validateAuthorizationCode({
 		method: "POST",
 		body: body,
 		headers: requestHeaders,
+		...(resolvedOptions.timeout !== undefined
+			? { timeout: resolvedOptions.timeout }
+			: {}),
 	});
 	if (error) {
 		throw error;

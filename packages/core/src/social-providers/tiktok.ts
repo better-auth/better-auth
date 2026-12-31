@@ -175,7 +175,9 @@ export const tiktok = (options: TiktokOptions) => {
 				code,
 				codeVerifier,
 				redirectURI: options.redirectURI || redirectURI,
-				options: {},
+				options: {
+					timeout: options.timeout,
+				},
 				tokenEndpoint,
 				tokenEndpointAuth,
 			});
@@ -185,7 +187,9 @@ export const tiktok = (options: TiktokOptions) => {
 			: async (refreshToken) => {
 					return refreshAccessToken({
 						refreshToken,
-						options: {},
+						options: {
+							timeout: options.timeout,
+						},
 						tokenEndpoint,
 						tokenEndpointAuth,
 					});

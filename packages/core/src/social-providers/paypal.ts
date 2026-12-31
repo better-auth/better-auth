@@ -85,6 +85,7 @@ export const paypal = (options: PayPalOptions) => {
 	const tokenRequestOptions = {
 		clientId: options.clientId,
 		clientSecret: options.clientSecret,
+		timeout: options.timeout,
 	};
 	const tokenEndpointAuth = {
 		method: "client_secret_basic",
