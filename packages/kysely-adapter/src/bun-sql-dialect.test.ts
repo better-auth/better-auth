@@ -261,6 +261,42 @@ describe("BunSqlDialect and Bun.SQL detection", () => {
 		expect(result.insertId).toBe(42n);
 	});
 
+	it("supports mariadb adapter with MySQL SQL compilation and affectedRows metadata", async ({
+		onTestFinished,
+	}) => {
+		const insertResult = Object.assign([] as Record<string, unknown>[], {
+			affectedRows: 2,
+			lastInsertRowid: 99,
+		});
+		const mock = createMockBunSql({
+			adapter: "mariadb",
+			unsafeImpl: async () => insertResult,
+		});
+
+		expect(getKyselyDatabaseType(mock.client)).toBe("mysql");
+
+		const { kysely, databaseType, transaction } = await createKyselyAdapter({
+			database: mock.client,
+		});
+		expect(kysely).not.toBeNull();
+		onTestFinished(() => kysely!.destroy());
+
+		expect(databaseType).toBe("mysql");
+		expect(transaction).toBe(true);
+
+		const result = await kysely!
+			.insertInto("user")
+			.values({ id: "u2" })
+			.executeTakeFirst();
+
+		expect(mock.unsafe).toHaveBeenCalledWith(
+			"insert into `user` (`id`) values (?)",
+			["u2"],
+		);
+		expect(result.numInsertedOrUpdatedRows).toBe(2n);
+		expect(result.insertId).toBe(99n);
+	});
+
 	it("rejects Bun.SQL with the sqlite adapter cleanly with BetterAuthError", async () => {
 		const mock = createMockBunSql({ adapter: "sqlite" });
 
@@ -272,6 +308,30 @@ describe("BunSqlDialect and Bun.SQL detection", () => {
 		await expect(
 			createKyselyAdapter({ database: mock.client }),
 		).rejects.toThrow('Bun.SQL with the "sqlite" adapter is not supported');
+	});
+
+	it("rejects unknown Bun.SQL adapters cleanly with BetterAuthError", async () => {
+		const mock = createMockBunSql({ adapter: "oracle" });
+
+		expect(getKyselyDatabaseType(mock.client)).toBeNull();
+
+		await expect(
+			createKyselyAdapter({ database: mock.client }),
+		).rejects.toThrow(BetterAuthError);
+		await expect(
+			createKyselyAdapter({ database: mock.client }),
+		).rejects.toThrow(
+			'Unsupported Bun.SQL adapter "oracle". Supported adapters are "postgres", "mysql", and "mariadb".',
+		);
+	});
+
+	it("does not detect a callable object missing close() as a Bun.SQL client", () => {
+		const partial = Object.assign(vi.fn(), {
+			reserve: vi.fn(),
+			unsafe: vi.fn(),
+		});
+
+		expect(getKyselyDatabaseType(partial as never)).toBeNull();
 	});
 
 	it("defaults to postgres when options.adapter is omitted", async ({

@@ -25,6 +25,7 @@ import { checkEndpointConflicts } from "../api";
 import { matchesOriginPattern } from "../auth/trusted-origins";
 import { createCookieGetter, getCookies } from "../cookies";
 import { hashPassword, verifyPassword } from "../crypto/password";
+import { isBunSqlDatabase } from "../db/adapter-base";
 import { createInternalAdapter } from "../db/internal-adapter";
 import { DEFAULT_SECRET } from "../utils/constants";
 import { isPromise } from "../utils/is-promise";
@@ -273,7 +274,7 @@ Most of the features of Better Auth will not work correctly.`,
 		adapter: adapter.id,
 		database:
 			typeof options.database === "function" &&
-			!("reserve" in options.database && "unsafe" in options.database)
+			!isBunSqlDatabase(options.database)
 				? "adapter"
 				: getDatabaseType(options.database),
 	});

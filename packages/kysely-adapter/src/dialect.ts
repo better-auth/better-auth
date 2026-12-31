@@ -15,8 +15,10 @@ function isBunSqlClient(db: BetterAuthOptions["database"]): db is BunSqlClient {
 		typeof db === "function" &&
 		"reserve" in db &&
 		"unsafe" in db &&
+		"close" in db &&
 		typeof db.reserve === "function" &&
-		typeof db.unsafe === "function"
+		typeof db.unsafe === "function" &&
+		typeof db.close === "function"
 	);
 }
 
