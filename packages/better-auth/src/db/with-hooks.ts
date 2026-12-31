@@ -102,7 +102,7 @@ export function getWithHooks(
 
 	async function updateWithHooks<T extends Record<string, any>>(
 		data: any,
-		where: Where[],
+		where: Where[] | (() => Where[]),
 		model: BaseModelNames,
 		customUpdateFn?:
 			| {
@@ -149,12 +149,13 @@ export function getWithHooks(
 			? await customUpdateFn.fn(actualData)
 			: null;
 
+		const resolvedWhere = typeof where === "function" ? where() : where;
 		const updated =
 			!customUpdateFn || customUpdateFn.executeMainFn
 				? await (await getCurrentAdapter(adapter)).update<T>({
 						model,
 						update: actualData,
-						where,
+						where: resolvedWhere,
 					})
 				: customUpdated;
 		// Nothing matched, so there is no record to hand to the after hooks.

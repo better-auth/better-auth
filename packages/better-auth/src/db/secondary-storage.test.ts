@@ -1731,14 +1731,15 @@ describe("secondary storage - stale session refresh after revocation", () => {
 		const { user } = await signInWithTestUser();
 		const { internalAdapter } = await auth.$context;
 		const { token } = await internalAdapter.createSession(user.id);
-		expect(store.has(token)).toBe(true);
+		const beforeVeto = store.get(token);
+		expect(beforeVeto).toBeDefined();
 
 		vetoUpdate = true;
 		const updated = await internalAdapter.updateSession(token, {
 			expiresAt: new Date(Date.now() + 60_000),
 		});
 		expect(updated).toBeNull();
-		expect(store.has(token)).toBe(true);
+		expect(store.get(token)).toBe(beforeVeto);
 	});
 
 	it("updates both database and secondary storage when the session is live", async () => {
@@ -1751,7 +1752,7 @@ describe("secondary storage - stale session refresh after revocation", () => {
 		});
 
 		const { user } = await signInWithTestUser();
-		const { internalAdapter } = await auth.$context;
+		const { adapter, internalAdapter } = await auth.$context;
 		const { token } = await internalAdapter.createSession(user.id);
 		const nextExpiry = new Date(Date.now() + 10 * 24 * 3600 * 1000);
 
@@ -1761,6 +1762,13 @@ describe("secondary storage - stale session refresh after revocation", () => {
 		});
 		expect(updated).not.toBeNull();
 		expect(new Date(updated!.expiresAt).getTime()).toBe(nextExpiry.getTime());
+
+		const dbRow = await adapter.findOne<Session>({
+			model: "session",
+			where: [{ field: "token", value: token }],
+		});
+		expect(dbRow).not.toBeNull();
+		expect(new Date(dbRow!.expiresAt).getTime()).toBe(nextExpiry.getTime());
 
 		const rawCached = store.get(token);
 		expect(rawCached).toBeDefined();
@@ -1777,5 +1785,161 @@ describe("secondary storage - stale session refresh after revocation", () => {
 		expect(activeList.find((entry) => entry.token === token)?.expiresAt).toBe(
 			nextExpiry.getTime(),
 		);
+	});
+
+	it("does not recreate a deleted cache entry during refresh if secondary storage already dropped the token", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: {
+				storeSessionInDatabase: true,
+			},
+		});
+
+		const { user } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		const { token } = await internalAdapter.createSession(user.id);
+		store.delete(token);
+
+		const updated = await internalAdapter.updateSession(token, {
+			expiresAt: new Date(Date.now() + 10 * 24 * 3600 * 1000),
+			updatedAt: new Date(),
+		});
+		expect(updated).not.toBeNull();
+		expect(store.has(token)).toBe(false);
+	});
+
+	it("preserves sub-second cached createdAt precision across refresh", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: {
+				storeSessionInDatabase: true,
+			},
+		});
+
+		const { user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+		const { token } = await internalAdapter.createSession(user.id);
+
+		const preciseCreatedAt = new Date("2026-12-31T12:00:00.250Z");
+		const roundedCreatedAt = new Date("2026-12-31T12:00:00.000Z");
+		const cached = safeJSONParse<{ session: Session; user: unknown }>(
+			store.get(token)!,
+		)!;
+		cached.session.createdAt = preciseCreatedAt;
+		store.set(token, JSON.stringify(cached));
+		await adapter.update({
+			model: "session",
+			where: [{ field: "token", value: token }],
+			update: { createdAt: roundedCreatedAt },
+		});
+
+		await internalAdapter.updateSession(token, {
+			expiresAt: new Date(Date.now() + 10 * 24 * 3600 * 1000),
+			updatedAt: new Date(),
+		});
+
+		const afterRefresh = safeJSONParse<{ session: Session; user: unknown }>(
+			store.get(token)!,
+		)!;
+		expect(new Date(afterRefresh.session.createdAt).getTime()).toBe(
+			preciseCreatedAt.getTime(),
+		);
+	});
+
+	it("does not extend a preserved session revoked while session.update.before is running", async () => {
+		const store = new Map<string, string>();
+		let revokeDuringHook: (() => Promise<void>) | null = null;
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: {
+				storeSessionInDatabase: true,
+				preserveSessionInDatabase: true,
+			},
+			databaseHooks: {
+				session: {
+					update: {
+						before: async () => {
+							if (revokeDuringHook) {
+								const fn = revokeDuringHook;
+								revokeDuringHook = null;
+								await fn();
+							}
+						},
+					},
+				},
+			},
+		});
+
+		const { user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+		const { token } = await internalAdapter.createSession(user.id);
+		const nextExpiry = new Date(Date.now() + 10 * 24 * 3600 * 1000);
+
+		revokeDuringHook = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			await internalAdapter.deleteSession(token);
+		};
+
+		const updated = await internalAdapter.updateSession(token, {
+			expiresAt: nextExpiry,
+			updatedAt: new Date(),
+		});
+		expect(updated).toBeNull();
+		expect(store.has(token)).toBe(false);
+
+		const dbRow = await adapter.findOne<Session>({
+			model: "session",
+			where: [{ field: "token", value: token }],
+		});
+		expect(dbRow).not.toBeNull();
+		expect(new Date(dbRow!.expiresAt).getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
+	});
+
+	it("does not resurrect a session when deleteSession races between reading and writing secondary storage during refresh", async () => {
+		const store = new Map<string, string>();
+		let triggerConcurrentDelete: (() => Promise<void>) | null = null;
+		let targetToken = "";
+		const secondaryStorage: SecondaryStorage = {
+			...createStringSecondaryStorage(store),
+			get: async (key) => {
+				const value = store.get(key) ?? null;
+				if (key === targetToken && triggerConcurrentDelete && value !== null) {
+					const fn = triggerConcurrentDelete;
+					triggerConcurrentDelete = null;
+					await fn();
+				}
+				return value;
+			},
+		};
+
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage,
+			session: {
+				storeSessionInDatabase: true,
+			},
+		});
+
+		const { user } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		const { token } = await internalAdapter.createSession(user.id);
+		targetToken = token;
+		triggerConcurrentDelete = () => internalAdapter.deleteSession(token);
+
+		await internalAdapter.updateSession(token, {
+			expiresAt: new Date(Date.now() + 10 * 24 * 3600 * 1000),
+			updatedAt: new Date(),
+		});
+
+		expect(store.has(token)).toBe(false);
+		const activeRaw = store.get(`active-sessions-${user.id}`);
+		if (activeRaw) {
+			const list =
+				safeJSONParse<{ token: string; expiresAt: number }[]>(activeRaw) ?? [];
+			expect(list.some((entry) => entry.token === token)).toBe(false);
+		}
 	});
 });
