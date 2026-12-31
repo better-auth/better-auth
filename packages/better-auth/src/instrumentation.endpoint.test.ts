@@ -567,5 +567,45 @@ describe("endpoints instrumentation", () => {
 				true,
 			);
 		});
+
+		it("still records an onResponse error after a before hook throws a redirect", async () => {
+			const redirectThenFailPlugin: BetterAuthPlugin = {
+				id: "redirect-then-onresponse-error-test",
+				hooks: {
+					before: [
+						{
+							matcher: (ctx) => ctx.path === "/ok",
+							handler: createAuthMiddleware(async (ctx) => {
+								throw ctx.redirect("http://localhost:3000/after-redirect");
+							}),
+						},
+					],
+				},
+				async onResponse() {
+					throw new Error("onResponse failed after redirect");
+				},
+			};
+
+			const instance = await createTestInstance({
+				plugins: [redirectThenFailPlugin],
+			});
+
+			await expect(
+				instance.auth.handler(
+					new Request("http://localhost:3000/api/auth/ok", {
+						method: "GET",
+					}),
+				),
+			).rejects.toThrow("onResponse failed after redirect");
+
+			const span = await waitForSpan((s) => s.name === "GET /ok");
+			expect(span.status).toMatchObject({
+				code: 2,
+				message: "onResponse failed after redirect",
+			});
+			expect(span.events.some((event) => event.name === "exception")).toBe(
+				true,
+			);
+		});
 	});
 });

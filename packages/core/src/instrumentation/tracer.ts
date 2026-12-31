@@ -27,25 +27,34 @@ function isRedirectError(err: unknown): boolean {
 	return false;
 }
 
-const recordedErrorSpans = new WeakSet<ActiveSpan>();
+const recordedErrorsBySpan = new WeakMap<ActiveSpan, Set<unknown>>();
 
-/**
- * Records an error (or 3xx redirect status) on an active span without ending
- * it. Repeated calls for the same span are ignored so errors caught by a
- * router and errors rethrown out of `withSpan` are never double-recorded.
- */
-export function recordSpanError(span: ActiveSpan, err: unknown): void {
-	if (span === noopActiveSpan || recordedErrorSpans.has(span)) {
+function applySpanError(
+	span: ActiveSpan,
+	err: unknown,
+	markRedirectOk: boolean,
+): void {
+	if (span === noopActiveSpan) {
 		return;
 	}
-	recordedErrorSpans.add(span);
+	let seen = recordedErrorsBySpan.get(span);
+	if (seen?.has(err)) {
+		return;
+	}
+	if (!seen) {
+		seen = new Set();
+		recordedErrorsBySpan.set(span, seen);
+	}
+	seen.add(err);
 	const { SpanStatusCode } = getOpenTelemetryAPI();
 	if (isRedirectError(err)) {
 		span.setAttribute(
 			ATTR_HTTP_RESPONSE_STATUS_CODE,
 			(err as { statusCode: number }).statusCode,
 		);
-		span.setStatus({ code: SpanStatusCode.OK });
+		if (markRedirectOk) {
+			span.setStatus({ code: SpanStatusCode.OK });
+		}
 	} else {
 		span.recordException(err as Error);
 		span.setStatus({
@@ -55,8 +64,18 @@ export function recordSpanError(span: ActiveSpan, err: unknown): void {
 	}
 }
 
+/**
+ * Records an error on an active span without ending it. Deduplicates per
+ * `(span, err)` so an error rethrown out of `withSpan` is not recorded twice,
+ * while a later error (e.g. from `onResponse` after a redirect) can still mark
+ * the root span as failed.
+ */
+export function recordSpanError(span: ActiveSpan, err: unknown): void {
+	applySpanError(span, err, false);
+}
+
 function endSpanWithError(span: Span, err: unknown) {
-	recordSpanError(span, err);
+	applySpanError(span, err, true);
 	span.end();
 }
 
