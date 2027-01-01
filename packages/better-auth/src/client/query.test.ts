@@ -854,6 +854,34 @@ describe("useAuthQuery - error handling", () => {
 		await expect(refresh?.text()).resolves.toBe("{}");
 	});
 
+	it("discards the older session result when another signal arrives", async () => {
+		const pending: ((response: Response) => void)[] = [];
+		const $fetch = createFetch({
+			baseURL: "http://localhost:3000",
+			customFetchImpl: () =>
+				new Promise<Response>((resolve) => pending.push(resolve)),
+		});
+		const { session, $sessionSignal } = getSessionAtom($fetch);
+		const unsubscribe = session.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const signedIn = { user: { id: "1" }, session: { id: "s" } };
+		pending.shift()!(Response.json(signedIn));
+		await vi.advanceTimersByTimeAsync(0);
+
+		$sessionSignal.set(true);
+		await vi.advanceTimersByTimeAsync(0);
+		$sessionSignal.set(false);
+		pending.shift()!(Response.json({ session: null, user: null }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(session.get().data).toEqual(signedIn);
+		expect(pending).toHaveLength(1);
+
+		pending.shift()!(Response.json(signedIn));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(session.get().isRefetching).toBe(false);
+		unsubscribe();
+	});
+
 	it("should revalidate after the session signal changes", async () => {
 		let fetchCount = 0;
 		let resolveSessionRequest: ((response: Response) => void) | undefined;
