@@ -210,7 +210,7 @@ export async function resolveSigningKey(
 		}
 	}
 
-	if (!key || (key.expiresAt && key.expiresAt < new Date())) {
+	if (!key || (key.expiresAt && key.expiresAt <= new Date())) {
 		// Only auto-mint when neither override was specified — preserves the
 		// historical "lazy first-key" behavior without surprising callers
 		// who explicitly pinned a key/alg.
