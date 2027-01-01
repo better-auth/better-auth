@@ -2900,16 +2900,19 @@ describe("cookies getSetCookie", () => {
 		"better-auth.session_data": { value: "xyz", expires: null },
 	});
 
-	it("removes a stored cookie when the server sends Max-Age=0", () => {
-		const result = getSetCookie(
-			"better-auth.session_data=; Max-Age=0; Path=/",
-			stored,
-		);
-		expect(JSON.parse(result)).toEqual({
-			"better-auth.session_token": { value: "abc", expires: null },
-		});
-		expect(getCookie(result)).toBe("better-auth.session_token=abc");
-	});
+	it.for([0, -1])(
+		"removes a stored cookie when the server sends Max-Age=%i",
+		(maxAge) => {
+			const result = getSetCookie(
+				`better-auth.session_data=; Max-Age=${maxAge}; Path=/`,
+				stored,
+			);
+			expect(JSON.parse(result)).toEqual({
+				"better-auth.session_token": { value: "abc", expires: null },
+			});
+			expect(getCookie(result)).toBe("better-auth.session_token=abc");
+		},
+	);
 
 	it("removes a stored cookie when the server sends a past Expires", () => {
 		const result = getSetCookie(
