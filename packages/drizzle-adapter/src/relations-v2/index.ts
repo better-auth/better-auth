@@ -14,7 +14,7 @@ import {
 } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
-import type { SQL } from "drizzle-orm";
+import type { Column, SQL } from "drizzle-orm";
 import {
 	and,
 	asc,
@@ -44,6 +44,7 @@ import {
 	escapeLikePattern,
 	insensitiveEq,
 	insensitiveInArray,
+	insensitiveJson,
 	insensitiveNe,
 	insensitiveNotInArray,
 } from "../query-builders";
@@ -269,7 +270,23 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 		(relationKeysByModel ??= buildRelationKeysByModel(db._?.relations));
 	const createCustomAdapter =
 		(db: DB, inTransaction = false): AdapterFactoryCustomizeAdapterCreator =>
-		({ getFieldName, getDefaultModelName, options, schema: baSchema }) => {
+		({
+			getFieldName,
+			getFieldAttributes,
+			getDefaultModelName,
+			options,
+			schema: baSchema,
+		}) => {
+			const whereCondition = (column: Column, w: Where, model: string) => {
+				if (
+					w.mode === "insensitive" &&
+					getFieldAttributes({ model, field: w.field }).type === "json"
+				) {
+					const json = insensitiveJson(column, w, config.provider);
+					if (json) return json;
+				}
+				return applyWhereOperator(column, w, w.field, config.provider);
+			};
 			if (
 				config.provider === "mysql" &&
 				options.advanced?.database?.generateId === false &&
@@ -517,7 +534,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						return [];
 					}
 					const { column } = resolveColumn(model, modelKey, w);
-					return [applyWhereOperator(column, w, w.field, config.provider)];
+					return [whereCondition(column, w, modelKey)];
 				}
 				const andGroup = where.filter(
 					(w) => w.connector === "AND" || !w.connector,
@@ -527,13 +544,13 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const andClause = and(
 					...andGroup.map((w) => {
 						const { column } = resolveColumn(model, modelKey, w);
-						return applyWhereOperator(column, w, w.field, config.provider);
+						return whereCondition(column, w, modelKey);
 					}),
 				);
 				const orClause = or(
 					...orGroup.map((w) => {
 						const { column } = resolveColumn(model, modelKey, w);
-						return applyWhereOperator(column, w, w.field, config.provider);
+						return whereCondition(column, w, modelKey);
 					}),
 				);
 
@@ -555,11 +572,11 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 
 				// The object filter cannot express an ESCAPE clause (LIKE) or portable
 				// case-insensitive matching, so those conditions go through `RAW`.
-				// applyWhereOperator builds the same SQL as the non-relational path,
+				// whereCondition builds the same SQL as the non-relational path,
 				// and the callback form lets Drizzle supply the aliased column.
 				const rawCondition = (w: Where, field: string) => ({
 					RAW: (table: Record<string, any>) =>
-						applyWhereOperator(table[field], w, w.field, config.provider),
+						whereCondition(table[field], w, modelKey),
 				});
 
 				const convertWhereToColumn = (w: Where) => {

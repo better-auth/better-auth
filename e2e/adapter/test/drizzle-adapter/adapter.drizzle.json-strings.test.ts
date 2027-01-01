@@ -39,6 +39,7 @@ describe.each(["json", "jsonb"] as const)("Drizzle PostgreSQL %s", (type) => {
 		drizzleAdapter(postgres(client, { schema }), { provider: "pg", schema })(
 			options,
 		),
+		"drizzle",
 	);
 });
 
@@ -67,6 +68,8 @@ describe("Drizzle MySQL JSON", () => {
 			provider: "mysql",
 			schema,
 		})(options),
+		"drizzle",
+		"serialized",
 	);
 });
 
@@ -89,5 +92,7 @@ describe("Drizzle SQLite JSON mode", () => {
 		drizzleAdapter(sqlite(db, { schema }), { provider: "sqlite", schema })(
 			options,
 		),
+		"drizzle",
+		"serialized",
 	);
 });

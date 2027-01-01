@@ -367,42 +367,44 @@ export const kyselyAdapter = (
 
 					const expr = (eb: any) => {
 						if (
-							isInsensitive &&
+							mode === "insensitive" &&
 							(config?.type === "postgres" || config?.type === "mysql") &&
 							getFieldAttributes({ model: modelKey, field: _field }).type ===
 								"json"
 						) {
-							// Compare JSON strings with their quotes so "1" cannot match the number 1.
 							const column = sql.ref(`${model}.${field}`);
 							const lhs =
 								config.type === "postgres"
 									? sql`LOWER(${column}::jsonb::text)`
 									: sql`LOWER(${column})`;
 							const rhs = (item: string) => sql`LOWER(${JSON.stringify(item)})`;
-							if (operator === "in" || operator === "not_in") {
-								// MySQL receives one serialized array from the factory.
-								const items: unknown =
-									config.type === "mysql" && typeof value === "string"
-										? JSON.parse(value)
-										: value;
+							if (
+								isInsensitive &&
+								(operator === "in" || operator === "not_in")
+							) {
+								const items = Array.isArray(value) ? value : [value];
+								if (!items.length)
+									return operator === "in" ? sql`false` : sql`true`;
+								return eb(
+									lhs,
+									operator === "in" ? "in" : "not in",
+									items.map(rhs),
+								);
+							}
+							if (operator === "eq" || operator === "ne") {
+								const comparison = operator === "eq" ? "=" : "<>";
+								if (typeof value === "string")
+									return eb(lhs, comparison, rhs(value));
 								if (
-									Array.isArray(items) &&
-									items.every((item) => typeof item === "string")
+									config.type === "mysql" &&
+									(value === null || Array.isArray(value))
 								) {
-									if (!items.length)
-										return operator === "in" ? sql`false` : sql`true`;
 									return eb(
-										lhs,
-										operator === "in" ? "in" : "not in",
-										items.map(rhs),
+										column,
+										comparison,
+										sql`JSON_EXTRACT(${JSON.stringify(value)}, '$')`,
 									);
 								}
-							}
-							if (
-								typeof value === "string" &&
-								(operator === "eq" || operator === "ne")
-							) {
-								return eb(lhs, operator === "eq" ? "=" : "<>", rhs(value));
 							}
 						}
 						const f = `${model}.${field}`;
@@ -1098,6 +1100,16 @@ export const kyselyAdapter = (
 	adapterOptions = {
 		config: {
 			adapterId: "kysely",
+			customTransformInput: ({ data, fieldAttributes, where }) => {
+				if (
+					config?.type === "mysql" &&
+					where?.mode === "insensitive" &&
+					fieldAttributes.type === "json" &&
+					["eq", "ne", "in", "not_in"].includes(where.operator ?? "eq")
+				)
+					return where.value;
+				return data;
+			},
 			adapterName: "Kysely Adapter",
 			usePlural: config?.usePlural,
 			debugLogs: config?.debugLogs,

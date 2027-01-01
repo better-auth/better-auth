@@ -352,6 +352,28 @@ describe("createAdapterFactory atomic primitives", () => {
 	});
 });
 
+it("passes the original filter to input transforms alongside its serialized JSON value", async () => {
+	const input = vi.fn(({ data }: { data: unknown }) => data);
+	const adapter = createAdapterFactory({
+		config: {
+			adapterId: "test",
+			supportsJSON: false,
+			customTransformInput: input,
+		},
+		adapter: () => createCustomAdapter(),
+	})({ user: { additionalFields: { metadata: { type: "json" } } } });
+	const filter = {
+		field: "metadata",
+		operator: "in",
+		value: ["Ada"],
+		mode: "insensitive",
+	} satisfies Where;
+	await adapter.findMany({ model: "user", where: [filter] });
+	expect(input).toHaveBeenCalledWith(
+		expect.objectContaining({ data: '["Ada"]', where: filter }),
+	);
+});
+
 /**
  * @see https://github.com/better-auth/better-auth/issues/11737
  */

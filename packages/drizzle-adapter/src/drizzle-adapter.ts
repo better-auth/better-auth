@@ -46,6 +46,7 @@ import {
 	escapeLikePattern,
 	insensitiveEq,
 	insensitiveInArray,
+	insensitiveJson,
 	insensitiveNe,
 	insensitiveNotInArray,
 } from "./query-builders";
@@ -373,44 +374,18 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					}
 					return field;
 				};
-				const insensitiveJson = (w: Where, column: Column) => {
+				const jsonFilter = (w: Where, column: Column) => {
 					if (
-						w.mode !== "insensitive" ||
-						column.dataType !== "json" ||
-						getFieldAttributes({ model: modelKey, field: w.field }).type !==
+						w.mode === "insensitive" &&
+						getFieldAttributes({ model: modelKey, field: w.field }).type ===
 							"json"
 					)
-						return;
-					// Lower the JSON representation, keeping the quotes that distinguish "1" from 1.
-					const lhs =
-						config.provider === "pg"
-							? sql`LOWER(${column}::jsonb::text)`
-							: sql`LOWER(${column})`;
-					const rhs = (value: string) =>
-						sql`LOWER(${sql.param(value, column)})`;
-					const { operator = "eq", value } = w;
-					if (operator === "in" || operator === "not_in") {
-						// The factory serializes the entire list outside PostgreSQL.
-						const items: unknown =
-							typeof value === "string" && config.provider !== "pg"
-								? JSON.parse(value)
-								: value;
-						if (
-							Array.isArray(items) &&
-							items.every((item) => typeof item === "string")
-						) {
-							const compare = operator === "in" ? inArray : notInArray;
-							return compare(lhs, items.map(rhs));
-						}
-					}
-					if (
-						typeof value === "string" &&
-						(operator === "eq" || operator === "ne")
-					) {
-						return operator === "eq"
-							? eq(lhs, rhs(value))
-							: ne(lhs, rhs(value));
-					}
+						return insensitiveJson(
+							column,
+							w,
+							config.provider,
+							config.provider !== "pg",
+						);
 				};
 				if (!where) return [];
 				if (where.length === 1) {
@@ -419,7 +394,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						return [];
 					}
 					const field = resolveFieldName(w);
-					const json = insensitiveJson(w, schemaModel[field]);
+					const json = jsonFilter(w, schemaModel[field]);
 					if (json) return [json];
 					const mode = w.mode ?? "sensitive";
 					const isInsensitive =
@@ -556,7 +531,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const andClause = and(
 					...andGroup.map((w) => {
 						const field = resolveFieldName(w);
-						const json = insensitiveJson(w, schemaModel[field]);
+						const json = jsonFilter(w, schemaModel[field]);
 						if (json) return json;
 						const mode = w.mode ?? "sensitive";
 						const isInsensitive =
@@ -676,7 +651,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const orClause = or(
 					...orGroup.map((w) => {
 						const field = resolveFieldName(w);
-						const json = insensitiveJson(w, schemaModel[field]);
+						const json = jsonFilter(w, schemaModel[field]);
 						if (json) return json;
 						const mode = w.mode ?? "sensitive";
 						const isInsensitive =
@@ -1334,7 +1309,22 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					? true
 					: false,
 			supportsArrays: config.provider === "pg" ? true : false,
-			customTransformInput: ({ data, fieldAttributes, model, field }) => {
+			customTransformInput: ({
+				data,
+				fieldAttributes,
+				model,
+				field,
+				where,
+			}) => {
+				if (
+					where?.mode === "insensitive" &&
+					fieldAttributes.type === "json" &&
+					config.provider !== "pg" &&
+					["eq", "ne", "in", "not_in"].includes(where.operator ?? "eq")
+				) {
+					const column = (config.schema || db._.fullSchema)?.[model]?.[field];
+					if (column?.dataType === "json") return where.value;
+				}
 				if (fieldAttributes.type !== "date") return data;
 				const schema = config.schema || db._.fullSchema;
 				return toDriverDate(data, schema?.[model]?.[field], config.provider);

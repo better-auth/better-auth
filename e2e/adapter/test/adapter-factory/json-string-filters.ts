@@ -12,9 +12,14 @@ export const options = {
 } satisfies BetterAuthOptions;
 
 export const seed = `INSERT INTO json_sample VALUES
-	('a', '"Ada"'), ('b', '"1"'), ('c', '1'), ('d', '"Adams"'), ('e', NULL)`;
+	('a', '"Ada"'), ('b', '"1"'), ('c', '1'), ('d', '"Adams"'), ('e', NULL),
+	('f', 'null'), ('g', '"null"'), ('h', '[1]'), ('i', '"[1]"')`;
 
-export function jsonStringFilters(adapter: DBAdapter) {
+export function jsonStringFilters(
+	adapter: DBAdapter,
+	kind: "drizzle" | "kysely",
+	storage: "serialized" | "native" | "mysql" = "native",
+) {
 	const ids = async (where: Where[]) => {
 		const rows = await adapter.findMany<{ id: string }>({
 			model: "user",
@@ -30,12 +35,26 @@ export function jsonStringFilters(adapter: DBAdapter) {
 	 * @see https://dev.mysql.com/doc/refman/8.4/en/json.html
 	 */
 	it.each([
+		{ operator: "eq", value: "NULL", expected: ["g"] },
+		{ operator: "eq", value: "[1]", expected: ["i"] },
 		{ operator: "eq", value: "ADA", expected: ["a"] },
-		{ operator: "ne", value: "ADA", expected: ["b", "c", "d"] },
+		{
+			operator: "ne",
+			value: "ADA",
+			expected: ["b", "c", "d", "f", "g", "h", "i"],
+		},
 		{ operator: "in", value: ["ADA", "1"], expected: ["a", "b"] },
-		{ operator: "not_in", value: ["ADA", "1"], expected: ["c", "d"] },
+		{
+			operator: "not_in",
+			value: ["ADA", "1"],
+			expected: ["c", "d", "f", "g", "h", "i"],
+		},
 		{ operator: "in", value: [], expected: [] },
-		{ operator: "not_in", value: [], expected: ["a", "b", "c", "d", "e"] },
+		{
+			operator: "not_in",
+			value: [],
+			expected: ["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+		},
 	] satisfies (Pick<Where, "operator" | "value"> & { expected: string[] })[])(
 		"compares JSON strings with insensitive $operator $value",
 		async ({ operator, value, expected }) => {
@@ -46,6 +65,52 @@ export function jsonStringFilters(adapter: DBAdapter) {
 			).toEqual(expected);
 		},
 	);
+
+	if (storage !== "native") {
+		it.each([
+			...(storage === "serialized"
+				? [{ value: null, match: "f", other: "g" }]
+				: []),
+			{ value: [1], match: "h", other: "i" },
+		])(
+			"does not quote a serialized $value a second time",
+			async ({ value, match, other }) => {
+				const filter = {
+					field: "metadata",
+					mode: "insensitive",
+					value,
+				} as const;
+				expect(await ids([filter])).toEqual([match]);
+				const rest = await ids([{ ...filter, operator: "ne" }]);
+				expect(rest).toContain(other);
+				expect(rest).not.toContain(match);
+			},
+		);
+	}
+
+	it("keeps the adapter's scalar not_in behavior", async () => {
+		const result = ids([
+			{
+				field: "metadata",
+				operator: "not_in",
+				mode: "insensitive",
+				value: "ADA",
+			},
+		]);
+		if (kind === "drizzle") {
+			await expect(result).rejects.toThrow(/must be an array/);
+		} else {
+			await expect(result).resolves.toEqual([
+				"b",
+				"c",
+				"d",
+				"f",
+				"g",
+				"h",
+				"i",
+			]);
+		}
+	});
 
 	/** @see https://github.com/better-auth/better-auth/issues/7271 */
 	it("keeps JSON strings distinct from numbers in grouped filters", async () => {

@@ -24,7 +24,7 @@ describe.each(["json", "jsonb"])("Kysely PostgreSQL %s", (type) => {
 		await pool.query(seed);
 	});
 	afterAll(() => db.destroy());
-	jsonStringFilters(kyselyAdapter(db, { type: "postgres" })(options));
+	jsonStringFilters(kyselyAdapter(db, { type: "postgres" })(options), "kysely");
 });
 
 describe("Kysely MySQL JSON", () => {
@@ -44,5 +44,9 @@ describe("Kysely MySQL JSON", () => {
 		await pool.promise().query(seed);
 	});
 	afterAll(() => db.destroy());
-	jsonStringFilters(kyselyAdapter(db, { type: "mysql" })(options));
+	jsonStringFilters(
+		kyselyAdapter(db, { type: "mysql" })(options),
+		"kysely",
+		"serialized",
+	);
 });

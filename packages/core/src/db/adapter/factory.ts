@@ -612,6 +612,7 @@ export const createAdapterFactory =
 				if (config.customTransformInput) {
 					newValue = config.customTransformInput({
 						data: newValue,
+						where: w,
 						fieldAttributes: fieldAttr,
 						field: fieldName,
 						model: getModelName(model),
