@@ -146,8 +146,10 @@ describe("select with custom field names", () => {
 		).toStrictEqual([{ username: "ada" }]);
 	});
 
-	it("returns the selected additional field after create", async () => {
-		const adapter = createTestAdapter({ adapter: createCustomAdapter() });
+	it("passes schema keys to create and returns only the selected field", async () => {
+		const driver = createCustomAdapter();
+		const create = vi.spyOn(driver, "create");
+		const adapter = createTestAdapter({ adapter: driver });
 
 		const result = await adapter.create({
 			model,
@@ -155,7 +157,48 @@ describe("select with custom field names", () => {
 			select: ["attempt_count"],
 		});
 
+		expect(create).toHaveBeenCalledWith(
+			expect.objectContaining({ select: ["attempts"] }),
+		);
 		expect(result).toStrictEqual({ attempts: 2 });
+	});
+
+	it("leaves create unprojected when the selection is empty", async () => {
+		const driver = createCustomAdapter();
+		const create = vi.spyOn(driver, "create");
+		const adapter = createTestAdapter({ adapter: driver });
+
+		const result = await adapter.create({
+			model,
+			data: { value: "kept", attempts: 2 },
+			select: [],
+		});
+
+		expect(create.mock.calls[0]?.[0].select).toBeUndefined();
+		expect(result).toMatchObject({ value: "kept", attempts: 2 });
+	});
+
+	it("passes column names through when output transforms are disabled", async () => {
+		const driver = createCustomAdapter();
+		const create = vi.spyOn(driver, "create");
+		const adapter = createAdapterFactory<BetterAuthOptions>({
+			config: { adapterId: "test-adapter", disableTransformOutput: true },
+			adapter: () => driver,
+		})({ user: { fields: { name: "full_name" } } });
+
+		const result = await adapter.create({
+			model: "user",
+			data: { name: "Ada", email: "ada@example.com" },
+			select: ["full_name"],
+		});
+
+		expect(create).toHaveBeenCalledWith(
+			expect.objectContaining({ select: ["full_name"] }),
+		);
+		expect(result).toMatchObject({
+			full_name: "Ada",
+			email: "ada@example.com",
+		});
 	});
 });
 

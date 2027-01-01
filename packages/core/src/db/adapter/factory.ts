@@ -946,6 +946,7 @@ export const createAdapterFactory =
 					`${formatMethod("create")} ${formatAction("Parsed Input")}:`,
 					{ model, data },
 				);
+				select = normalizeSelect(modelKey, select);
 				const res = await withSpan(
 					`db create ${model}`,
 					{
@@ -957,6 +958,7 @@ export const createAdapterFactory =
 							data,
 							model,
 							modelKey,
+							...(select?.length ? { select } : {}),
 						}),
 				);
 				debugLog(
@@ -970,7 +972,7 @@ export const createAdapterFactory =
 					transformed = await transformOutput(
 						res as any,
 						modelKey,
-						normalizeSelect(modelKey, select),
+						select,
 						undefined,
 					);
 				}
