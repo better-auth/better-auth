@@ -17,6 +17,7 @@ import {
 	getPrismaClient,
 	incrementMigrationCount,
 } from "./get-prisma-client";
+import { jsonMembershipTestSuite } from "./json-membership-test-suite";
 import { pushPrismaSchema } from "./push-prisma-schema";
 
 const dialect = "mysql";
@@ -37,6 +38,7 @@ const { execute } = await testAdapter({
 		destroyPrismaClient({ migrationCount: migrationCount - 1, dialect });
 	},
 	tests: [
+		jsonMembershipTestSuite(dialect),
 		normalTestSuite(),
 		transactionsTestSuite(),
 		authFlowTestSuite(),

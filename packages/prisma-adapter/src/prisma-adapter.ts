@@ -17,6 +17,7 @@ import { BetterAuthError } from "@better-auth/core/error";
 import {
 	findObjectIdModels,
 	findPrismaSchemaProblems,
+	getPrismaFieldType,
 	readPrismaDataModel,
 } from "./schema-check";
 
@@ -74,6 +75,7 @@ type PrismaClientInternal = {
 	) => Promise<any>;
 } & {
 	[model: string]: {
+		fields?: Record<string, { typeName: string }>;
 		create: (data: any) => Promise<any>;
 		findFirst: (data: any) => Promise<any>;
 		findMany: (data: any) => Promise<any>;
@@ -85,7 +87,8 @@ type PrismaClientInternal = {
 };
 
 export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
-	const objectIdModels = findObjectIdModels(readPrismaDataModel(prisma));
+	const dataModel = readPrismaDataModel(prisma);
+	const objectIdModels = findObjectIdModels(dataModel);
 	let lazyOptions: BetterAuthOptions | null = null;
 	const createCustomAdapter =
 		(
@@ -326,11 +329,18 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							OR: [{ [fieldName]: null }, { [fieldName]: { isSet: false } }],
 						};
 					}
-					if (
-						(w.operator === "in" || w.operator === "not_in") &&
-						Array.isArray(w.value)
-					) {
-						const filtered = w.value.filter((v) => v != null);
+					const { operator } = w;
+					const membership = operator === "in" || operator === "not_in";
+					const jsonMembership =
+						membership &&
+						getFieldAttributes({ model, field: w.field }).type === "json";
+					// The factory serializes the whole list for adapters without native JSON support.
+					const values: unknown =
+						jsonMembership && typeof w.value === "string"
+							? JSON.parse(w.value)
+							: w.value;
+					if (membership && Array.isArray(values)) {
+						const filtered = values.filter((v) => v != null);
 						if (filtered.length === 0) {
 							if (w.operator === "in") {
 								return {
@@ -343,7 +353,28 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 								return {};
 							}
 						}
-						const prismaOp = operatorToPrismaOperator(w.operator);
+						if (jsonMembership) {
+							// Prisma's JsonFilter supports equals but has no in or notIn.
+							// Use the mapped field reference before falling back to runtime metadata or CLI defaults.
+							const modelName = getModelName(model);
+							const type =
+								db[modelName]?.fields?.[fieldName]?.typeName ??
+								getPrismaFieldType(dataModel, modelName, fieldName);
+							const asText = type
+								? type === "String"
+								: config.provider === "sqlite" || config.provider === "mysql";
+							const matches = filtered.map((value) => {
+								if (!asText) return { [fieldName]: { equals: value } };
+								if (typeof value !== "string") {
+									return { [fieldName]: { equals: JSON.stringify(value) } };
+								}
+								return {
+									[fieldName]: { equals: toPrismaValue(value), ...modeFilter },
+								};
+							});
+							return w.operator === "in" ? { OR: matches } : { NOT: matches };
+						}
+						const prismaOp = operatorToPrismaOperator(operator);
 						return {
 							[fieldName]: {
 								[prismaOp]: filtered.map(toPrismaValue),
@@ -928,7 +959,6 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 	return (options: BetterAuthOptions): DBAdapter<BetterAuthOptions> => {
 		lazyOptions = options;
 		const instance = adapter(options);
-		const dataModel = readPrismaDataModel(prisma);
 		if (dataModel) {
 			const schemaCheck = createSchemaCheck(
 				() => findPrismaSchemaProblems(dataModel, options, config.usePlural),
