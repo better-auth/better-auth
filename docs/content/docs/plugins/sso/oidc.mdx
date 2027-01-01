@@ -158,7 +158,9 @@ If users register their own providers, keep per-provider callbacks. They limit m
 
 ## IdP-initiated sign-in
 
-To accept callbacks that arrive at `/sso/callback/{providerId}` without `state`, set `oidcConfig.allowIdpInitiated: true`. Better Auth discards the IdP's code and starts a new authorization request with a fresh `state` and PKCE verifier.
+To accept callbacks that arrive at `/sso/callback/{providerId}` without `state`, set `oidcConfig.allowIdpInitiated: true`. If the callback includes a code, Better Auth discards it and starts a new authorization request with a fresh `state` and PKCE verifier.
+
+If an opted-in provider sends an error instead of a code and omits `state`, Better Auth forwards `error` and the optional `error_description` to `onAPIError.errorURL` or the default error route. It does not restart sign-in or create a session.
 
 Set it on a provider in [`defaultSSO`](/docs/plugins/sso#configure-providers-in-code), because `/sso/register` and `/sso/update-provider` silently drop it.
 
