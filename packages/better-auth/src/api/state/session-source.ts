@@ -30,3 +30,26 @@ export async function isSessionOutsideStore(token: string) {
 	const tokens = await getTokensOutsideStore().catch(() => null);
 	return tokens?.has(token) ?? false;
 }
+
+/**
+ * Last session object verified via an authoritative read during the current
+ * request so chained middlewares can avoid redundant store lookups.
+ */
+const { get: getAuthoritativeSessionRef } = defineRequestState<{
+	session: unknown;
+}>(() => ({ session: null }));
+
+export async function markAuthoritativeSession(session: unknown) {
+	const ref = await getAuthoritativeSessionRef().catch(() => null);
+	if (ref) {
+		ref.session = session;
+	}
+}
+
+export async function isAuthoritativeSession(session: unknown) {
+	if (!session) {
+		return false;
+	}
+	const ref = await getAuthoritativeSessionRef().catch(() => null);
+	return ref?.session === session;
+}

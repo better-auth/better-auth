@@ -34,7 +34,10 @@ import {
 	getOAuthCallbackPath,
 	setTokenUtil,
 } from "../../oauth2/utils";
-import { isSessionOutsideStore } from "../state/session-source";
+import {
+	isAuthoritativeSession,
+	isSessionOutsideStore,
+} from "../state/session-source";
 import {
 	freshSessionMiddleware,
 	getAuthoritativeSessionFromCtx,
@@ -48,7 +51,8 @@ const authoritativeAccountSessionMiddleware = createAuthMiddleware(
 		const currentSession = ctx.context.session;
 		const session =
 			currentSession?.session?.token &&
-			(await isSessionOutsideStore(currentSession.session.token))
+			((await isAuthoritativeSession(currentSession)) ||
+				(await isSessionOutsideStore(currentSession.session.token)))
 				? currentSession
 				: await getAuthoritativeSessionFromCtx(ctx);
 		if (!session?.session) {

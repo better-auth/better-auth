@@ -8,6 +8,7 @@ import { getTestInstance } from "../../test-utils/test-instance";
 import { markSessionOutsideStore } from "../state/session-source";
 import {
 	freshSessionMiddleware,
+	getAuthoritativeSessionFromCtx,
 	getSessionFromCtx,
 	isStateful,
 	sensitiveSessionMiddleware,
@@ -244,6 +245,38 @@ describe("freshSessionMiddleware and listUserAccounts authoritative session read
 			);
 			expect(res.error).toBeNull();
 			expect(res.data?.status).toBe(true);
+			expect(findSessionSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			findSessionSpy.mockRestore();
+		}
+	});
+
+	it("does not duplicate authoritative session store lookups when a before hook already verified the session for listUserAccounts", async () => {
+		const authoritativeHookPlugin = {
+			id: "authoritative-before-hook",
+			hooks: {
+				before: [
+					{
+						matcher: (c) => c.path === "/list-accounts",
+						handler: createAuthMiddleware(async (c) => {
+							await getAuthoritativeSessionFromCtx(c);
+						}),
+					},
+				],
+			},
+		} satisfies BetterAuthPlugin;
+
+		const { client, ctx, headers } = await setupCookieCachedUser({
+			extraPlugins: [authoritativeHookPlugin],
+		});
+
+		const findSessionSpy = vi.spyOn(ctx.internalAdapter, "findSession");
+		try {
+			const res = await client.listAccounts({
+				fetchOptions: { headers },
+			});
+			expect(res.error).toBeNull();
+			expect(res.data?.length).toBeGreaterThan(0);
 			expect(findSessionSpy).toHaveBeenCalledTimes(1);
 		} finally {
 			findSessionSpy.mockRestore();
