@@ -383,9 +383,10 @@ export const kyselyAdapter = (
 								getFieldAttributes({ model: modelKey, field: _field }).type ===
 									"json"
 							) {
+								// PostgreSQL has equality operators for jsonb, but not json.
 								// Bind strings as text so drivers agree on JSON quoting and "1" stays distinct from 1.
 								return eb(
-									f,
+									sql`${sql.ref(f)}::jsonb`,
 									comparison,
 									items.map((item) =>
 										typeof item === "string"
