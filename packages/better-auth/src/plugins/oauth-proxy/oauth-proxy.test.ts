@@ -474,46 +474,91 @@ describe("oauth-proxy", async () => {
 		});
 	});
 
-	it("should proxy to the original request url", async () => {
-		const { client } = await getTestInstance({
+	it.each([
+		{
 			baseURL: "https://myapp.com",
-			plugins: [
-				oAuthProxy({
-					productionURL: "https://login.myapp.com",
-				}),
-			],
-			socialProviders: {
-				google: {
-					clientId: "test",
-					clientSecret: "test",
-				},
-			},
-		});
-		const res = await client.signIn.social(
-			{
-				provider: "google",
-				callbackURL: "/dashboard",
-			},
-			{
-				throw: true,
-			},
-		);
-		const state = new URL(res.url!).searchParams.get("state");
-		await client.$fetch(`/callback/google?code=test&state=${state}`, {
-			onError(context) {
-				const location = context.response.headers.get("location");
-				if (!location) {
-					throw new Error("Location header not found");
-				}
-				expect(location).toContain(
-					"https://myapp.com/api/auth/callback/google/oauth-proxy?callbackURL=%2Fdashboard",
+			basePath: undefined,
+			previewMount: "/api/auth",
+			productionMount: "/api/auth",
+		},
+		{
+			baseURL: undefined,
+			basePath: undefined,
+			previewMount: "/app/api/auth",
+			productionMount: "/api/auth",
+		},
+		{
+			baseURL: "https://myapp.com/app/api/auth",
+			basePath: undefined,
+			previewMount: "/app/api/auth",
+			productionMount: "/api/auth",
+		},
+		{
+			baseURL: "https://myapp.com/custom/auth",
+			basePath: "/unused",
+			previewMount: "/custom/auth",
+			productionMount: "/unused",
+		},
+		{
+			baseURL: "https://myapp.com",
+			basePath: "/auth/",
+			previewMount: "/auth",
+			productionMount: "/auth/",
+		},
+		{
+			baseURL: "https://myapp.com",
+			basePath: "/",
+			previewMount: "",
+			productionMount: "/",
+		},
+	])(
+		"uses the resolved preview mount for preview completion callbacks ($baseURL, $basePath)",
+		async ({ baseURL, basePath, previewMount, productionMount }) => {
+			if (baseURL === undefined) {
+				vi.stubEnv("BETTER_AUTH_URL", "https://myapp.com/app/api/auth");
+			}
+			try {
+				const { auth } = await getTestInstance({
+					baseURL,
+					basePath,
+					plugins: [oAuthProxy({ productionURL: "https://login.myapp.com" })],
+					socialProviders: {
+						google: { clientId: "test", clientSecret: "test" },
+					},
+				});
+				const response = await auth.handler(
+					new Request(`https://myapp.com${previewMount}/sign-in/social`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							provider: "google",
+							callbackURL: "/dashboard",
+						}),
+					}),
 				);
-				// Should have profile parameter (passthrough mode)
-				const profile = new URL(location).searchParams.get("profile");
-				expect(profile).toBeTruthy();
-			},
-		});
-	});
+				expect(response.status).toBe(200);
+				const authorization = new URL((await response.json()).url);
+				expect(authorization.searchParams.get("redirect_uri")).toBe(
+					`https://login.myapp.com${productionMount}/callback/google`,
+				);
+				const state = authorization.searchParams.get("state");
+				const callback = await auth.handler(
+					new Request(
+						`https://myapp.com${previewMount}/callback/google?code=test&state=${state}`,
+					),
+				);
+				expect(callback.status).toBe(302);
+				const location = new URL(callback.headers.get("location")!);
+				expect(location.origin + location.pathname).toBe(
+					`https://myapp.com${previewMount}/callback/google/oauth-proxy`,
+				);
+				expect(location.searchParams.get("callbackURL")).toBe("/dashboard");
+				expect(location.searchParams.get("profile")).toBeTruthy();
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+	);
 
 	it("should require state cookie if it's not in proxy url", async () => {
 		const { client } = await getTestInstance({
@@ -2617,5 +2662,102 @@ describe("oauth-proxy callback binding", () => {
 		});
 
 		expect(location.searchParams.get("error")).toBe("invalid_code");
+	});
+
+	it("completes full preview and production OAuth proxy flow for an embedded preview mount", async () => {
+		const proxySecret = "shared-oauth-proxy-secret";
+		const expectedRedirectURI = `https://login.example.com/api/auth/callback/${providerId}`;
+		const previewProvider = createProvider();
+		previewProvider.createAuthorizationURL = vi.fn<
+			OAuthProvider["createAuthorizationURL"]
+		>(({ state, redirectURI }) => {
+			const url = new URL("https://idp.example.com/authorize");
+			url.searchParams.set("state", state);
+			url.searchParams.set("redirect_uri", redirectURI);
+			return url;
+		});
+		const validateAuthorizationCode = vi.fn<
+			OAuthProvider["validateAuthorizationCode"]
+		>(async () => ({ accessToken: "test-access-token" }));
+
+		const productionInstance = await getTestInstance(
+			{
+				baseURL: "https://login.example.com",
+				secret: "production-main-secret",
+				plugins: [
+					oAuthProxy({ secret: proxySecret }),
+					withProvider(createProvider({ validateAuthorizationCode })),
+				],
+			},
+			{ disableTestUser: true },
+		);
+		const previewInstance = await getTestInstance(
+			{
+				baseURL: "https://preview.example.com/app/api/auth",
+				secret: "preview-main-secret",
+				plugins: [
+					oAuthProxy({
+						productionURL: "https://login.example.com",
+						secret: proxySecret,
+					}),
+					withProvider(previewProvider),
+				],
+			},
+			{ disableTestUser: true },
+		);
+
+		const signInRes = await previewInstance.auth.handler(
+			new Request("https://preview.example.com/app/api/auth/sign-in/social", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					provider: providerId,
+					callbackURL: "/dashboard",
+				}),
+			}),
+		);
+		expect(signInRes.status).toBe(200);
+		const authURL = new URL((await signInRes.json()).url);
+		expect(authURL.searchParams.get("redirect_uri")).toBe(expectedRedirectURI);
+
+		const state = authURL.searchParams.get("state")!;
+		const prodCallbackRes = await productionInstance.auth.handler(
+			new Request(
+				`${expectedRedirectURI}?code=test-code&state=${encodeURIComponent(state)}`,
+			),
+		);
+		expect(prodCallbackRes.status).toBe(302);
+		expect(validateAuthorizationCode).toHaveBeenCalledWith(
+			expect.objectContaining({ redirectURI: expectedRedirectURI }),
+		);
+
+		const proxyCompletionURL = new URL(
+			prodCallbackRes.headers.get("location")!,
+		);
+		expect(proxyCompletionURL.origin + proxyCompletionURL.pathname).toBe(
+			`https://preview.example.com/app/api/auth/callback/${providerId}/oauth-proxy`,
+		);
+
+		const stateHeaders = new Headers();
+		previewInstance.cookieSetter(stateHeaders)({
+			response: signInRes,
+		} as never);
+		const previewCompletionRes = await previewInstance.auth.handler(
+			new Request(proxyCompletionURL, { headers: stateHeaders }),
+		);
+		expect(previewCompletionRes.status).toBe(302);
+		expect(previewCompletionRes.headers.get("location")).toBe("/dashboard");
+
+		const sessionHeaders = new Headers();
+		previewInstance.cookieSetter(sessionHeaders)({
+			response: previewCompletionRes,
+		} as never);
+		const sessionRes = await previewInstance.auth.handler(
+			new Request("https://preview.example.com/app/api/auth/get-session", {
+				headers: sessionHeaders,
+			}),
+		);
+		expect(sessionRes.status).toBe(200);
+		expect((await sessionRes.json()).user.email).toBe("user@idp.example.com");
 	});
 });
