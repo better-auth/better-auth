@@ -3,6 +3,7 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
+import type { Session, User } from "@better-auth/core/db";
 import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
 import {
@@ -31,6 +32,24 @@ export interface MultiSessionConfig {
 	 * @default 5
 	 */
 	maximumSessions?: number | undefined;
+	/**
+	 * Returns the key that decides which held sessions count as the same one.
+	 *
+	 * A new sign-in replaces the held sessions with the same key, and
+	 * `listDeviceSessions` returns one session per key. Include `user.id` in the
+	 * key, or sessions of different users can replace each other.
+	 *
+	 * The key is computed from the current session each time, so it changes when
+	 * a field it uses changes.
+	 *
+	 * @default ({ user }) => user.id
+	 */
+	sessionKey?:
+		| ((data: {
+				session: Session & Record<string, unknown>;
+				user: User & Record<string, unknown>;
+		  }) => string)
+		| undefined;
 }
 
 import { MULTI_SESSION_ERROR_CODES as ERROR_CODES } from "./error-codes";
@@ -54,6 +73,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 		maximumSessions: 5,
 		...options,
 	};
+	const getSessionKey = options?.sessionKey ?? (({ user }) => user.id);
 
 	const isMultiSessionCookie = (key: string) => key.includes("_multi-");
 
@@ -106,17 +126,16 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					const validSessions = sessions.filter(
 						(session) => session && session.session.expiresAt > new Date(),
 					);
-					const uniqueUserSessions = validSessions.reduce(
-						(acc, session) => {
-							if (!acc.find((s) => s.user.id === session.user.id)) {
-								acc.push(session);
-							}
-							return acc;
-						},
-						[] as typeof validSessions,
-					);
+					const sessionsByKey = new Map<
+						string,
+						(typeof validSessions)[number]
+					>();
+					for (const session of validSessions) {
+						const key = getSessionKey(session);
+						if (!sessionsByKey.has(key)) sessionsByKey.set(key, session);
+					}
 					return ctx.json(
-						uniqueUserSessions.map((item) => ({
+						[...sessionsByKey.values()].map((item) => ({
 							session: parseSessionOutput(ctx.context.options, item.session),
 							user: parseUserOutput(ctx.context.options, item.user),
 						})),
@@ -341,13 +360,14 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 							Object.fromEntries(cookies),
 						).filter(isMultiSessionCookie);
 
+						const newSessionKey = getSessionKey(newSession);
 						const tokensToDelete: string[] = [];
 						for (const key of multiSessionKeys) {
 							const token = await ctx.getSignedCookie(key, ctx.context.secret);
 							if (!token) continue;
 							const session =
 								await ctx.context.internalAdapter.findSession(token);
-							if (session?.user.id === newSession.user.id) {
+							if (session && getSessionKey(session) === newSessionKey) {
 								tokensToDelete.push(token);
 								ctx.setCookie(key, "", {
 									...sessionCookieConfig.attributes,
