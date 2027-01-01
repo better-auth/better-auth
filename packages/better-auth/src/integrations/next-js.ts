@@ -19,7 +19,9 @@ export function toNextJsHandler(
 	},
 ) {
 	const basePath = options?.basePath.replace(/\/+$/, "");
-	const routePath = (options?.routePath ?? "/api/auth").replace(/\/+$/, "");
+	const routePath = (options?.routePath ?? "/api/auth")
+		.replace(/^\/*/, "/")
+		.replace(/\/+$/, "");
 	const handler = async (request: Request) => {
 		if (basePath) {
 			const url = new URL(request.url);

@@ -38,6 +38,19 @@ describe("Next.js basePath", () => {
 		},
 	);
 
+	it.each(["login", "//login/"])(
+		"restores the route configured as %s",
+		async (routePath) => {
+			const { auth } = await getTestInstance({ basePath: "/app/login" });
+			const { GET } = toNextJsHandler(auth, { basePath: "/app", routePath });
+			const response = await GET(
+				new Request("http://localhost:3000/login/get-session"),
+			);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toBeNull();
+		},
+	);
+
 	it("only rewrites the configured route and preserves the query", async () => {
 		const handler = vi.fn(async (req: Request) => new Response(req.url));
 		const { GET } = toNextJsHandler(handler, {
