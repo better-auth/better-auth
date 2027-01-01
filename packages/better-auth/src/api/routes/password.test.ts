@@ -1,3 +1,4 @@
+import { generateId } from "@better-auth/core/utils/id";
 import { APIError } from "better-call";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils";
@@ -660,6 +661,232 @@ describe("revoke sessions on password reset", async () => {
 			expect(await getExistingSession()).toBeNull();
 			expect((await signInWith(testUser.password)).data).not.toBeNull();
 		});
+	});
+});
+
+describe("reset password token storage", () => {
+	const RESET_PREFIX = "reset-password:";
+
+	async function createResetInstance(options?: Partial<BetterAuthOptions>) {
+		let token = "";
+		const instance = await getTestInstance({
+			...options,
+			emailAndPassword: {
+				enabled: true,
+				async sendResetPassword({ token: sentToken }) {
+					token = sentToken;
+				},
+			},
+		});
+		const ctx = await instance.auth.$context;
+		const requestReset = async () => {
+			await instance.client.requestPasswordReset({
+				email: instance.testUser.email,
+				redirectTo: "/reset",
+			});
+			return token;
+		};
+		const resetWith = (resetToken: string, newPassword = "new-password-1") =>
+			instance.client.resetPassword({ newPassword, token: resetToken });
+		const followLink = async (resetToken: string) => {
+			let location: string | null = null;
+			await instance.client.$fetch("/reset-password/:token", {
+				params: { token: resetToken },
+				query: { callbackURL: "/reset" },
+				onError(context) {
+					location = context.response.headers.get("location");
+				},
+			});
+			return location as string | null;
+		};
+		const signInWith = (password: string) =>
+			instance.client.signIn.email({
+				email: instance.testUser.email,
+				password,
+			});
+		const resetRows = async () =>
+			(
+				await ctx.adapter.findMany<{ identifier: string }>({
+					model: "verification",
+				})
+			).filter((row) => row.identifier.startsWith(RESET_PREFIX));
+		/**
+		 * Writes a reset token the way releases before hashing stored it, so
+		 * the test covers links that were emailed before an upgrade.
+		 */
+		const createPreUpgradeToken = async (
+			expiresAt = new Date(Date.now() + 60 * 60 * 1000),
+		) => {
+			const legacyToken = generateId(24);
+			const user = await ctx.internalAdapter.findUserByEmail(
+				instance.testUser.email,
+			);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: `${RESET_PREFIX}${legacyToken}`,
+				value: user!.user.id,
+				expiresAt,
+			});
+			return legacyToken;
+		};
+		return {
+			...instance,
+			ctx,
+			requestReset,
+			resetWith,
+			followLink,
+			signInWith,
+			resetRows,
+			createPreUpgradeToken,
+		};
+	}
+
+	it("does not store the emailed reset token in the verification table", async () => {
+		const { requestReset, resetRows, resetWith, signInWith } =
+			await createResetInstance();
+		const token = await requestReset();
+		expect(token).toMatch(/^[a-zA-Z0-9]{24}$/);
+
+		const rows = await resetRows();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]!.identifier).not.toContain(token);
+
+		const res = await resetWith(token);
+		expect(res.data?.status).toBe(true);
+		expect((await signInWith("new-password-1")).data?.user).toBeDefined();
+		expect(await resetRows()).toHaveLength(0);
+	});
+
+	it("follows the emailed link and resets with a token stored hashed", async () => {
+		const { requestReset, followLink, resetWith } = await createResetInstance();
+		const token = await requestReset();
+
+		const location = await followLink(token);
+		expect(location).toContain(`token=${token}`);
+		expect(location).not.toContain("error");
+		expect((await resetWith(token)).data?.status).toBe(true);
+		expect((await resetWith(token, "new-password-2")).error?.code).toBe(
+			"INVALID_TOKEN",
+		);
+	});
+
+	it("rejects the stored identifier when it is submitted as the token", async () => {
+		const { requestReset, resetRows, resetWith, followLink } =
+			await createResetInstance();
+		await requestReset();
+		const [row] = await resetRows();
+		const storedValue = row!.identifier.slice(RESET_PREFIX.length);
+
+		const res = await resetWith(storedValue);
+		expect(res.error?.code).toBe("INVALID_TOKEN");
+		expect(await followLink(storedValue)).toContain("error=INVALID_TOKEN");
+		expect(await resetRows()).toHaveLength(1);
+	});
+
+	it.each([
+		["a token that is too short", "abc"],
+		["a token that is too long", "a".repeat(25)],
+		["an oversized token", "a".repeat(10_000)],
+		["a token outside the token alphabet", `${"a".repeat(23)}-`],
+	])("rejects %s before looking it up", async (_label, badToken) => {
+		const { ctx, resetWith, followLink } = await createResetInstance();
+		const lookup = vi.spyOn(ctx.internalAdapter, "findVerificationValue");
+
+		const res = await resetWith(badToken);
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("INVALID_TOKEN");
+		expect(await followLink(badToken)).toContain("error=INVALID_TOKEN");
+		expect(lookup).not.toHaveBeenCalled();
+	});
+
+	describe("tokens issued before upgrading", () => {
+		it("still reset the password through the emailed link", async () => {
+			const {
+				createPreUpgradeToken,
+				followLink,
+				resetWith,
+				signInWith,
+				resetRows,
+			} = await createResetInstance();
+			const legacyToken = await createPreUpgradeToken();
+
+			const location = await followLink(legacyToken);
+			expect(location).toContain(`token=${legacyToken}`);
+			expect(location).not.toContain("error");
+
+			expect((await resetWith(legacyToken)).data?.status).toBe(true);
+			expect((await signInWith("new-password-1")).data?.user).toBeDefined();
+			expect(await resetRows()).toHaveLength(0);
+			expect((await resetWith(legacyToken, "new-password-2")).error?.code).toBe(
+				"INVALID_TOKEN",
+			);
+		});
+
+		it("still expire", async () => {
+			const { createPreUpgradeToken, resetWith, followLink } =
+				await createResetInstance();
+			const legacyToken = await createPreUpgradeToken(
+				new Date(Date.now() - 1000),
+			);
+
+			expect(await followLink(legacyToken)).toContain("error=INVALID_TOKEN");
+			expect((await resetWith(legacyToken)).error?.code).toBe("INVALID_TOKEN");
+		});
+
+		it("still work when verification identifiers are stored hashed", async () => {
+			const { createPreUpgradeToken, requestReset, resetWith, signInWith } =
+				await createResetInstance({
+					verification: { storeIdentifier: "hashed" },
+				});
+			const legacyToken = await createPreUpgradeToken();
+			expect((await resetWith(legacyToken)).data?.status).toBe(true);
+			expect((await signInWith("new-password-1")).data?.user).toBeDefined();
+
+			const token = await requestReset();
+			expect((await resetWith(token, "new-password-2")).data?.status).toBe(
+				true,
+			);
+			expect((await signInWith("new-password-2")).data?.user).toBeDefined();
+		});
+	});
+
+	it("keeps the emailed token out of secondary storage keys", async () => {
+		const store = new Map<string, string>();
+		const { requestReset, resetWith, createPreUpgradeToken, signInWith } =
+			await createResetInstance({
+				secondaryStorage: {
+					get: (key) => store.get(key) ?? null,
+					set: (key, value) => {
+						store.set(key, value);
+					},
+					delete: (key) => {
+						store.delete(key);
+					},
+					getAndDelete: (key) => {
+						const value = store.get(key) ?? null;
+						store.delete(key);
+						return value;
+					},
+					increment: (key) => {
+						const count = Number(store.get(key) ?? 0) + 1;
+						store.set(key, String(count));
+						return count;
+					},
+				},
+			});
+
+		const token = await requestReset();
+		const resetKeys = [...store.keys()].filter((key) =>
+			key.includes(RESET_PREFIX),
+		);
+		expect(resetKeys).toHaveLength(1);
+		expect(resetKeys[0]).not.toContain(token);
+		expect((await resetWith(token)).data?.status).toBe(true);
+
+		const legacyToken = await createPreUpgradeToken();
+		expect((await resetWith(legacyToken, "new-password-2")).data?.status).toBe(
+			true,
+		);
+		expect((await signInWith("new-password-2")).data?.user).toBeDefined();
 	});
 });
 
