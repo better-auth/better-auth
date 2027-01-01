@@ -14,6 +14,7 @@ import * as z from "zod";
 import { getEndpoints } from "../../api";
 import { getAuthTables } from "../../db";
 import type { OpenAPIOptions } from ".";
+import type { MergedDocumentFields } from "./documents";
 import { mergeDocuments } from "./documents";
 
 export interface Path {
@@ -1177,5 +1178,6 @@ export async function generator(
 				getOperationId(operationId, method, usedOperationIds),
 		);
 	}
-	return res;
+	const schema: typeof res & MergedDocumentFields = res;
+	return schema;
 }

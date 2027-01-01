@@ -30,6 +30,24 @@ export type OpenAPIDocumentSource = AwaitableFunction<OpenAPIDocument>;
 
 type JSONObject = Record<string, unknown>;
 
+/**
+ * Fields of the generated schema that are only filled by merged documents.
+ */
+export type MergedDocumentFields = {
+	webhooks?: Record<string, object> | undefined;
+	components: {
+		responses?: JSONObject | undefined;
+		parameters?: JSONObject | undefined;
+		examples?: JSONObject | undefined;
+		requestBodies?: JSONObject | undefined;
+		headers?: JSONObject | undefined;
+		securitySchemes: JSONObject;
+		links?: JSONObject | undefined;
+		callbacks?: JSONObject | undefined;
+		pathItems?: JSONObject | undefined;
+	};
+};
+
 type MergeTarget = {
 	servers: { url: string }[];
 	paths: object;

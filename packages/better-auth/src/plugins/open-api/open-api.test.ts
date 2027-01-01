@@ -1613,8 +1613,7 @@ describe("open-api options", async () => {
 				},
 			},
 		});
-		const { webhooks } = schema as { webhooks?: object };
-		expect(Object.keys(webhooks ?? {})).toEqual([
+		expect(Object.keys(schema.webhooks ?? {})).toEqual([
 			"constructor",
 			"orderCreated",
 		]);
@@ -1679,8 +1678,8 @@ describe("open-api options", async () => {
 		});
 		expect(paths["/a"]).toHaveProperty("get.operationId", "getShared");
 		expect(paths["/b"]).toHaveProperty("get.operationId", "getSharedGet");
-		expect(components).toHaveProperty(
-			"pathItems.Shared.get.operationId",
+		expect(components.pathItems?.Shared).toHaveProperty(
+			"get.operationId",
 			"getSharedGet2",
 		);
 	});
