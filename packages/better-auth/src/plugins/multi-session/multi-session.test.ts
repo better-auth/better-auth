@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
+import type { MultiSessionConfig } from ".";
 import { multiSession } from ".";
 import { multiSessionClient } from "./client";
 
@@ -485,5 +486,112 @@ describe("multi-session", async () => {
 			fetchOptions: { headers: otherHeaders },
 		});
 		expect(otherAfter.data?.session.token).toBe(otherToken);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11523
+ */
+describe("multi-session sessionKey", () => {
+	async function setup(sessionKey: MultiSessionConfig["sessionKey"]) {
+		let workspace = "";
+		const { auth, client, cookieSetter, testUser } = await getTestInstance(
+			{
+				plugins: [multiSession({ sessionKey })],
+				session: {
+					additionalFields: { workspace: { type: "string", required: false } },
+				},
+				databaseHooks: {
+					session: {
+						create: {
+							before: async (session) => ({ data: { ...session, workspace } }),
+						},
+					},
+				},
+			},
+			{ clientOptions: { plugins: [multiSessionClient()] } },
+		);
+		const headers = new Headers();
+		const { internalAdapter } = await auth.$context;
+
+		return {
+			client,
+			cookieSetter,
+			headers,
+			async signIn(to: string) {
+				workspace = to;
+				const res = await client.signIn.email(
+					{ email: testUser.email, password: testUser.password },
+					{ headers, onSuccess: cookieSetter(headers) },
+				);
+				expect(res.error).toBeNull();
+				return res.data!.token;
+			},
+			async listTokens() {
+				const res = await client.multiSession.listDeviceSessions({
+					fetchOptions: { headers },
+				});
+				expect(res.error).toBeNull();
+				return res.data!.map(({ session }) => session.token).sort();
+			},
+			exists: async (token: string) =>
+				(await internalAdapter.findSession(token)) !== null,
+		};
+	}
+
+	const byWorkspace: MultiSessionConfig["sessionKey"] = ({ session, user }) =>
+		`${user.id}:${session.workspace}`;
+
+	it("keeps one session per user when it is undefined", async () => {
+		const { signIn, listTokens, exists } = await setup(undefined);
+		const first = await signIn("a");
+		const second = await signIn("b");
+
+		expect(await listTokens()).toEqual([second]);
+		expect(await exists(first)).toBe(false);
+	});
+
+	it("holds sessions of the same user that have different keys", async () => {
+		const { signIn, listTokens, exists } = await setup(byWorkspace);
+		const first = await signIn("a");
+		const second = await signIn("b");
+
+		expect(await listTokens()).toEqual([first, second].sort());
+		expect(await exists(first)).toBe(true);
+	});
+
+	it("replaces only the held session with the same key", async () => {
+		const { signIn, listTokens, exists } = await setup(byWorkspace);
+		const first = await signIn("a");
+		const second = await signIn("b");
+		const third = await signIn("a");
+
+		expect(await listTokens()).toEqual([second, third].sort());
+		expect(await exists(first)).toBe(false);
+		expect(await exists(second)).toBe(true);
+	});
+
+	it("switches between and revokes sessions of the same user", async () => {
+		const { client, cookieSetter, headers, signIn, listTokens } =
+			await setup(byWorkspace);
+		const first = await signIn("a");
+		const second = await signIn("b");
+
+		await client.multiSession.setActive(
+			{ sessionToken: first },
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		const active = await client.getSession({ fetchOptions: { headers } });
+		expect(active.data?.session.token).toBe(first);
+		expect(await listTokens()).toEqual([first, second].sort());
+
+		const revoked = await client.multiSession.revoke(
+			{ sessionToken: first },
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		expect(revoked.error).toBeNull();
+		const next = await client.getSession({ fetchOptions: { headers } });
+		expect(next.data?.session.token).toBe(second);
+		expect(await listTokens()).toEqual([second]);
 	});
 });

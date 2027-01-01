@@ -107,3 +107,25 @@ export const auth = betterAuth({
     ]
 })
 ```
+
+### Several sessions for the same user
+
+By default, the browser holds one session per user, so signing in again as the same user replaces the earlier session. To hold several, pass a `sessionKey` function. A new sign-in replaces only the held sessions with the same key, and `listDeviceSessions` returns one session per key.
+
+For example, to hold one session per organization for each user:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth"
+import { multiSession } from "better-auth/plugins"
+
+export const auth = betterAuth({
+    plugins: [
+        multiSession({
+            sessionKey: ({ session, user }) => // [!code highlight]
+                `${user.id}:${session.activeOrganizationId ?? ""}` // [!code highlight]
+        })
+    ]
+})
+```
+
+Include `user.id` in the key. Without it, sessions of different users can replace each other. The key is computed from the current session each time, so it must use a field that is already set when the session is created, and it changes when that field changes. Every held session counts toward `maximumSessions`.
