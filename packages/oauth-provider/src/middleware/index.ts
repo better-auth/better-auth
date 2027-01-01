@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { defineRequestState } from "@better-auth/core/context";
 import {
 	APIError,
 	createAuthMiddleware,
@@ -9,7 +10,9 @@ import {
 import type { OAuthOptions, Scope } from "../types";
 import { verifyOAuthQueryParams } from "../utils";
 
-const authoritativeOAuthSessions = new WeakSet<object>();
+const { get: getAuthoritativeRequestSessions } = defineRequestState<
+	Set<object>
+>(() => new Set());
 
 /**
  * Resolves the authoritative session for OAuth provider routes.
@@ -18,18 +21,22 @@ const authoritativeOAuthSessions = new WeakSet<object>();
  * sessions created by `apiKey({ enableSessionForAPIKeys: true })`) were
  * already verified on this request and have no session-store row to re-read.
  * Sessions already resolved authoritatively earlier in the same request (for
- * example by `authoritativeOAuthSessionMiddleware`) are reused without a
- * second store lookup. All other sessions are re-read from the authoritative
- * session source with `disableRefresh: true` so revoked cookie-cached sessions
- * are rejected immediately without emitting a session-refresh `Set-Cookie`
- * header that the post-login `after` hook would treat as a fresh sign-in.
+ * example by `authoritativeOAuthSessionMiddleware`) are reused via
+ * request-scoped state without a second store lookup. All other sessions are
+ * re-read from the authoritative session source with `disableRefresh: true` so
+ * revoked cookie-cached sessions are rejected immediately without emitting a
+ * session-refresh `Set-Cookie` header that the post-login `after` hook would
+ * treat as a fresh sign-in.
  */
 export async function getAuthoritativeOAuthSession(
 	ctx: GenericEndpointContext,
 ) {
+	const authoritativeSessions = await getAuthoritativeRequestSessions().catch(
+		() => null,
+	);
 	const requestSession = ctx.context.session;
 	if (requestSession) {
-		if (authoritativeOAuthSessions.has(requestSession)) {
+		if (authoritativeSessions?.has(requestSession)) {
 			return requestSession;
 		}
 		if (
@@ -50,7 +57,7 @@ export async function getAuthoritativeOAuthSession(
 		session = await getSessionFromCtx(ctx, { disableRefresh: true });
 	}
 	if (session) {
-		authoritativeOAuthSessions.add(session);
+		authoritativeSessions?.add(session);
 	}
 	return session;
 }

@@ -205,7 +205,11 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						const shouldSkipSessionRefresh =
 							await getShouldSkipSessionRefresh();
 
-						if (timeUntilExpiry < updateAge && !shouldSkipSessionRefresh) {
+						if (
+							timeUntilExpiry < updateAge &&
+							!shouldSkipSessionRefresh &&
+							!ctx.query?.disableRefresh
+						) {
 							const refreshedSession = {
 								session: {
 									...session.session,
