@@ -366,6 +366,45 @@ export const kyselyAdapter = (
 								value.every((v) => typeof v === "string")));
 
 					const expr = (eb: any) => {
+						if (
+							isInsensitive &&
+							(config?.type === "postgres" || config?.type === "mysql") &&
+							getFieldAttributes({ model: modelKey, field: _field }).type ===
+								"json"
+						) {
+							// Compare JSON strings with their quotes so "1" cannot match the number 1.
+							const column = sql.ref(`${model}.${field}`);
+							const lhs =
+								config.type === "postgres"
+									? sql`LOWER(${column}::jsonb::text)`
+									: sql`LOWER(${column})`;
+							const rhs = (item: string) => sql`LOWER(${JSON.stringify(item)})`;
+							if (operator === "in" || operator === "not_in") {
+								// MySQL receives one serialized array from the factory.
+								const items: unknown =
+									config.type === "mysql" && typeof value === "string"
+										? JSON.parse(value)
+										: value;
+								if (
+									Array.isArray(items) &&
+									items.every((item) => typeof item === "string")
+								) {
+									if (!items.length)
+										return operator === "in" ? sql`false` : sql`true`;
+									return eb(
+										lhs,
+										operator === "in" ? "in" : "not in",
+										items.map(rhs),
+									);
+								}
+							}
+							if (
+								typeof value === "string" &&
+								(operator === "eq" || operator === "ne")
+							) {
+								return eb(lhs, operator === "eq" ? "=" : "<>", rhs(value));
+							}
+						}
 						const f = `${model}.${field}`;
 						if (operator.toLowerCase() === "in") {
 							if (isInsensitive) {

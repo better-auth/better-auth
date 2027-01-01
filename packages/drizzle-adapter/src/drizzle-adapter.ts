@@ -193,6 +193,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 		(db: DB, inTransaction = false): AdapterFactoryCustomizeAdapterCreator =>
 		({
 			getFieldName,
+			getFieldAttributes,
 			getDefaultFieldName,
 			getDefaultModelName,
 			options,
@@ -372,6 +373,45 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					}
 					return field;
 				};
+				const insensitiveJson = (w: Where, column: Column) => {
+					if (
+						w.mode !== "insensitive" ||
+						column.dataType !== "json" ||
+						getFieldAttributes({ model: modelKey, field: w.field }).type !==
+							"json"
+					)
+						return;
+					// Lower the JSON representation, keeping the quotes that distinguish "1" from 1.
+					const lhs =
+						config.provider === "pg"
+							? sql`LOWER(${column}::jsonb::text)`
+							: sql`LOWER(${column})`;
+					const rhs = (value: string) =>
+						sql`LOWER(${sql.param(value, column)})`;
+					const { operator = "eq", value } = w;
+					if (operator === "in" || operator === "not_in") {
+						// The factory serializes the entire list outside PostgreSQL.
+						const items: unknown =
+							typeof value === "string" && config.provider !== "pg"
+								? JSON.parse(value)
+								: value;
+						if (
+							Array.isArray(items) &&
+							items.every((item) => typeof item === "string")
+						) {
+							const compare = operator === "in" ? inArray : notInArray;
+							return compare(lhs, items.map(rhs));
+						}
+					}
+					if (
+						typeof value === "string" &&
+						(operator === "eq" || operator === "ne")
+					) {
+						return operator === "eq"
+							? eq(lhs, rhs(value))
+							: ne(lhs, rhs(value));
+					}
+				};
 				if (!where) return [];
 				if (where.length === 1) {
 					const w = where[0];
@@ -379,6 +419,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						return [];
 					}
 					const field = resolveFieldName(w);
+					const json = insensitiveJson(w, schemaModel[field]);
+					if (json) return [json];
 					const mode = w.mode ?? "sensitive";
 					const isInsensitive =
 						mode === "insensitive" &&
@@ -514,6 +556,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const andClause = and(
 					...andGroup.map((w) => {
 						const field = resolveFieldName(w);
+						const json = insensitiveJson(w, schemaModel[field]);
+						if (json) return json;
 						const mode = w.mode ?? "sensitive";
 						const isInsensitive =
 							mode === "insensitive" &&
@@ -632,6 +676,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const orClause = or(
 					...orGroup.map((w) => {
 						const field = resolveFieldName(w);
+						const json = insensitiveJson(w, schemaModel[field]);
+						if (json) return json;
 						const mode = w.mode ?? "sensitive";
 						const isInsensitive =
 							mode === "insensitive" &&
