@@ -582,7 +582,9 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 						typeof attr.defaultValue === "string" &&
 						provider !== "mysql"
 					) {
-						fieldBuilder.attribute(`default("${attr.defaultValue}")`);
+						fieldBuilder.attribute(
+							`default(${JSON.stringify(attr.defaultValue)})`,
+						);
 					} else if (
 						typeof attr.defaultValue === "boolean" ||
 						typeof attr.defaultValue === "number"

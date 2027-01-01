@@ -46,7 +46,7 @@ if (!result.success) {
 }
 ```
 
-These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the email was sent.
+These helpers return a result instead of throwing when delivery fails. Check `result.success` when the caller needs to know whether the email was sent. On failure, use `result.error` and `result.code` — see [Results](#results).
 
 To reuse credentials across calls:
 
@@ -479,15 +479,118 @@ interface SendEmailResult {
   success: boolean;
   messageId?: string;
   error?: string;
+  code?: string;
 }
 
 interface SendBulkEmailsResult {
   success: boolean;
-  failures?: Record<string, { error?: string; messageId?: string }[]>;
+  failures?: Record<
+    string,
+    { error?: string; messageId?: string; code?: string }[]
+  >;
 }
 ```
 
-Treat `error` as an opaque string. Bulk `failures` is keyed by recipient address.
+| Field       | Meaning                                                                   |
+| ----------- | ------------------------------------------------------------------------- |
+| `success`   | Whether the email was accepted for delivery                               |
+| `messageId` | Provider message id when the send succeeded                               |
+| `error`     | Human-readable failure message. Treat as opaque — do not parse it         |
+| `code`      | Stable machine-readable failure code. Always set when a single send fails |
+
+`sendEmail` and `createEmailSender().send` do not throw on delivery failure. When `success` is `false`, both `error` and `code` are set. Prefer `code` over matching substrings in `error`.
+
+`sendBulkEmails` failures are keyed by recipient address and may include `error` and `code` per entry.
+
+### Rate limits
+
+Sends are rate limited to reduce abuse. Limits are independent: hitting one does not clear another.
+
+For a single send, `result.code` identifies which limit applied. For bulk sends, check each entry in `failures` — codes live on `failures[address][].code`, not on the top-level bulk result.
+
+| Limit          | Default                                           | `code`                         |
+| -------------- | ------------------------------------------------- | ------------------------------ |
+| Same recipient | At most one send per minute, and 5 per 30 minutes | `EMAIL_RECIPIENT_RATE_LIMITED` |
+| Same client IP | 50 per 30 minutes                                 | `EMAIL_IP_RATE_LIMITED`        |
+| Whole project  | 100 per hour                                      | `EMAIL_PROJECT_QUOTA_EXCEEDED` |
+
+Change these defaults in the Infrastructure dashboard (security settings).
+
+The IP limit needs a client IP. In Better Auth email callbacks that is taken from the request when available. If you call `sendEmail` outside a request, pass [`clientIp`](#sendemail) with an address your server determined — never a value from the browser.
+
+On bulk send, a recipient limit fails that address in `failures`. An IP or project limit can fail every address in the request.
+
+With the **managed** email provider, Infrastructure may also return `EMAIL_PLATFORM_QUOTA_EXCEEDED`, `EMAIL_PLATFORM_UNAVAILABLE`, or `EMAIL_PLATFORM_BLOCKED`. With your own connected provider, rate limits from that provider surface as `EMAIL_PROVIDER_RATE_LIMITED`.
+
+#### Handling rate limit errors
+
+Most limit codes mean “try again later.” Show the user a short wait message, log the failure `code`, and avoid immediate retries in a loop. `EMAIL_PLATFORM_BLOCKED` is not a short wait — open the Infrastructure dashboard.
+
+```ts
+const result = await sendEmail({
+  template: "verify-email",
+  to: "user@example.com",
+  variables: {
+    verificationUrl: "https://yourapp.com/verify?token=abc",
+    userEmail: "user@example.com",
+  },
+});
+
+if (!result.success) {
+  if (
+    result.code === "EMAIL_RECIPIENT_RATE_LIMITED" ||
+    result.code === "EMAIL_IP_RATE_LIMITED" ||
+    result.code === "EMAIL_PROJECT_QUOTA_EXCEEDED"
+  ) {
+    // Ask the user to wait, then retry the flow.
+  }
+}
+```
+
+See [Error codes](#error-codes) for the full list, including platform and provider limit codes.
+
+### Error codes
+
+**Auth, plan, and request**
+
+| Code                            | Meaning                                                                          |
+| ------------------------------- | -------------------------------------------------------------------------------- |
+| `MISSING_API_KEY`               | API key is missing                                                               |
+| `INVALID_API_KEY`               | API key is invalid or does not match a project                                   |
+| `API_KEY_LOOKUP_UNAVAILABLE`    | Temporary failure validating the API key — retry later                           |
+| `EMAIL_DISABLED`                | Email is not enabled for the project                                             |
+| `EMAIL_PROVIDER_NOT_CONFIGURED` | Custom email provider is selected but credentials or from-address are incomplete |
+| `PLAN_UPGRADE_REQUIRED`         | Plan does not include transactional email                                        |
+| `VALIDATION_ERROR`              | Request body failed validation                                                   |
+| `TEMPLATE_NOT_FOUND`            | Unknown template id                                                              |
+
+**Limits and quota**
+
+| Code                            | Meaning                                                               |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `EMAIL_RECIPIENT_RATE_LIMITED`  | Too many emails to this address — see [Rate limits](#rate-limits)     |
+| `EMAIL_IP_RATE_LIMITED`         | Too many emails from this client IP — see [Rate limits](#rate-limits) |
+| `EMAIL_PROJECT_QUOTA_EXCEEDED`  | Project hourly email cap reached — see [Rate limits](#rate-limits)    |
+| `EMAIL_PLATFORM_QUOTA_EXCEEDED` | Managed email platform quota reached                                  |
+| `EMAIL_PLATFORM_UNAVAILABLE`    | Managed email is temporarily unavailable                              |
+| `EMAIL_PLATFORM_BLOCKED`        | Managed email is blocked for the project — check the dashboard        |
+| `RATE_LIMIT_UNAVAILABLE`        | Rate limiting temporarily unavailable — retry later                   |
+
+**Provider and delivery**
+
+| Code                          | Meaning                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `EMAIL_INVALID_TO`            | Recipient address is invalid                                              |
+| `EMAIL_INVALID_FROM`          | Sender address is invalid or rejected                                     |
+| `EMAIL_DOMAIN_NOT_VERIFIED`   | Sender domain or from-address is not verified with the provider           |
+| `EMAIL_RECIPIENT_SUPPRESSED`  | Recipient cannot receive mail (suppressed, bounced, or opted out)         |
+| `EMAIL_MESSAGE_FILTERED`      | Provider filtered the message                                             |
+| `EMAIL_PROVIDER_UNAUTHORIZED` | Connected email provider credentials failed authentication                |
+| `EMAIL_PROVIDER_RATE_LIMITED` | Upstream email provider rate-limited the send                             |
+| `EMAIL_PROVIDER_REJECTED`     | Provider rejected the request (client error not mapped more specifically) |
+| `EMAIL_SEND_FAILED`           | Send failed for another reason                                            |
+
+New codes may be added over time. Treat an unrecognized `code` as a generic failure.
 
 ## Plan Requirements
 

@@ -197,10 +197,6 @@ dist
 .todo
 
 
-android/
-.expo/
-
-
 .vercel
 .vinxi
 # Turborepo
