@@ -15,7 +15,11 @@ declare module "@better-auth/core" {
 	}
 }
 
-export type { OpenAPIDocument, OpenAPIDocumentSource } from "./documents";
+export type {
+	MergedDocumentFields,
+	OpenAPIDocument,
+	OpenAPIDocumentSource,
+} from "./documents";
 export type { FieldSchema, OpenAPIModelSchema, Path } from "./generator";
 
 type ScalarTheme =
