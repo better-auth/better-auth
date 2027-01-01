@@ -119,7 +119,7 @@ openAPI({
 
 ## Configuration
 
-`enabled` - If set to `false`, the Open API schema is not generated, and both the schema and the reference endpoints return a 404. Default is `true`. Use it to expose the reference only in some environments:
+`enabled` - If set to `false`, both the schema and the reference endpoints return a 404. Default is `true`. Calling `auth.api.generateOpenAPISchema()` on the server without a request or headers still works, so you can export the schema during a build. Use it to expose the reference only in some environments:
 
 ```ts title="auth.ts"
 openAPI({

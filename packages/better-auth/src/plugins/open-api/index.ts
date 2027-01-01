@@ -125,8 +125,9 @@ export interface OpenAPIMetadata {
 
 export interface OpenAPIOptions {
 	/**
-	 * Enable the OpenAPI schema and the reference page. When set to `false`, no
-	 * schema is generated and both endpoints return a 404.
+	 * Enable the OpenAPI schema and the reference page. When set to `false`, both
+	 * endpoints return a 404. Server calls without a request or headers, such as
+	 * `auth.api.generateOpenAPISchema()`, still work.
 	 *
 	 * @default true
 	 */
@@ -175,6 +176,12 @@ export interface OpenAPIOptions {
 
 export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 	const path = options?.path ?? "/reference";
+	// Direct server calls have no request or headers. They stay available so that
+	// the schema can be exported, for example during a build.
+	const isDisabled = (ctx: {
+		request?: Request | undefined;
+		headers?: Headers | undefined;
+	}) => options?.enabled === false && !!(ctx.request || ctx.headers);
 	return {
 		id: "open-api",
 		version: PACKAGE_VERSION,
@@ -185,7 +192,7 @@ export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 					method: "GET",
 				},
 				async (ctx) => {
-					if (options?.enabled === false) {
+					if (isDisabled(ctx)) {
 						throw new APIError("NOT_FOUND");
 					}
 					const schema = await generator(
@@ -203,7 +210,7 @@ export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 					metadata: HIDE_METADATA,
 				},
 				async (ctx) => {
-					if (options?.enabled === false || options?.disableDefaultReference) {
+					if (isDisabled(ctx) || options?.disableDefaultReference) {
 						throw new APIError("NOT_FOUND");
 					}
 					const schema = await generator(

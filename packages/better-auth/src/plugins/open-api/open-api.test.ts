@@ -1259,11 +1259,37 @@ describe("open-api options", async () => {
 		},
 	);
 
-	it("should not generate the schema on the server when disabled", async () => {
+	it("should generate the schema for server calls when disabled", async () => {
 		const { auth } = await getTestInstance({
 			plugins: [openAPI({ enabled: false })],
 		});
-		await expect(auth.api.generateOpenAPISchema()).rejects.toMatchObject({
+		const schema = await auth.api.generateOpenAPISchema();
+		expect(schema.paths).toHaveProperty(["/sign-in/email"]);
+
+		const reference = await auth.api.openAPIReference();
+		expect(await reference.text()).toContain("/sign-in/email");
+	});
+
+	it("should not generate the schema for calls with request data when disabled", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [openAPI({ enabled: false })],
+		});
+		const headers = new Headers();
+		const request = new Request(`${baseURL}/docs`);
+		for (const input of [{ headers }, { request }]) {
+			const options = { ...input, asResponse: true } as const;
+			const schema = await auth.api.generateOpenAPISchema(options);
+			expect(schema.status).toBe(404);
+			const reference = await auth.api.openAPIReference(options);
+			expect(reference.status).toBe(404);
+		}
+	});
+
+	it("should not serve a disabled reference page to server calls", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [openAPI({ disableDefaultReference: true })],
+		});
+		await expect(auth.api.openAPIReference()).rejects.toMatchObject({
 			status: "NOT_FOUND",
 		});
 	});
