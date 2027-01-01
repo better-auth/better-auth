@@ -79,7 +79,11 @@ jwt({
 })
 ```
 
-Listing `RS256` only in `keyPairConfigs` adds it to the OpenID configuration, but ID tokens are still signed with the primary algorithm. Set the primary algorithm before the provider signs its first token. Unpinned tokens, ID tokens included, keep using an existing live key, so on a deployment that already has one, ID tokens switch to `RS256` only once no live key of the old algorithm is left. A key created without [`rotationInterval`](/docs/plugins/jwt#key-rotation) never expires.
+Listing `RS256` only in `keyPairConfigs` adds it to the OpenID configuration, but ID tokens are still signed with the primary algorithm. This applies to keys that the JWT plugin stores. With a custom `jwt.sign`, your signer chooses the algorithm, so it must sign ID tokens with `RS256` and publish the matching key at your `jwks.remoteUrl`.
+
+The primary algorithm only decides unpinned tokens, ID tokens included. A token signed with a `signingAlgorithm` or `signingKeyId` override, such as an access token for a resource that pins one, keeps the algorithm or key it asks for.
+
+Set the primary algorithm before the provider signs its first token. Unpinned tokens keep using an existing live key, so on a deployment that already has one, ID tokens switch to `RS256` only once no live key of the old algorithm is left. [`rotationInterval`](/docs/plugins/jwt#key-rotation) sets each key's expiry when the key is created, and a key created without it never expires. An old key stays in the JWKS until its expiry plus `gracePeriod`, and a key without an expiry stays there until you remove it, so tokens signed before the switch keep verifying.
 
 With `disableJwtPlugin: true`, ID tokens are signed with `HS256` using the client secret, so public clients get no ID token. See [Without the JWT plugin](/docs/plugins/oauth-provider/tokens#without-the-jwt-plugin). The OpenID configuration then omits `jwks_uri`, because there are no keys to publish, and lists `["HS256"]` in `id_token_signing_alg_values_supported`. [OIDC Discovery §3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata) marks `jwks_uri` as required.
 
