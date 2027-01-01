@@ -2,11 +2,14 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import {
 	APIError,
 	createAuthMiddleware,
-	getAuthoritativeSessionFromCtx,
+	getSessionFromCtx,
 	isSessionOutsideStore,
+	isStateful,
 } from "better-auth/api";
 import type { OAuthOptions, Scope } from "../types";
 import { verifyOAuthQueryParams } from "../utils";
+
+const authoritativeOAuthSessions = new WeakSet<object>();
 
 /**
  * Resolves the authoritative session for OAuth provider routes.
@@ -14,20 +17,42 @@ import { verifyOAuthQueryParams } from "../utils";
  * Sessions explicitly marked outside the session store (such as API-key
  * sessions created by `apiKey({ enableSessionForAPIKeys: true })`) were
  * already verified on this request and have no session-store row to re-read.
- * All other sessions are re-read from the authoritative session source so
- * revoked cookie-cached sessions are rejected immediately.
+ * Sessions already resolved authoritatively earlier in the same request (for
+ * example by `authoritativeOAuthSessionMiddleware`) are reused without a
+ * second store lookup. All other sessions are re-read from the authoritative
+ * session source with `disableRefresh: true` so revoked cookie-cached sessions
+ * are rejected immediately without emitting a session-refresh `Set-Cookie`
+ * header that the post-login `after` hook would treat as a fresh sign-in.
  */
 export async function getAuthoritativeOAuthSession(
 	ctx: GenericEndpointContext,
 ) {
 	const requestSession = ctx.context.session;
-	if (
-		requestSession?.session?.token &&
-		(await isSessionOutsideStore(requestSession.session.token))
-	) {
-		return requestSession;
+	if (requestSession) {
+		if (authoritativeOAuthSessions.has(requestSession)) {
+			return requestSession;
+		}
+		if (
+			requestSession.session?.token &&
+			(await isSessionOutsideStore(requestSession.session.token))
+		) {
+			return requestSession;
+		}
 	}
-	return getAuthoritativeSessionFromCtx(ctx);
+	let session: Awaited<ReturnType<typeof getSessionFromCtx>>;
+	if (isStateful(ctx)) {
+		ctx.context.session = null;
+		session = await getSessionFromCtx(ctx, {
+			disableCookieCache: true,
+			disableRefresh: true,
+		});
+	} else {
+		session = await getSessionFromCtx(ctx, { disableRefresh: true });
+	}
+	if (session) {
+		authoritativeOAuthSessions.add(session);
+	}
+	return session;
 }
 
 /**

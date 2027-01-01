@@ -5,7 +5,7 @@ import {
 } from "better-auth/api";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "./oauth";
 
 const BASE_URL = "http://localhost:3000";
@@ -475,5 +475,116 @@ describe("OAuth Provider authoritative session reads", () => {
 			headers: keyHeaders,
 		});
 		expect(listed?.some((c) => c.client_id === created.client_id)).toBe(true);
+	});
+
+	it("keeps prompt=login redirecting to login when a cookie-cached session is due for refresh", async () => {
+		const instance = await getTestInstance({
+			baseURL: BASE_URL,
+			trustedOrigins: [BASE_URL, "https://rp.example.com"],
+			session: {
+				expiresIn: 600,
+				updateAge: 60,
+				cookieCache: {
+					enabled: true,
+					maxAge: 300,
+				},
+			},
+			plugins: [
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "profile"],
+				}),
+			],
+		});
+
+		const { headers, user } = await instance.signInWithTestUser();
+		const sessionRes = await instance.auth.api.getSession({
+			headers,
+			returnHeaders: true,
+		});
+		const refreshedSetCookie = sessionRes.headers.get("set-cookie");
+		if (refreshedSetCookie) {
+			const existing = headers.get("cookie") ?? "";
+			const extraCookies = refreshedSetCookie
+				.split(/,(?=\s*[^;]+=)/)
+				.map((part) => part.split(";")[0]?.trim())
+				.filter(Boolean);
+			headers.set(
+				"cookie",
+				[existing, ...extraCookies].filter(Boolean).join("; "),
+			);
+		}
+		expect(headers.get("cookie")).toContain("session_data");
+
+		const client = await instance.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [REDIRECT_URI],
+				skip_consent: true,
+			},
+		});
+
+		// Age the session in the store so it is past `updateAge` (60s) and due
+		// for refresh on a normal store-backed session read.
+		const ctx = await instance.auth.$context;
+		const sessions = await ctx.internalAdapter.listSessions(user.id);
+		expect(sessions.length).toBeGreaterThan(0);
+		await ctx.adapter.update({
+			model: "session",
+			where: [{ field: "id", value: sessions[0]!.id }],
+			update: {
+				expiresAt: new Date(Date.now() + 300_000),
+				updatedAt: new Date(Date.now() - 120_000),
+			},
+		});
+
+		const authorizeParams = new URLSearchParams({
+			response_type: "code",
+			client_id: client.client_id,
+			redirect_uri: REDIRECT_URI,
+			scope: "openid profile",
+			state: "state-refresh",
+			prompt: "login",
+			code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+			code_challenge_method: "S256",
+		});
+
+		const res = await instance.auth.handler(
+			new Request(
+				`${BASE_URL}/api/auth/oauth2/authorize?${authorizeParams.toString()}`,
+				{ method: "GET", headers },
+			),
+		);
+		expect(res.status).toBe(302);
+		expect(res.headers.get("location")).toContain("/login");
+		expect(res.headers.get("location")).not.toContain("code=");
+		expect(res.headers.get("set-cookie") ?? "").not.toContain("session_token=");
+	});
+
+	it("reuses the middleware-resolved authoritative session without repeating store lookups", async () => {
+		const { auth, headers } = await setup();
+
+		const created = await auth.api.createOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [REDIRECT_URI],
+				client_name: "Dedup Lookup Client",
+			},
+		});
+
+		const ctx = await auth.$context;
+		const findSessionSpy = vi.spyOn(ctx.internalAdapter, "findSession");
+
+		const res = await auth.handler(
+			new Request(
+				`${BASE_URL}/api/auth/oauth2/get-client?client_id=${encodeURIComponent(created.client_id)}`,
+				{ method: "GET", headers },
+			),
+		);
+		expect(res.status).toBe(200);
+		expect(findSessionSpy).toHaveBeenCalledTimes(1);
+		findSessionSpy.mockRestore();
 	});
 });
