@@ -66,6 +66,44 @@ export function jsonStringFilters(
 		},
 	);
 
+	/** @see https://orm.drizzle.team/docs/operators#isnull */
+	if (storage !== "serialized" && kind === "drizzle") {
+		it("matches SQL NULL for native columns regardless of case mode", async () => {
+			const filter = {
+				field: "metadata",
+				value: null,
+				mode: "insensitive",
+			} as const;
+			expect(await ids([filter])).toEqual(["e"]);
+			expect(await ids([{ ...filter, operator: "ne" }])).toEqual([
+				"a",
+				"b",
+				"c",
+				"d",
+				"f",
+				"g",
+				"h",
+				"i",
+			]);
+		});
+	}
+
+	/** @see https://dev.mysql.com/doc/refman/8.4/en/json.html */
+	if (storage === "serialized" && kind === "kysely") {
+		it("excludes JSON null for scalar not_in without excluding the string null", async () => {
+			expect(
+				await ids([
+					{
+						field: "metadata",
+						operator: "not_in",
+						mode: "insensitive",
+						value: null,
+					},
+				]),
+			).toEqual(["a", "b", "c", "d", "g", "h", "i"]);
+		});
+	}
+
 	if (storage !== "native") {
 		it.each([
 			...(storage === "serialized"

@@ -6,6 +6,12 @@ type DrizzleColumn = Parameters<typeof ilike>[0];
 
 type DrizzleProvider = "pg" | "mysql" | "sqlite";
 
+export function isJsonColumn(column: Column | undefined): boolean {
+	return (
+		column !== undefined && ["json", "object json"].includes(column.dataType)
+	);
+}
+
 /** Compare JSON strings with their quotes so "1" cannot match the number 1. */
 export function insensitiveJson(
 	column: Column,
@@ -13,11 +19,7 @@ export function insensitiveJson(
 	provider: DrizzleProvider,
 	serialized = false,
 ): SQL | undefined {
-	if (
-		mode !== "insensitive" ||
-		!["json", "object json"].includes(column.dataType)
-	)
-		return;
+	if (mode !== "insensitive" || !isJsonColumn(column)) return;
 	const lhs =
 		provider === "pg"
 			? sql`LOWER(${column}::jsonb::text)`

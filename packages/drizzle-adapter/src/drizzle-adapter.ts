@@ -49,6 +49,7 @@ import {
 	insensitiveJson,
 	insensitiveNe,
 	insensitiveNotInArray,
+	isJsonColumn,
 } from "./query-builders";
 import { findDrizzleSchemaProblems } from "./schema-check";
 
@@ -1323,7 +1324,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					["eq", "ne", "in", "not_in"].includes(where.operator ?? "eq")
 				) {
 					const column = (config.schema || db._.fullSchema)?.[model]?.[field];
-					if (column?.dataType === "json") return where.value;
+					if (isJsonColumn(column)) return where.value;
 				}
 				if (fieldAttributes.type !== "date") return data;
 				const schema = config.schema || db._.fullSchema;

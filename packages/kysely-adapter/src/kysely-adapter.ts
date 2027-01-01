@@ -377,7 +377,15 @@ export const kyselyAdapter = (
 								config.type === "postgres"
 									? sql`LOWER(${column}::jsonb::text)`
 									: sql`LOWER(${column})`;
-							const rhs = (item: string) => sql`LOWER(${JSON.stringify(item)})`;
+							const rhs = (item: string | null) =>
+								sql`LOWER(${JSON.stringify(item)})`;
+							// MySQL stores JSON null as the token null. SQL NOT IN (NULL) would reject every row.
+							if (
+								config.type === "mysql" &&
+								value === null &&
+								operator === "not_in"
+							)
+								return eb(lhs, "not in", [rhs(null)]);
 							if (
 								isInsensitive &&
 								(operator === "in" || operator === "not_in")

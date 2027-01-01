@@ -1,3 +1,4 @@
+import { drizzleAdapter as defaultAdapter } from "@better-auth/drizzle-adapter";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter/relations-v2";
 import Database from "better-sqlite3";
 import { drizzle as sqlite } from "drizzle-orm/better-sqlite3";
@@ -85,6 +86,16 @@ describe("Drizzle SQLite JSON mode", () => {
 	});
 	afterAll(() => {
 		db.close();
+	});
+	/** @see https://orm.drizzle.team/docs/column-types/sqlite#text */
+	describe("default adapter with Drizzle 1 JSON columns", () => {
+		jsonStringFilters(
+			defaultAdapter(sqlite({ client: db }), { provider: "sqlite", schema })(
+				options,
+			),
+			"drizzle",
+			"serialized",
+		);
 	});
 	jsonStringFilters(
 		drizzleAdapter(sqlite({ client: db }), { provider: "sqlite", schema })(
