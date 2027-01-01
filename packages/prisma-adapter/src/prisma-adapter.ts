@@ -17,6 +17,7 @@ import { BetterAuthError } from "@better-auth/core/error";
 import {
 	findObjectIdModels,
 	findPrismaSchemaProblems,
+	getPrismaFieldType,
 	readPrismaDataModel,
 } from "./schema-check";
 
@@ -85,7 +86,8 @@ type PrismaClientInternal = {
 };
 
 export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
-	const objectIdModels = findObjectIdModels(readPrismaDataModel(prisma));
+	const dataModel = readPrismaDataModel(prisma);
+	const objectIdModels = findObjectIdModels(dataModel);
 	let lazyOptions: BetterAuthOptions | null = null;
 	const createCustomAdapter =
 		(
@@ -352,8 +354,22 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						}
 						if (jsonMembership) {
 							// Prisma's JsonFilter supports equals but has no in or notIn.
+							// Prefer the client's field type. Older clients may only expose the provider.
+							const type = getPrismaFieldType(
+								dataModel,
+								getModelName(model),
+								fieldName,
+							);
+							const asText = type
+								? type === "String"
+								: config.provider === "sqlite" || config.provider === "mysql";
 							const matches = filtered.map((value) => ({
-								[fieldName]: { equals: value },
+								[fieldName]: {
+									equals:
+										asText && typeof value !== "string"
+											? JSON.stringify(value)
+											: value,
+								},
 							}));
 							return w.operator === "in" ? { OR: matches } : { NOT: matches };
 						}
@@ -942,7 +958,6 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 	return (options: BetterAuthOptions): DBAdapter<BetterAuthOptions> => {
 		lazyOptions = options;
 		const instance = adapter(options);
-		const dataModel = readPrismaDataModel(prisma);
 		if (dataModel) {
 			const schemaCheck = createSchemaCheck(
 				() => findPrismaSchemaProblems(dataModel, options, config.usePlural),

@@ -388,6 +388,43 @@ describe("prisma-adapter", () => {
 			});
 		});
 
+		it.each([
+			{ provider: "sqlite", type: "Json", expected: 1 },
+			{ provider: "mysql", type: "Json", expected: 1 },
+			{ provider: "postgresql", type: "String", expected: "1" },
+			{ provider: "sqlite", type: undefined, expected: "1" },
+		] as const)(
+			"uses the mapped $type field on $provider",
+			async ({ provider, type, expected }) => {
+				const findMany = vi.fn().mockResolvedValue([]);
+				const adapter = prismaAdapter(
+					{
+						member: { findMany },
+						_runtimeDataModel: {
+							models: {
+								Member: { fields: [{ name: "payload", kind: "scalar", type }] },
+							},
+						},
+					} as never,
+					{ provider },
+				)({
+					user: {
+						modelName: "member",
+						additionalFields: {
+							metadata: { type: "json", fieldName: "payload" },
+						},
+					},
+				});
+				await adapter.findMany({
+					model: "user",
+					where: [{ field: "metadata", operator: "in", value: [1] }],
+				});
+				expect(findMany.mock.calls[0]![0].where).toEqual({
+					OR: [{ payload: { equals: expected } }],
+				});
+			},
+		);
+
 		it("uses the same empty list conditions as scalar fields", async () => {
 			const { adapter, findMany } = setup();
 			for (const operator of ["in", "not_in"] as const) {

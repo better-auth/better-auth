@@ -16,6 +16,7 @@ export interface PrismaRuntimeDataModel {
 		{
 			fields: readonly {
 				name: string;
+				type?: string | undefined;
 				kind: "scalar" | "object" | "enum" | "unsupported";
 				isId?: boolean | undefined;
 				nativeType?: readonly [string, ...unknown[]] | null | undefined;
@@ -48,6 +49,21 @@ export function readPrismaDataModel(
  */
 function clientProperty(model: string): string {
 	return model.charAt(0).toLowerCase() + model.slice(1);
+}
+
+/** Resolves a Prisma field by the model and field names used in client queries. */
+export function getPrismaFieldType(
+	dataModel: PrismaRuntimeDataModel | undefined,
+	model: string,
+	field: string,
+) {
+	if (!dataModel) return;
+	const key = Object.keys(dataModel.models).find(
+		(name) => clientProperty(name) === model,
+	);
+	return key
+		? dataModel.models[key]?.fields.find((item) => item.name === field)?.type
+		: undefined;
 }
 
 /**
