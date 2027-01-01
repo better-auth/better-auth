@@ -22,6 +22,17 @@ export const { GET, POST } = toNextJsHandler(auth);
   You can change the path on your better-auth configuration but it's recommended to keep it as `/api/auth/[...all]`
 </Callout>
 
+If Next.js strips its `basePath` from the URL before your App Router handler runs, pass the same value you set in `next.config.ts` to restore it. For example, with a Next.js `basePath` of `/dev`, set the Better Auth server and client `basePath` to `/dev/api/auth` and use an origin-only server `baseURL`.
+
+```ts title="app/api/auth/[...all]/route.ts"
+import { auth } from "@/lib/auth";
+import { toNextJsHandler } from "better-auth/next-js";
+
+export const { GET, POST } = toNextJsHandler(auth, { basePath: "/dev" });
+```
+
+For a custom route, also set `routePath` to the path without the Next.js prefix. For example, use `{ basePath: "/dev", routePath: "/login" }` for a public auth path of `/dev/login`. Already-prefixed requests pass through unchanged.
+
 For `pages` route, you need to use `toNodeHandler` instead of `toNextJsHandler` and set `bodyParser` to `false` in the `config` object. Here is an example:
 
 ```ts title="pages/api/auth/[...all].ts"
