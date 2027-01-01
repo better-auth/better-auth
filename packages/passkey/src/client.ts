@@ -356,7 +356,10 @@ export const passkeyClient = () => {
 						path === "/passkey/verify-registration" ||
 						path === "/passkey/delete-passkey" ||
 						path === "/passkey/update-passkey" ||
-						path === "/sign-out"
+						path === "/sign-out" ||
+						path === "/multi-session/set-active" ||
+						path === "/admin/impersonate-user" ||
+						path === "/admin/stop-impersonating"
 					);
 				},
 				signal: "$listPasskeys",
