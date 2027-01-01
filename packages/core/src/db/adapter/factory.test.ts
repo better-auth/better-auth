@@ -97,6 +97,71 @@ describe("createAdapterFactory model identity", () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/pull/13301
+ */
+describe("select with custom field names", () => {
+	const row = { identifier_text: "ada", attempt_count: 2, value: "omitted" };
+	const model = "verification";
+
+	it("keeps the selected field and applies its output transform in findMany", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany: async <T>() => [row] as T[] }),
+		});
+
+		const rows = await adapter.findMany({ model, select: ["identifier_text"] });
+
+		expect(rows).toStrictEqual([{ identifier: "ada:output" }]);
+	});
+
+	it("passes schema keys to findOne and returns only those keys", async () => {
+		const driver = createCustomAdapter({ findOne: async <T>() => row as T });
+		const findOne = vi.spyOn(driver, "findOne");
+		const adapter = createTestAdapter({ adapter: driver });
+		const select = ["attempt_count", "identifier"];
+
+		const result = await adapter.findOne({ model, where: [], select });
+
+		expect(result).toStrictEqual({ attempts: 2, identifier: "ada:output" });
+		expect(findOne).toHaveBeenCalledWith(
+			expect.objectContaining({ select: ["attempts", "identifier"] }),
+		);
+		expect(select).toEqual(["attempt_count", "identifier"]);
+	});
+
+	it("prefers a schema key over another field's column name", async () => {
+		const adapter = createTestAdapter({
+			options: {
+				user: {
+					fields: { name: "username" },
+					additionalFields: {
+						username: { type: "string", fieldName: "handle" },
+					},
+				},
+			},
+			adapter: createCustomAdapter({
+				findMany: async <T>() => [{ username: "Ada", handle: "ada" }] as T[],
+			}),
+		});
+
+		expect(
+			await adapter.findMany({ model: "user", select: ["username"] }),
+		).toStrictEqual([{ username: "ada" }]);
+	});
+
+	it("returns the selected additional field after create", async () => {
+		const adapter = createTestAdapter({ adapter: createCustomAdapter() });
+
+		const result = await adapter.create({
+			model,
+			data: { identifier: "ada", value: "omitted", attempts: 2 },
+			select: ["attempt_count"],
+		});
+
+		expect(result).toStrictEqual({ attempts: 2 });
+	});
+});
+
 describe("createAdapterFactory findMany select", () => {
 	it("omits unselected fields and skips their output transforms, including mapped ids", async () => {
 		const fieldTransformOutput = vi.fn((value: unknown) => {

@@ -9,7 +9,10 @@ import type { BetterAuthOptions } from "../../types";
 import { safeJSONParse } from "../../utils/json";
 import { getAuthTables } from "../get-tables";
 import { createAtomicFallbacks } from "./atomic-fallback";
-import { initGetDefaultFieldName } from "./get-default-field-name";
+import {
+	initGetDefaultFieldName,
+	resolveFieldKey,
+} from "./get-default-field-name";
 import { initGetDefaultModelName } from "./get-default-model-name";
 import { initGetFieldAttributes } from "./get-field-attributes";
 import { initGetFieldName } from "./get-field-name";
@@ -304,6 +307,17 @@ export const createAdapterFactory =
 				}
 			}
 			return transformedData;
+		};
+
+		// Adapters may project rows themselves. Give them and the output filter
+		// the same schema keys, preserving adapter-specific keys such as _id.
+		const normalizeSelect = (
+			modelKey: string,
+			select: string[] | undefined,
+		) => {
+			if (!select?.length || config.disableTransformOutput) return select;
+			const fields = schema[modelKey]!.fields;
+			return select.map((key) => resolveFieldKey(fields, key) ?? key);
 		};
 
 		const transformOutput = async (
@@ -956,7 +970,7 @@ export const createAdapterFactory =
 					transformed = await transformOutput(
 						res as any,
 						modelKey,
-						select,
+						normalizeSelect(modelKey, select),
 						undefined,
 					);
 				}
@@ -1135,6 +1149,7 @@ export const createAdapterFactory =
 					where: unsafeWhere,
 					action: "findOne",
 				});
+				select = normalizeSelect(modelKey, select);
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
 				if (!config.disableTransformJoin) {
@@ -1227,6 +1242,7 @@ export const createAdapterFactory =
 					where: unsafeWhere,
 					action: "findMany",
 				});
+				select = normalizeSelect(modelKey, select);
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
 				if (!config.disableTransformJoin) {
