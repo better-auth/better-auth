@@ -367,22 +367,35 @@ export const kyselyAdapter = (
 
 					const expr = (eb: any) => {
 						const f = `${model}.${field}`;
-						if (operator.toLowerCase() === "in") {
+						const op = operator.toLowerCase();
+						if (op === "in" || op === "not_in") {
+							const comparison = op === "in" ? "in" : "not in";
+							const items = Array.isArray(value) ? value : [value];
 							if (isInsensitive) {
-								const arr = Array.isArray(value) ? value : [value];
-								const { lhs, values } = insensitiveIn(f, arr);
-								return eb(lhs, "in", values);
+								const { lhs, values } =
+									op === "in"
+										? insensitiveIn(f, items)
+										: insensitiveNotIn(f, items);
+								return eb(lhs, comparison, values);
 							}
-							return eb(f, "in", Array.isArray(value) ? value : [value]);
-						}
-
-						if (operator.toLowerCase() === "not_in") {
-							if (isInsensitive) {
-								const arr = Array.isArray(value) ? value : [value];
-								const { lhs, values } = insensitiveNotIn(f, arr);
-								return eb(lhs, "not in", values);
+							if (
+								config?.type === "postgres" &&
+								getFieldAttributes({ model: modelKey, field: _field }).type ===
+									"json"
+							) {
+								// PostgreSQL has equality operators for jsonb, but not json.
+								// Bind strings as text so drivers agree on JSON quoting and "1" stays distinct from 1.
+								return eb(
+									sql`${sql.ref(f)}::jsonb`,
+									comparison,
+									items.map((item) =>
+										typeof item === "string"
+											? sql`to_jsonb(${item}::text)`
+											: item,
+									),
+								);
 							}
-							return eb(f, "not in", Array.isArray(value) ? value : [value]);
+							return eb(f, comparison, items);
 						}
 
 						if (
