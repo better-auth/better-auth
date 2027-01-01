@@ -26,6 +26,19 @@ function mergeTableIndexes(
 	return indexes;
 }
 
+/**
+ * Adds the indexes an app declares in a core table's options to the ones
+ * plugins declare, leaving the plugin value untouched when the app sets none.
+ */
+function withOptionIndexes(
+	pluginIndexes: readonly DBTableIndex[] | undefined,
+	optionIndexes: readonly DBTableIndex[] | undefined,
+) {
+	return optionIndexes?.length
+		? mergeTableIndexes(pluginIndexes, optionIndexes)
+		: pluginIndexes;
+}
+
 const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 	const pluginSchema = (options.plugins ?? []).reduce(
 		(acc, plugin) => {
@@ -89,7 +102,10 @@ const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 	const verificationTable = {
 		verification: {
 			modelName: options.verification?.modelName || "verification",
-			indexes: verification?.indexes,
+			indexes: withOptionIndexes(
+				verification?.indexes,
+				options.verification?.indexes,
+			),
 			fields: {
 				identifier: {
 					type: "string",
@@ -130,7 +146,7 @@ const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 	const sessionTable = {
 		session: {
 			modelName: options.session?.modelName || "session",
-			indexes: session?.indexes,
+			indexes: withOptionIndexes(session?.indexes, options.session?.indexes),
 			fields: {
 				expiresAt: {
 					type: "date",
@@ -197,7 +213,7 @@ const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 	const authTables = {
 		user: {
 			modelName: options.user?.modelName || "user",
-			indexes: user?.indexes,
+			indexes: withOptionIndexes(user?.indexes, options.user?.indexes),
 			fields: {
 				name: {
 					type: "string",
@@ -250,7 +266,7 @@ const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 			: {}),
 		account: {
 			modelName: options.account?.modelName || "account",
-			indexes: account?.indexes,
+			indexes: withOptionIndexes(account?.indexes, options.account?.indexes),
 			fields: {
 				accountId: {
 					type: "string",

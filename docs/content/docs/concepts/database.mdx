@@ -723,6 +723,25 @@ export const auth = betterAuth({
 });
 ```
 
+### Indexes on Core Tables
+
+To add indexes to the `user`, `session`, `account`, or `verification` table, set `indexes` on that table's options. Each index lists logical field names, so an index still applies when you map a field to another column name with `fields`. Set `unique: true` for a unique index, list several fields for a compound index, and set `name` to choose the index name.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+
+export const auth = betterAuth({
+  user: {
+    indexes: [{ fields: ["createdAt"] }], // [!code highlight]
+  },
+  session: {
+    indexes: [{ fields: ["userId", "expiresAt"] }], // [!code highlight]
+  },
+});
+```
+
+These indexes are added to the ones plugins declare for the same table, and an index declared in both places is created once. Run the [migration](#running-migrations) or [schema generation](#generating-schema) command to apply them.
+
 ### ID Generation
 
 Better Auth by default will generate unique IDs for users, sessions, and other entities.

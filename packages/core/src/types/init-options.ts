@@ -12,6 +12,7 @@ import type { AuthMiddleware } from "../api";
 import type {
 	Account,
 	DBFieldAttribute,
+	DBTableIndex,
 	ModelNames,
 	SecondaryStorage,
 	Session,
@@ -246,12 +247,25 @@ export type BetterAuthDBOptions<
 	additionalFields?: {
 		[Key in Exclude<string, Keys | "id">]: DBFieldAttribute;
 	};
+	/**
+	 * Table-level indexes for the model, including compound indexes. Fields
+	 * are logical field names, such as `createdAt`, not mapped column names.
+	 * They are merged with the indexes plugins declare for the same model.
+	 *
+	 * @example
+	 * ```ts
+	 * user: {
+	 *   indexes: [{ fields: ["createdAt"] }],
+	 * }
+	 * ```
+	 */
+	indexes?: readonly DBTableIndex[] | undefined;
 };
 
 export type BetterAuthRateLimitOptions = Optional<BetterAuthRateLimitRule> &
 	Omit<
 		BetterAuthDBOptions<"rateLimit", keyof BaseRateLimit>,
-		"additionalFields"
+		"additionalFields" | "indexes"
 	> & {
 		/**
 		 * By default, rate limiting is only
