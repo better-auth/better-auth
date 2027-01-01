@@ -305,8 +305,6 @@ export function createSAMLPostForm(
 	return new Response(html, { headers: { "Content-Type": "text/html" } });
 }
 
-const authoritativeSSOSessions = new WeakSet<object>();
-
 /**
  * Resolves the authoritative session for SSO management and session-gated
  * routes.
@@ -319,22 +317,13 @@ const authoritativeSSOSessions = new WeakSet<object>();
  */
 export async function getAuthoritativeSSOSession(ctx: GenericEndpointContext) {
 	const requestSession = ctx.context.session;
-	if (requestSession) {
-		if (authoritativeSSOSessions.has(requestSession)) {
-			return requestSession;
-		}
-		if (
-			requestSession.session?.token &&
-			(await isSessionOutsideStore(requestSession.session.token))
-		) {
-			return requestSession;
-		}
+	if (
+		requestSession?.session?.token &&
+		(await isSessionOutsideStore(requestSession.session.token))
+	) {
+		return requestSession;
 	}
-	const session = await getAuthoritativeSessionFromCtx(ctx);
-	if (session) {
-		authoritativeSSOSessions.add(session);
-	}
-	return session;
+	return getAuthoritativeSessionFromCtx(ctx);
 }
 
 export const authoritativeSSOSessionMiddleware = createAuthMiddleware(
