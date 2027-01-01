@@ -162,7 +162,15 @@ export function getSessionAtom(
 					if (signal.aborted) {
 						return "aborted";
 					}
-					({ data, error } = normalizeSessionResponse(refreshRes));
+					const normalizedRefresh = normalizeSessionResponse(refreshRes);
+					if (
+						normalizedRefresh.error &&
+						(normalizedRefresh.error as BetterFetchError)?.status === 0
+					) {
+						outcome = "stale";
+					} else {
+						({ data, error } = normalizedRefresh);
+					}
 				} catch {
 					if (signal.aborted) {
 						return "aborted";
