@@ -841,6 +841,21 @@ export type BetterAuthOptions = {
 					request?: Request,
 				) => Promise<void>;
 				/**
+				 * Called when `/request-password-reset` is asked for an email
+				 * with no account. The HTTP response stays the same as the
+				 * success path. Send mail only to the submitted address.
+				 *
+				 * Runs through the same background dispatch as
+				 * `sendResetPassword`. If `advanced.backgroundTasks.handler`
+				 * is unset, both callbacks are awaited, so keep their cost
+				 * similar or a timing difference can hint that the account
+				 * is missing.
+				 */
+				sendResetPasswordNoAccount?: (
+					data: { email: string },
+					request?: Request,
+				) => Promise<void>;
+				/**
 				 * Number of seconds the reset password token is
 				 * valid for.
 				 * @default 1 hour (60 * 60)
