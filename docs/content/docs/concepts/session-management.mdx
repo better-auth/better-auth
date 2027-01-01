@@ -332,6 +332,28 @@ await auth.api.getSession({
 });
 ```
 
+### Updating the cache after session changes
+
+When a plugin or application updates a stored session row outside the standard session endpoints, the existing `session_data` cookie can keep serving the previous values until it expires. Use the helpers exported from `better-auth/cookies` to refresh or invalidate that cache.
+
+To rewrite the cache from the stored session:
+
+```ts title="plugin.ts"
+import { refreshSessionCookieCache } from "better-auth/cookies"
+
+await refreshSessionCookieCache(ctx)
+```
+
+To expire the cache so the next read uses the stored session:
+
+```ts title="plugin.ts"
+import { invalidateSessionCookieCache } from "better-auth/cookies"
+
+invalidateSessionCookieCache(ctx)
+```
+
+`refreshSessionCookieCache` preserves the current remember-me setting. If the stored session no longer exists, it invalidates the cache instead. `invalidateSessionCookieCache` only expires the cache cookie; it does not sign out the browser or revoke the session. Both helpers do nothing when `session.cookieCache` is disabled, and `refreshSessionCookieCache` does nothing when the request has no active session.
+
 ## Sessions in Secondary Storage
 
 By default, if you provide a [secondary storage](/docs/concepts/database#secondary-storage) in your auth configuration, the session will be stored in the secondary storage.
