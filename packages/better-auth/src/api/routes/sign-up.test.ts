@@ -4,6 +4,53 @@ import { admin } from "../../plugins/admin/admin";
 import { emailOTP } from "../../plugins/email-otp";
 import { getTestInstance } from "../../test-utils/test-instance";
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13772
+ */
+describe("sign-up user creation errors", () => {
+	const body = {
+		email: "retry@example.com",
+		password: "password",
+		name: "Retry",
+	};
+
+	it("lets the adapter retry a transient user insert failure", async () => {
+		const { auth } = await getTestInstance({}, { disableTestUser: true });
+		const ctx = await auth.$context;
+		const conflict = new Error("write conflict");
+		const createUser = vi
+			.spyOn(ctx.internalAdapter, "createUser")
+			.mockRejectedValueOnce(conflict);
+		const transaction = ctx.adapter.transaction;
+		vi.spyOn(ctx.adapter, "transaction").mockImplementation(async (cb) => {
+			try {
+				return await transaction(cb);
+			} catch (error) {
+				if (error !== conflict) throw error;
+				return transaction(cb);
+			}
+		});
+
+		const result = await auth.api.signUpEmail({ body });
+		expect(result.user.email).toBe(body.email);
+		expect(createUser).toHaveBeenCalledTimes(2);
+	});
+
+	it("returns 422 when the adapter gives up on creating the user", async () => {
+		const { auth } = await getTestInstance({}, { disableTestUser: true });
+		const ctx = await auth.$context;
+		vi.spyOn(ctx.internalAdapter, "createUser").mockRejectedValueOnce(
+			new Error("insert failed"),
+		);
+
+		const response = await auth.api.signUpEmail({ body, asResponse: true });
+		expect(response.status).toBe(422);
+		expect(await response.json()).toMatchObject({
+			code: "FAILED_TO_CREATE_USER",
+		});
+	});
+});
+
 describe("sign-up with custom fields", async () => {
 	const mockFn = vi.fn();
 

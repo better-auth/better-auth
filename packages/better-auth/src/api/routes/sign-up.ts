@@ -4,7 +4,6 @@ import {
 	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import { isDevelopment } from "@better-auth/core/env";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
@@ -187,7 +186,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			},
 		},
 		async (ctx) => {
+			let createUserFailure: { error: unknown } | undefined;
 			return runWithTransaction(ctx.context.adapter, async () => {
+				createUserFailure = undefined;
 				if (
 					!ctx.context.options.emailAndPassword?.enabled ||
 					ctx.context.options.emailAndPassword?.disableSignUp
@@ -371,20 +372,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						}
 						throw e;
 					}
-					if (isDevelopment()) {
-						ctx.context.logger.error("Failed to create user", e);
-					}
-					ctx.context.logger?.error("Failed to create user", e);
-					throw APIError.from(
-						"UNPROCESSABLE_ENTITY",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-					);
-				}
-				if (!createdUser) {
-					throw APIError.from(
-						"UNPROCESSABLE_ENTITY",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-					);
+					// The adapter needs the original error to decide whether to retry.
+					createUserFailure = { error: e };
+					throw e;
 				}
 				await ctx.context.internalAdapter.linkAccount({
 					userId: createdUser.id,
@@ -467,6 +457,15 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						O["plugins"]
 					>,
 				});
+			}).catch((error) => {
+				if (!createUserFailure || createUserFailure.error !== error) {
+					throw error;
+				}
+				ctx.context.logger.error("Failed to create user", error);
+				throw APIError.from(
+					"UNPROCESSABLE_ENTITY",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+				);
 			});
 		},
 	);
