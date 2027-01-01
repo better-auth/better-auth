@@ -342,6 +342,70 @@ describe("prisma-adapter", () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/prisma/orm/discussions/24211
+	 */
+	describe("JSON membership filters", () => {
+		function setup() {
+			const findMany = vi.fn().mockResolvedValue([]);
+			const adapter = prismaAdapter({ user: { findMany } } as never, {
+				provider: "postgresql",
+			})({
+				user: {
+					additionalFields: {
+						metadata: { type: "json", fieldName: "payload", required: false },
+					},
+				},
+			});
+			return { adapter, findMany };
+		}
+
+		it("keeps string candidates grouped under a required condition", async () => {
+			const { adapter, findMany } = setup();
+			await adapter.findMany({
+				model: "user",
+				where: [
+					{ field: "name", value: "Ada" },
+					{ field: "metadata", operator: "in", value: ["a", "1"] },
+				],
+			});
+			expect(findMany.mock.calls[0]![0].where).toEqual({
+				AND: [
+					{ name: { equals: "Ada" } },
+					{ OR: [{ payload: { equals: "a" } }, { payload: { equals: "1" } }] },
+				],
+			});
+		});
+
+		it("excludes every numeric candidate with not_in", async () => {
+			const { adapter, findMany } = setup();
+			await adapter.findMany({
+				model: "user",
+				where: [{ field: "metadata", operator: "not_in", value: [1, 2] }],
+			});
+			expect(findMany.mock.calls[0]![0].where).toEqual({
+				NOT: [{ payload: { equals: 1 } }, { payload: { equals: 2 } }],
+			});
+		});
+
+		it("uses the same empty list conditions as scalar fields", async () => {
+			const { adapter, findMany } = setup();
+			for (const operator of ["in", "not_in"] as const) {
+				await adapter.findMany({
+					model: "user",
+					where: [{ field: "metadata", operator, value: [] }],
+				});
+			}
+			expect(findMany.mock.calls[0]![0].where).toEqual({
+				AND: [
+					{ payload: { equals: "__never__" } },
+					{ payload: { not: "__never__" } },
+				],
+			});
+			expect(findMany.mock.calls[1]![0].where).toEqual({});
+		});
+	});
+
 	it("escapes regex characters in values the MongoDB connector matches as regex", async () => {
 		const findMany = vi.fn().mockResolvedValue([]);
 		const createAdapter = (provider: "mongodb" | "postgresql") =>
