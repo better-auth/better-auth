@@ -8,7 +8,7 @@ import type { AuthContext } from "better-auth";
 import {
 	APIError,
 	createAuthEndpoint,
-	sessionMiddleware,
+	sensitiveSessionMiddleware,
 } from "better-auth/api";
 import * as z from "zod";
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "../constants";
@@ -554,7 +554,7 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		"/sso/providers",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			metadata: {
 				openapi: {
 					operationId: "listSSOProviders",
@@ -680,7 +680,7 @@ export const getSSOProvider = (options?: SSOOptions) => {
 		"/sso/get-provider",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			query: getSSOProviderQuerySchema,
 			metadata: {
 				openapi: {
@@ -824,7 +824,7 @@ export const updateSSOProvider = (options: SSOOptions) => {
 		"/sso/update-provider",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			body: updateBodySchema,
 			metadata: {
 				openapi: {
@@ -1084,7 +1084,7 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 		"/sso/delete-provider",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			body: z.object({
 				providerId: z.string(),
 			}),

@@ -3,7 +3,7 @@ import type { AuthContext } from "better-auth";
 import {
 	APIError,
 	createAuthEndpoint,
-	sessionMiddleware,
+	sensitiveSessionMiddleware,
 } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import * as z from "zod";
@@ -82,7 +82,7 @@ export const requestDomainVerification = (options: SSOOptions) => {
 					},
 				},
 			},
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 		},
 		async (ctx) => {
 			const body = ctx.body;
@@ -161,7 +161,7 @@ export const verifyDomain = (options: SSOOptions) => {
 					},
 				},
 			},
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 		},
 		async (ctx) => {
 			const body = ctx.body;
