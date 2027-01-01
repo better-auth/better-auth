@@ -75,6 +75,7 @@ type PrismaClientInternal = {
 	) => Promise<any>;
 } & {
 	[model: string]: {
+		fields?: Record<string, { typeName: string }>;
 		create: (data: any) => Promise<any>;
 		findFirst: (data: any) => Promise<any>;
 		findMany: (data: any) => Promise<any>;
@@ -354,23 +355,23 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						}
 						if (jsonMembership) {
 							// Prisma's JsonFilter supports equals but has no in or notIn.
-							// Prefer the client's field type. Older clients may only expose the provider.
-							const type = getPrismaFieldType(
-								dataModel,
-								getModelName(model),
-								fieldName,
-							);
+							// Use the mapped field reference before falling back to runtime metadata or CLI defaults.
+							const modelName = getModelName(model);
+							const type =
+								db[modelName]?.fields?.[fieldName]?.typeName ??
+								getPrismaFieldType(dataModel, modelName, fieldName);
 							const asText = type
 								? type === "String"
 								: config.provider === "sqlite" || config.provider === "mysql";
-							const matches = filtered.map((value) => ({
-								[fieldName]: {
-									equals:
-										asText && typeof value !== "string"
-											? JSON.stringify(value)
-											: value,
-								},
-							}));
+							const matches = filtered.map((value) => {
+								if (!asText) return { [fieldName]: { equals: value } };
+								if (typeof value !== "string") {
+									return { [fieldName]: { equals: JSON.stringify(value) } };
+								}
+								return {
+									[fieldName]: { equals: toPrismaValue(value), ...modeFilter },
+								};
+							});
 							return w.operator === "in" ? { OR: matches } : { NOT: matches };
 						}
 						const prismaOp = operatorToPrismaOperator(operator);

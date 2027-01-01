@@ -388,24 +388,34 @@ describe("prisma-adapter", () => {
 			});
 		});
 
+		/**
+		 * @see https://github.com/prisma/orm/blob/7.10.1/packages/client/src/runtime/core/model/applyFieldsProxy.ts
+		 */
 		it.each([
 			{ provider: "sqlite", type: "Json", expected: 1 },
 			{ provider: "mysql", type: "Json", expected: 1 },
 			{ provider: "postgresql", type: "String", expected: "1" },
 			{ provider: "sqlite", type: undefined, expected: "1" },
+			{ provider: "sqlite", type: undefined, refType: "Json", expected: 1 },
+			{ provider: "mysql", type: undefined, refType: "Json", expected: 1 },
 		] as const)(
-			"uses the mapped $type field on $provider",
-			async ({ provider, type, expected }) => {
+			"uses the mapped field on $provider (runtime $type, reference $refType)",
+			async (sample) => {
+				const { provider, type, expected } = sample;
 				const findMany = vi.fn().mockResolvedValue([]);
+				const fields =
+					"refType" in sample
+						? { payload: { typeName: sample.refType } }
+						: undefined;
 				const adapter = prismaAdapter(
 					{
-						member: { findMany },
+						member: { findMany, fields },
 						_runtimeDataModel: {
 							models: {
 								Member: { fields: [{ name: "payload", kind: "scalar", type }] },
 							},
 						},
-					} as never,
+					},
 					{ provider },
 				)({
 					user: {
@@ -415,13 +425,67 @@ describe("prisma-adapter", () => {
 						},
 					},
 				});
-				await adapter.findMany({
-					model: "user",
-					where: [{ field: "metadata", operator: "in", value: [1] }],
+				for (const operator of ["in", "not_in"] as const) {
+					await adapter.findMany({
+						model: "user",
+						where: [{ field: "metadata", operator, value: [1] }],
+					});
+					expect(findMany.mock.lastCall![0].where).toEqual({
+						[operator === "in" ? "OR" : "NOT"]: [
+							{ payload: { equals: expected } },
+						],
+					});
+				}
+			},
+		);
+
+		/**
+		 * @see https://www.prisma.io/docs/orm/prisma-client/queries/case-sensitivity
+		 */
+		it.each([
+			{ provider: "postgresql", type: "String", equals: "A.a", mode: true },
+			{ provider: "mongodb", type: "String", equals: "A\\.a", mode: true },
+			{ provider: "postgresql", type: "Json", equals: "A.a", mode: false },
+			{ provider: "mysql", type: "String", equals: "A.a", mode: false },
+		] as const)(
+			"uses insensitive mode only for supported text comparisons on $provider $type fields",
+			async ({ provider, type, equals, mode }) => {
+				const findMany = vi.fn().mockResolvedValue([]);
+				const adapter = prismaAdapter(
+					{
+						user: { findMany },
+						_runtimeDataModel: {
+							models: {
+								User: { fields: [{ name: "payload", kind: "scalar", type }] },
+							},
+						},
+					},
+					{ provider },
+				)({
+					user: {
+						additionalFields: {
+							metadata: { type: "json", fieldName: "payload" },
+						},
+					},
 				});
-				expect(findMany.mock.calls[0]![0].where).toEqual({
-					OR: [{ payload: { equals: expected } }],
-				});
+				for (const operator of ["in", "not_in"] as const) {
+					await adapter.findMany({
+						model: "user",
+						where: [
+							{
+								field: "metadata",
+								operator,
+								value: ["A.a"],
+								mode: "insensitive",
+							},
+						],
+					});
+					expect(findMany.mock.lastCall![0].where).toEqual({
+						[operator === "in" ? "OR" : "NOT"]: [
+							{ payload: mode ? { equals, mode: "insensitive" } : { equals } },
+						],
+					});
+				}
 			},
 		);
 
