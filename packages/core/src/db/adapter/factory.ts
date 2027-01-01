@@ -9,7 +9,10 @@ import type { BetterAuthOptions } from "../../types";
 import { safeJSONParse } from "../../utils/json";
 import { getAuthTables } from "../get-tables";
 import { createAtomicFallbacks } from "./atomic-fallback";
-import { initGetDefaultFieldName } from "./get-default-field-name";
+import {
+	initGetDefaultFieldName,
+	resolveFieldKey,
+} from "./get-default-field-name";
 import { initGetDefaultModelName } from "./get-default-model-name";
 import { initGetFieldAttributes } from "./get-field-attributes";
 import { initGetFieldName } from "./get-field-name";
@@ -304,6 +307,17 @@ export const createAdapterFactory =
 				}
 			}
 			return transformedData;
+		};
+
+		// Adapters may project rows themselves. Give them and the output filter
+		// the same schema keys, preserving adapter-specific keys such as _id.
+		const normalizeSelect = (
+			modelKey: string,
+			select: string[] | undefined,
+		) => {
+			if (!select?.length || config.disableTransformOutput) return select;
+			const fields = schema[modelKey]!.fields;
+			return select.map((key) => resolveFieldKey(fields, key) ?? key);
 		};
 
 		const transformOutput = async (
@@ -932,6 +946,7 @@ export const createAdapterFactory =
 					`${formatMethod("create")} ${formatAction("Parsed Input")}:`,
 					{ model, data },
 				);
+				select = normalizeSelect(modelKey, select);
 				const res = await withSpan(
 					`db create ${model}`,
 					{
@@ -943,6 +958,7 @@ export const createAdapterFactory =
 							data,
 							model,
 							modelKey,
+							...(select?.length ? { select } : {}),
 						}),
 				);
 				debugLog(
@@ -1135,6 +1151,7 @@ export const createAdapterFactory =
 					where: unsafeWhere,
 					action: "findOne",
 				});
+				select = normalizeSelect(modelKey, select);
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
 				if (!config.disableTransformJoin) {
@@ -1227,6 +1244,7 @@ export const createAdapterFactory =
 					where: unsafeWhere,
 					action: "findMany",
 				});
+				select = normalizeSelect(modelKey, select);
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
 				if (!config.disableTransformJoin) {

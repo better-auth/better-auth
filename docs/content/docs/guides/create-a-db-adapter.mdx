@@ -152,7 +152,9 @@ adapter: ({
 * `model` is the model or table name to use for database operations.
 * `modelKey` is the model's key in the Better Auth schema.
 * We will automatically fill in any missing fields you return based on the user's `schema` configuration.
-* Any method that includes a `select` parameter, is only for the purpose of getting data from your database more efficiently. You do not need to worry about only returning what the `select` parameter states, as we will handle that for you.
+* Your adapter can use `select` to fetch fewer columns. By default, the factory filters the result even if your adapter returns the entire row.
+* With the default output transform enabled, the factory resolves custom column names in `select` to schema keys before calling `create`, `findOne`, or `findMany`. For example, if `user.fields.name` is `"full_name"`, both `select: ["name"]` and `select: ["full_name"]` give your adapter `["name"]`. Use `getFieldName` to look up the database column.
+* If you set `disableTransformOutput: true`, the factory skips this name conversion and result filtering. Your adapter handles both.
 
 When an adapter needs schema metadata, resolve the key once and use it with helpers such as `getFieldName`:
 

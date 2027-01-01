@@ -97,6 +97,114 @@ describe("createAdapterFactory model identity", () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/concepts/database#custom-table-names
+ */
+describe("select with custom field names", () => {
+	const row = { identifier_text: "ada", attempt_count: 2, value: "omitted" };
+	const model = "verification";
+
+	it("keeps the selected field and applies its output transform in findMany", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany: async <T>() => [row] as T[] }),
+		});
+
+		const rows = await adapter.findMany({ model, select: ["identifier_text"] });
+
+		expect(rows).toStrictEqual([{ identifier: "ada:output" }]);
+	});
+
+	it("passes schema keys to findOne and returns only those keys", async () => {
+		const driver = createCustomAdapter({ findOne: async <T>() => row as T });
+		const findOne = vi.spyOn(driver, "findOne");
+		const adapter = createTestAdapter({ adapter: driver });
+		const select = ["attempt_count", "identifier"];
+
+		const result = await adapter.findOne({ model, where: [], select });
+
+		expect(result).toStrictEqual({ attempts: 2, identifier: "ada:output" });
+		expect(findOne).toHaveBeenCalledWith(
+			expect.objectContaining({ select: ["attempts", "identifier"] }),
+		);
+		expect(select).toEqual(["attempt_count", "identifier"]);
+	});
+
+	it("prefers a schema key over another field's column name", async () => {
+		const adapter = createTestAdapter({
+			options: {
+				user: {
+					fields: { name: "username" },
+					additionalFields: {
+						username: { type: "string", fieldName: "handle" },
+					},
+				},
+			},
+			adapter: createCustomAdapter({
+				findMany: async <T>() => [{ username: "Ada", handle: "ada" }] as T[],
+			}),
+		});
+
+		expect(
+			await adapter.findMany({ model: "user", select: ["username"] }),
+		).toStrictEqual([{ username: "ada" }]);
+	});
+
+	it("passes schema keys to create and returns only the selected field", async () => {
+		const driver = createCustomAdapter();
+		const create = vi.spyOn(driver, "create");
+		const adapter = createTestAdapter({ adapter: driver });
+
+		const result = await adapter.create({
+			model,
+			data: { identifier: "ada", value: "omitted", attempts: 2 },
+			select: ["attempt_count"],
+		});
+
+		expect(create).toHaveBeenCalledWith(
+			expect.objectContaining({ select: ["attempts"] }),
+		);
+		expect(result).toStrictEqual({ attempts: 2 });
+	});
+
+	it("leaves create unprojected when the selection is empty", async () => {
+		const driver = createCustomAdapter();
+		const create = vi.spyOn(driver, "create");
+		const adapter = createTestAdapter({ adapter: driver });
+
+		const result = await adapter.create({
+			model,
+			data: { value: "kept", attempts: 2 },
+			select: [],
+		});
+
+		expect(create.mock.calls[0]?.[0].select).toBeUndefined();
+		expect(result).toMatchObject({ value: "kept", attempts: 2 });
+	});
+
+	it("passes column names through when output transforms are disabled", async () => {
+		const driver = createCustomAdapter();
+		const create = vi.spyOn(driver, "create");
+		const adapter = createAdapterFactory<BetterAuthOptions>({
+			config: { adapterId: "test-adapter", disableTransformOutput: true },
+			adapter: () => driver,
+		})({ user: { fields: { name: "full_name" } } });
+
+		const result = await adapter.create({
+			model: "user",
+			data: { name: "Ada", email: "ada@example.com" },
+			select: ["full_name"],
+		});
+
+		expect(create).toHaveBeenCalledWith(
+			expect.objectContaining({ select: ["full_name"] }),
+		);
+		expect(result).toMatchObject({
+			full_name: "Ada",
+			email: "ada@example.com",
+		});
+	});
+});
+
 describe("createAdapterFactory findMany select", () => {
 	it("omits unselected fields and skips their output transforms, including mapped ids", async () => {
 		const fieldTransformOutput = vi.fn((value: unknown) => {

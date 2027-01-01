@@ -2,6 +2,18 @@ import { BetterAuthError } from "../../error";
 import type { BetterAuthDBSchema } from "../type";
 import { initGetDefaultModelName } from "./get-default-model-name";
 
+// Prefer a schema key when another field uses the same name for its column.
+export function resolveFieldKey(
+	fields: BetterAuthDBSchema[string]["fields"],
+	field: string,
+) {
+	if (field === "id" || field === "_id" || Object.hasOwn(fields, field))
+		return field;
+	return Object.entries(fields).find(
+		([, attr]) => attr.fieldName === field,
+	)?.[0];
+}
+
 export const initGetDefaultFieldName = ({
 	schema,
 	usePlural,
@@ -39,22 +51,13 @@ export const initGetDefaultFieldName = ({
 		}
 		const modelKey = getDefaultModelName(inputModel);
 
-		let f = schema[modelKey]?.fields[field];
-		if (!f) {
-			const result = Object.entries(schema[modelKey]!.fields).find(
-				([_, f]) => f.fieldName === field,
-			);
-			if (result) {
-				f = result[1];
-				field = result[0];
-			}
-		}
-		if (!f) {
+		const key = resolveFieldKey(schema[modelKey]!.fields, field);
+		if (key === undefined) {
 			throw new BetterAuthError(
 				`Field ${field} not found in model ${modelKey}`,
 			);
 		}
-		return field;
+		return key;
 	};
 
 	return getDefaultFieldName;
