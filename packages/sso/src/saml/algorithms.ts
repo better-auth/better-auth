@@ -1,11 +1,14 @@
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
+import type { Element as XMLElement } from "@xmldom/xmldom";
+import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
-import { findNode, xmlParser } from "./parser";
 
 export const SignatureAlgorithm = {
 	RSA_SHA1: "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
 	RSA_SHA256: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
 	RSA_SHA384: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384",
 	RSA_SHA512: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",
+	RSA_SHA256_MGF1: "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1",
 	ECDSA_SHA256: "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
 	ECDSA_SHA384: "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",
 	ECDSA_SHA512: "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",
@@ -52,6 +55,7 @@ const SECURE_SIGNATURE_ALGORITHMS: readonly string[] = [
 	SignatureAlgorithm.RSA_SHA256,
 	SignatureAlgorithm.RSA_SHA384,
 	SignatureAlgorithm.RSA_SHA512,
+	SignatureAlgorithm.RSA_SHA256_MGF1,
 	SignatureAlgorithm.ECDSA_SHA256,
 	SignatureAlgorithm.ECDSA_SHA384,
 	SignatureAlgorithm.ECDSA_SHA512,
@@ -72,6 +76,8 @@ const SHORT_FORM_SIGNATURE_TO_URI: Record<string, string> = {
 	"rsa-sha256": SignatureAlgorithm.RSA_SHA256,
 	"rsa-sha384": SignatureAlgorithm.RSA_SHA384,
 	"rsa-sha512": SignatureAlgorithm.RSA_SHA512,
+	"sha256-rsa-mgf1": SignatureAlgorithm.RSA_SHA256_MGF1,
+	"rsa-sha256-mgf1": SignatureAlgorithm.RSA_SHA256_MGF1,
 	"ecdsa-sha256": SignatureAlgorithm.ECDSA_SHA256,
 	"ecdsa-sha384": SignatureAlgorithm.ECDSA_SHA384,
 	"ecdsa-sha512": SignatureAlgorithm.ECDSA_SHA512,
@@ -102,36 +108,68 @@ export interface AlgorithmValidationOptions {
 	allowedDataEncryptionAlgorithms?: string[];
 }
 
+function parseXmlDocument(xml: string) {
+	return new DOMParser({
+		onError: (level, message) => {
+			if (level !== "warning") {
+				throw new Error(message);
+			}
+		},
+	}).parseFromString(xml, "text/xml");
+}
+
+function findFirstElementByLocalName(
+	root: XMLElement | null,
+	localName: string,
+): XMLElement | null {
+	if (!root) {
+		return null;
+	}
+	if (root.localName === localName) {
+		return root;
+	}
+	for (const node of Array.from(root.childNodes)) {
+		if (node.nodeType === 1) {
+			const match = findFirstElementByLocalName(node as XMLElement, localName);
+			if (match) {
+				return match;
+			}
+		}
+	}
+	return null;
+}
+
+function getDirectChildAlgorithm(
+	parent: XMLElement | null,
+	childLocalName: string,
+): string | null {
+	if (!parent) {
+		return null;
+	}
+	for (const child of directChildElements(parent, childLocalName)) {
+		const algorithm = child.getAttribute("Algorithm")?.trim();
+		if (algorithm) {
+			return algorithm;
+		}
+	}
+	return null;
+}
+
 function extractEncryptionAlgorithms(xml: string): {
 	keyEncryption: string | null;
 	dataEncryption: string | null;
 } {
 	try {
-		const parsed = xmlParser.parse(xml);
-
-		const encryptedKey = findNode(parsed, "EncryptedKey") as Record<
-			string,
-			unknown
-		> | null;
-		const keyEncMethod = encryptedKey?.EncryptionMethod as Record<
-			string,
-			unknown
-		> | null;
-		const keyAlg = keyEncMethod?.["@_Algorithm"] as string | undefined;
-
-		const encryptedData = findNode(parsed, "EncryptedData") as Record<
-			string,
-			unknown
-		> | null;
-		const dataEncMethod = encryptedData?.EncryptionMethod as Record<
-			string,
-			unknown
-		> | null;
-		const dataAlg = dataEncMethod?.["@_Algorithm"] as string | undefined;
+		const root = parseXmlDocument(xml).documentElement;
+		const encryptedKey = findFirstElementByLocalName(root, "EncryptedKey");
+		const encryptedData = findFirstElementByLocalName(root, "EncryptedData");
 
 		return {
-			keyEncryption: keyAlg || null,
-			dataEncryption: dataAlg || null,
+			keyEncryption: getDirectChildAlgorithm(encryptedKey, "EncryptionMethod"),
+			dataEncryption: getDirectChildAlgorithm(
+				encryptedData,
+				"EncryptionMethod",
+			),
 		};
 	} catch {
 		return {
@@ -143,8 +181,8 @@ function extractEncryptionAlgorithms(xml: string): {
 
 function hasEncryptedAssertion(xml: string): boolean {
 	try {
-		const parsed = xmlParser.parse(xml);
-		return findNode(parsed, "EncryptedAssertion") !== null;
+		const root = parseXmlDocument(xml).documentElement;
+		return findFirstElementByLocalName(root, "EncryptedAssertion") !== null;
 	} catch {
 		return false;
 	}
@@ -169,7 +207,7 @@ function handleDeprecatedAlgorithm(
 	}
 }
 
-function validateSignatureAlgorithm(
+export function validateSAMLSignatureAlgorithm(
 	algorithm: string | null | undefined,
 	options: AlgorithmValidationOptions = {},
 ): void {
@@ -180,7 +218,10 @@ function validateSignatureAlgorithm(
 	const { onDeprecated = "warn", allowedSignatureAlgorithms } = options;
 
 	if (allowedSignatureAlgorithms) {
-		if (!allowedSignatureAlgorithms.includes(algorithm)) {
+		const normalizedAllowList = allowedSignatureAlgorithms.map(
+			normalizeSignatureAlgorithm,
+		);
+		if (!normalizedAllowList.includes(algorithm)) {
 			throw new APIError("BAD_REQUEST", {
 				message: `SAML signature algorithm not in allow-list: ${algorithm}`,
 				code: "SAML_ALGORITHM_NOT_ALLOWED",
@@ -203,6 +244,147 @@ function validateSignatureAlgorithm(
 			message: `SAML signature algorithm not recognized: ${algorithm}`,
 			code: "SAML_UNKNOWN_ALGORITHM",
 		});
+	}
+}
+
+function validateSAMLDigestAlgorithm(
+	algorithm: string | null | undefined,
+	options: AlgorithmValidationOptions = {},
+): void {
+	if (!algorithm) {
+		return;
+	}
+
+	const { onDeprecated = "warn", allowedDigestAlgorithms } = options;
+
+	if (allowedDigestAlgorithms) {
+		const normalizedAllowList = allowedDigestAlgorithms.map(
+			normalizeDigestAlgorithm,
+		);
+		if (!normalizedAllowList.includes(algorithm)) {
+			throw new APIError("BAD_REQUEST", {
+				message: `SAML digest algorithm not in allow-list: ${algorithm}`,
+				code: "SAML_ALGORITHM_NOT_ALLOWED",
+			});
+		}
+		return;
+	}
+
+	if (DEPRECATED_DIGEST_ALGORITHMS.includes(algorithm)) {
+		handleDeprecatedAlgorithm(
+			`SAML response uses deprecated digest algorithm: ${algorithm}. Please configure your IdP to use SHA-256 or stronger.`,
+			onDeprecated,
+			"SAML_DEPRECATED_ALGORITHM",
+		);
+		return;
+	}
+
+	if (!SECURE_DIGEST_ALGORITHMS.includes(algorithm)) {
+		throw new APIError("BAD_REQUEST", {
+			message: `SAML digest algorithm not recognized: ${algorithm}`,
+			code: "SAML_UNKNOWN_ALGORITHM",
+		});
+	}
+}
+
+function directChildElements(
+	parent: XMLElement,
+	localName: string,
+): XMLElement[] {
+	return Array.from(parent.childNodes).filter(
+		(node): node is XMLElement =>
+			node.nodeType === 1 && node.localName === localName,
+	);
+}
+
+/**
+ * Extracts XML-DSig signature (`SignedInfo/SignatureMethod/@Algorithm`) and
+ * digest (`SignedInfo/Reference/DigestMethod/@Algorithm`) algorithm URIs from
+ * the `Signature` elements that are direct children of the SAML `Response` and
+ * its direct-child `Assertion` (XML-DSig §4.1, SAML Core §5.4).
+ */
+function extractXmlSignatureAlgorithms(samlContent: string): {
+	signatureAlgorithms: string[];
+	digestAlgorithms: string[];
+} {
+	const signatureAlgorithms: string[] = [];
+	const digestAlgorithms: string[] = [];
+
+	const doc = new DOMParser({
+		onError: (level, message) => {
+			if (level !== "warning") {
+				throw new Error(message);
+			}
+		},
+	}).parseFromString(samlContent, "text/xml");
+
+	const response = doc.documentElement;
+	if (!response || response.localName !== "Response") {
+		return { signatureAlgorithms, digestAlgorithms };
+	}
+
+	const signatureElements: XMLElement[] = [
+		...directChildElements(response, "Signature"),
+	];
+	for (const assertion of directChildElements(response, "Assertion")) {
+		signatureElements.push(...directChildElements(assertion, "Signature"));
+	}
+
+	for (const signature of signatureElements) {
+		for (const signedInfo of directChildElements(signature, "SignedInfo")) {
+			for (const signatureMethod of directChildElements(
+				signedInfo,
+				"SignatureMethod",
+			)) {
+				const algorithm = signatureMethod.getAttribute("Algorithm")?.trim();
+				if (algorithm) {
+					signatureAlgorithms.push(algorithm);
+				}
+			}
+			for (const reference of directChildElements(signedInfo, "Reference")) {
+				for (const digestMethod of directChildElements(
+					reference,
+					"DigestMethod",
+				)) {
+					const algorithm = digestMethod.getAttribute("Algorithm")?.trim();
+					if (algorithm) {
+						digestAlgorithms.push(algorithm);
+					}
+				}
+			}
+		}
+	}
+
+	return { signatureAlgorithms, digestAlgorithms };
+}
+
+/**
+ * Validates every `SignedInfo/SignatureMethod/@Algorithm` and
+ * `Reference/DigestMethod/@Algorithm` on the `Signature` elements covering the
+ * verified SAML `Response` and its direct-child `Assertion`.
+ */
+export function validateSAMLXmlSignatureAlgorithms(
+	samlContent: string,
+	options?: AlgorithmValidationOptions,
+): void {
+	let algorithms: {
+		signatureAlgorithms: string[];
+		digestAlgorithms: string[];
+	};
+	try {
+		algorithms = extractXmlSignatureAlgorithms(samlContent);
+	} catch {
+		throw new APIError("BAD_REQUEST", {
+			message: "Failed to parse SAML response XML",
+			code: "SAML_INVALID_XML",
+		});
+	}
+
+	for (const signatureAlgorithm of algorithms.signatureAlgorithms) {
+		validateSAMLSignatureAlgorithm(signatureAlgorithm, options);
+	}
+	for (const digestAlgorithm of algorithms.digestAlgorithms) {
+		validateSAMLDigestAlgorithm(digestAlgorithm, options);
 	}
 }
 
@@ -253,15 +435,28 @@ function validateEncryptionAlgorithms(
 	}
 }
 
+export function validateSAMLEncryptionAlgorithms(
+	samlContent: string,
+	options?: AlgorithmValidationOptions,
+): void {
+	if (hasEncryptedAssertion(samlContent)) {
+		const encAlgs = extractEncryptionAlgorithms(samlContent);
+		validateEncryptionAlgorithms(encAlgs, options);
+	}
+}
+
 export function validateSAMLAlgorithms(
 	response: { sigAlg?: string | null; samlContent: string },
 	options?: AlgorithmValidationOptions,
 ): void {
-	validateSignatureAlgorithm(response.sigAlg, options);
-
-	if (hasEncryptedAssertion(response.samlContent)) {
-		const encAlgs = extractEncryptionAlgorithms(response.samlContent);
-		validateEncryptionAlgorithms(encAlgs, options);
+	validateSAMLSignatureAlgorithm(response.sigAlg, options);
+	validateSAMLEncryptionAlgorithms(response.samlContent, options);
+	try {
+		validateSAMLXmlSignatureAlgorithms(response.samlContent, options);
+	} catch (error) {
+		if (!isAPIError(error) || error.body?.code !== "SAML_INVALID_XML") {
+			throw error;
+		}
 	}
 }
 

@@ -25,8 +25,10 @@ import {
 	hasSAMLEncryptedAssertion,
 	validateAudience,
 	validateInResponseTo,
-	validateSAMLAlgorithms,
+	validateSAMLEncryptionAlgorithms,
 	validateSAMLResponseBinding,
+	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 	validateSingleAssertion,
 	verifySAMLAssertionSignature,
 } from "../saml";
@@ -406,8 +408,35 @@ export async function processSAMLResponse(
 	// parseLoginResponse, which checks the Response Destination against the
 	// SP's registered ACS URL from the metadata.
 
-	// 10. Algorithm validation
-	validateSAMLAlgorithms(parsedResponse, options?.saml?.algorithms);
+	// 10. Signature, digest, and encryption algorithm validation
+	// Encryption algorithms must be checked before decrypting the assertion.
+	// Run XML signature/digest validation outside the step 11b try block so
+	// rejected algorithms surface their specific error code (e.g.
+	// saml_deprecated_algorithm) instead of invalid_saml_response.
+	validateSAMLSignatureAlgorithm(
+		parsedResponse.sigAlg,
+		options?.saml?.algorithms,
+	);
+	validateSAMLEncryptionAlgorithms(samlContent, options?.saml?.algorithms);
+
+	let verifiedSamlContent = samlContent;
+	let hasDecryptionError = false;
+	let decryptionError: unknown;
+	if (hasSAMLEncryptedAssertion(samlContent)) {
+		try {
+			verifiedSamlContent = await getSAMLResponseBindingContent(
+				sp,
+				samlContent,
+			);
+		} catch (error) {
+			hasDecryptionError = true;
+			decryptionError = error;
+		}
+	}
+	validateSAMLXmlSignatureAlgorithms(
+		verifiedSamlContent,
+		options?.saml?.algorithms,
+	);
 
 	// 11. Timestamp validation
 	validateSAMLTimestamp((extract as SAMLAssertionExtract).conditions, {
@@ -429,9 +458,11 @@ export async function processSAMLResponse(
 	);
 	const serviceProviderPolicy =
 		deriveSAMLServiceProviderPolicy(parsedSamlConfig);
-	let samlBindingContent: string;
+	const samlBindingContent = verifiedSamlContent;
 	try {
-		samlBindingContent = await getSAMLResponseBindingContent(sp, samlContent);
+		if (hasDecryptionError) {
+			throw decryptionError;
+		}
 		if (serviceProviderPolicy.wantAssertionsSigned) {
 			verifySAMLAssertionSignature(samlBindingContent, {
 				metadata: idp.entityMeta,
