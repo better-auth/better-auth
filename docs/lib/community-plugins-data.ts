@@ -693,4 +693,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/refgrow.png",
 		},
 	},
+	{
+		name: "@fingerprintiq/server",
+		url: "https://github.com/fingerprintiq/server",
+		description:
+			"Refuses automated sign-ups and ties each new account to its device via FingerprintIQ. Blocks bots or custom rules with a 403 before user creation, counts accounts per device, and fails open if the API is unreachable.",
+		author: {
+			name: "FingerprintIQ",
+			github: "fingerprintiq",
+			avatar: "https://github.com/fingerprintiq.png",
+		},
+	},
 ];
