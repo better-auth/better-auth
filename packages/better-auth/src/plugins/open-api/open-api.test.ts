@@ -6,7 +6,7 @@ import { getTestInstance } from "../../test-utils/test-instance";
 import { emailOTP } from "../email-otp";
 import { phoneNumber } from "../phone-number";
 import { username } from "../username";
-import type { OpenAPIOptions } from ".";
+import type { OpenAPIDocument, OpenAPIOptions } from ".";
 import { openAPI } from ".";
 import type { OpenAPISchema, Path } from "./generator";
 
@@ -1671,6 +1671,86 @@ describe("open-api options", async () => {
 					},
 				},
 			},
+		});
+	});
+
+	describe("malformed documents", () => {
+		const info = { title: "Broken API" };
+		const healthy = { get: { operationId: "getHealthy", responses: {} } };
+
+		it.each([
+			["document", null],
+			["info", { paths: { "/healthy": healthy, "/other": {} } }],
+			["paths", { info, paths: null }],
+			["webhooks", { info, webhooks: null }],
+			["components", { info, components: null }],
+			["component group", { info, components: { schemas: null } }],
+			["servers", { info, paths: { "/healthy": healthy }, servers: {} }],
+			["security", { info, security: {} }],
+			["security requirement", { info, security: [null] }],
+			["tags", { info, tags: {} }],
+			["tag", { info, tags: [null] }],
+		])("should tolerate a malformed %s", async (_, malformed) => {
+			const { paths } = await getSchema({
+				documents: [malformed as unknown as OpenAPIDocument, document],
+			});
+			// The documents after the malformed one are still merged.
+			expect(paths["/api/health"]).toBeDefined();
+		});
+
+		it.each([
+			["path item", null],
+			["operation", { get: null, post: "invalid" }],
+			["callbacks", { get: { callbacks: null } }],
+			["callback", { get: { callbacks: { onEvent: null } } }],
+			["callback path item", { get: { callbacks: { onEvent: { a: null } } } }],
+			["operation security", { get: { security: [null] } }],
+			["links", { get: { responses: { "200": { links: null } } } }],
+			["link", { get: { responses: { "200": { links: { self: null } } } } }],
+		])("should tolerate a malformed %s", async (_, pathItem) => {
+			const { paths } = await getSchema({
+				documents: {
+					openapi: "3.1.0",
+					info,
+					paths: { "/broken": pathItem, "/healthy": healthy },
+				},
+			});
+			expect(paths["/healthy"]).toHaveProperty("get.operationId", "getHealthy");
+		});
+
+		it.each([
+			null,
+			"type",
+			{ propertyName: "type", mapping: null },
+			{ propertyName: "type", mapping: "User" },
+			{ propertyName: "type", mapping: { user: null, count: 1 } },
+		])("should keep a malformed discriminator: %j", async (discriminator) => {
+			const { schemas } = await getSchema({
+				documents: {
+					openapi: "3.1.0",
+					info,
+					components: { schemas: { Broken: { discriminator } } },
+				},
+			});
+			expect(schemas.Broken).toEqual({ discriminator });
+		});
+
+		it("should tolerate malformed reusable components", async () => {
+			const { paths, schemas } = await getSchema({
+				documents: {
+					openapi: "3.1.0",
+					info,
+					paths: { "/broken": { $ref: "#/components/pathItems/Broken" } },
+					components: {
+						schemas: { Broken: null, Healthy: { type: "object" } },
+						pathItems: { Broken: null },
+						callbacks: { Broken: null },
+						links: { Broken: null },
+					},
+				},
+			});
+			expect(paths["/broken"]).toBeDefined();
+			expect(schemas.Healthy).toEqual({ type: "object" });
 		});
 	});
 

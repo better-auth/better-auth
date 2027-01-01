@@ -95,6 +95,26 @@ type Renames = {
 	operationIds: Map<string, string>;
 };
 
+/**
+ * Documents can come from any tool or a hand-written file, so nested values are
+ * checked before they are read. Malformed ones are kept or ignored.
+ */
+function isObject(value: unknown): value is JSONObject {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function toObject(value: unknown): JSONObject {
+	return isObject(value) ? value : {};
+}
+
+function toArray(value: unknown): unknown[] {
+	return Array.isArray(value) ? value : [];
+}
+
+function isTag(value: unknown): value is { name: string } {
+	return isObject(value) && typeof value.name === "string";
+}
+
 function renameRef(ref: string, { components }: Renames) {
 	return ref.replace(
 		COMPONENT_REF,
@@ -103,33 +123,34 @@ function renameRef(ref: string, { components }: Renames) {
 	);
 }
 
-function renameSecuritySchemes(
-	security: JSONObject[],
-	{ components }: Renames,
-) {
-	return security.map((requirement) =>
-		Object.fromEntries(
+function renameSecuritySchemes(security: unknown[], { components }: Renames) {
+	return security.map((requirement) => {
+		if (!isObject(requirement)) return requirement;
+		return Object.fromEntries(
 			Object.entries(requirement).map(([name, scopes]) => [
 				components.get(`#/components/securitySchemes/${name}`) ?? name,
 				scopes,
 			]),
-		),
-	);
+		);
+	});
 }
 
-function renameDiscriminator(discriminator: JSONObject, renames: Renames) {
-	if (!discriminator.mapping) return discriminator;
+function renameDiscriminator(discriminator: unknown, renames: Renames) {
+	if (!isObject(discriminator) || !isObject(discriminator.mapping)) {
+		return discriminator;
+	}
 	return {
 		...discriminator,
 		// Values can be a reference or the plain name of a schema.
 		mapping: Object.fromEntries(
-			Object.entries(discriminator.mapping as Record<string, string>).map(
-				([key, value]) => [
+			Object.entries(discriminator.mapping).map(([key, value]) => {
+				if (typeof value !== "string") return [key, value];
+				return [
 					key,
 					renames.components.get(`#/components/schemas/${value}`) ??
 						renameRef(value, renames),
-				],
-			),
+				];
+			}),
 		),
 	};
 }
@@ -138,11 +159,12 @@ function renameDiscriminator(discriminator: JSONObject, renames: Renames) {
  * The parameters and request body of a link are literals, so only the fields
  * that identify its target are renamed.
  */
-function renameLinks(links: Record<string, JSONObject>, renames: Renames) {
+function renameLinks(links: unknown, renames: Renames) {
+	if (!isObject(links)) return links;
 	return Object.fromEntries(
-		Object.entries(links).map(([name, link]) => [
-			name,
-			Object.fromEntries(
+		Object.entries(links).map(([name, link]) => {
+			if (!isObject(link)) return [name, link];
+			const renamedLink = Object.fromEntries(
 				Object.entries(link).map(([key, value]) => {
 					if (typeof value !== "string") return [key, value];
 					if (key === "operationId") {
@@ -150,8 +172,9 @@ function renameLinks(links: Record<string, JSONObject>, renames: Renames) {
 					}
 					return [key, REF_FIELDS.has(key) ? renameRef(value, renames) : value];
 				}),
-			),
-		]),
+			);
+			return [name, renamedLink];
+		}),
 	);
 }
 
@@ -242,13 +265,11 @@ function resolvePathItem(
 			? $ref.slice("#/components/pathItems/".length)
 			: undefined;
 	const component = name && components.pathItems?.[name];
-	return component ? { ...component, ...rest } : pathItem;
+	return isObject(component) ? { ...component, ...rest } : pathItem;
 }
 
 function getCallbackPathItems(callback: unknown) {
-	return Object.values(callback as JSONObject).filter(
-		(item): item is JSONObject => !!item && typeof item === "object",
-	);
+	return Object.values(toObject(callback)).filter(isObject);
 }
 
 function visitOperations(
@@ -256,10 +277,10 @@ function visitOperations(
 	visit: (operation: JSONObject, method: string) => void,
 ) {
 	for (const method of HTTP_METHODS) {
-		const operation = pathItem[method] as JSONObject | undefined;
-		if (!operation) continue;
+		const operation = pathItem[method];
+		if (!isObject(operation)) continue;
 		visit(operation, method);
-		for (const callback of Object.values(operation.callbacks ?? {})) {
+		for (const callback of Object.values(toObject(operation.callbacks))) {
 			for (const item of getCallbackPathItems(callback)) {
 				visitOperations(item, visit);
 			}
@@ -269,9 +290,9 @@ function visitOperations(
 
 function getComponentPathItems(components: Record<string, JSONObject>) {
 	return [
-		...Object.values(components.pathItems ?? {}),
+		...Object.values(components.pathItems ?? {}).filter(isObject),
 		...Object.values(components.callbacks ?? {}).flatMap(getCallbackPathItems),
-	] as JSONObject[];
+	];
 }
 
 /**
@@ -290,17 +311,23 @@ export async function mergeDocuments(
 	const targetComponents = target.components as Record<string, JSONObject>;
 
 	for (const source of [sources].flat()) {
-		const document = typeof source === "function" ? await source() : source;
-		const components = (document.components ?? {}) as Record<
-			string,
-			JSONObject
-		>;
+		const document = toObject(
+			typeof source === "function" ? await source() : source,
+		);
+		const { title } = toObject(document.info);
+		const documentTitle = typeof title === "string" ? title : "Untitled";
+		const components = Object.fromEntries(
+			Object.entries(toObject(document.components)).filter(
+				(entry): entry is [string, JSONObject] => isObject(entry[1]),
+			),
+		);
 
-		const getNewPathItems = (existing: object, pathItems: object = {}) =>
-			Object.entries(pathItems).flatMap(([path, pathItem]) => {
+		const getNewPathItems = (existing: object, pathItems: unknown) =>
+			Object.entries(toObject(pathItems)).flatMap(([path, pathItem]) => {
+				if (!isObject(pathItem)) return [];
 				if (Object.hasOwn(existing, path)) {
 					ctx.logger.warn(
-						`"${path}" from the OpenAPI document "${document.info.title}" is already defined and will be skipped.`,
+						`"${path}" from the OpenAPI document "${documentTitle}" is already defined and will be skipped.`,
 					);
 					return [];
 				}
@@ -333,13 +360,10 @@ export async function mergeDocuments(
 
 		// The top-level server and security of the generated document only apply to
 		// Better Auth endpoints, so they need to be overridden for each document.
-		const servers = document.servers?.length
+		const servers = toArray(document.servers).length
 			? document.servers
 			: [{ url: getOrigin(ctx.baseURL) ?? "/" }];
-		const security = renameSecuritySchemes(
-			(document.security ?? []) as JSONObject[],
-			renames,
-		);
+		const security = renameSecuritySchemes(toArray(document.security), renames);
 		const assignedIds = new Set<string>();
 		const setOperationDefaults = (pathItem: JSONObject) =>
 			visitOperations(pathItem, (operation, method) => {
@@ -356,9 +380,9 @@ export async function mergeDocuments(
 			const pathItem = applyRenames(value, renames) as JSONObject;
 			setOperationDefaults(pathItem);
 			for (const method of HTTP_METHODS) {
-				const operation = pathItem[method] as JSONObject | undefined;
-				if (operation && !(operation.tags as string[] | undefined)?.length) {
-					operation.tags = [document.info.title];
+				const operation = pathItem[method];
+				if (isObject(operation) && !toArray(operation.tags).length) {
+					operation.tags = [documentTitle];
 				}
 			}
 			return pathItem;
@@ -397,7 +421,7 @@ export async function mergeDocuments(
 			};
 		}
 
-		for (const tag of document.tags ?? []) {
+		for (const tag of toArray(document.tags).filter(isTag)) {
 			if (!target.tags.some(({ name }) => name === tag.name)) {
 				target.tags.push(tag);
 			}
