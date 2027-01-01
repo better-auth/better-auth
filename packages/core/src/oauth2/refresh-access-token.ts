@@ -1,3 +1,4 @@
+import type { BetterFetchOption } from "@better-fetch/fetch";
 import type { AwaitableFunction } from "../types";
 import type { OAuth2Tokens, ProviderOptions } from "./oauth-provider";
 import { fetchRefusingRedirects } from "./reject-redirects";
@@ -5,7 +6,10 @@ import type {
 	TokenEndpointAuth,
 	TokenEndpointSecretAuthentication,
 } from "./token-endpoint-auth";
-import { applyTokenEndpointAuth } from "./token-endpoint-auth";
+import {
+	applyTokenEndpointAuth,
+	setCallerTokenRequestHeaders,
+} from "./token-endpoint-auth";
 import { parseScopeField } from "./utils";
 
 interface RefreshAccessTokenRequestInput {
@@ -14,8 +18,18 @@ interface RefreshAccessTokenRequestInput {
 	authentication?: TokenEndpointSecretAuthentication | undefined;
 	tokenEndpointAuth?: TokenEndpointAuth | undefined;
 	tokenEndpoint?: string | undefined;
+	/**
+	 * The authorization server's issuer identifier, passed to client assertion
+	 * getters and custom authentication hooks.
+	 */
+	issuer?: string | undefined;
 	extraParams?: Record<string, string> | undefined;
 	resource?: (string | string[]) | undefined;
+	/**
+	 * Extra headers to send to the token endpoint. `Authorization` is rejected;
+	 * set it from `tokenEndpointAuth: { method: "custom", customizeRequest }`.
+	 */
+	headers?: Record<string, string> | undefined;
 }
 
 interface RefreshAccessTokenRequestBaseInput {
@@ -23,11 +37,19 @@ interface RefreshAccessTokenRequestBaseInput {
 	options: ProviderOptions;
 	extraParams?: Record<string, string> | undefined;
 	resource?: (string | string[]) | undefined;
+	headers?: Record<string, string> | undefined;
 }
 
 interface RefreshAccessTokenInput extends RefreshAccessTokenRequestInput {
 	options: Partial<ProviderOptions>;
 	tokenEndpoint: string;
+	/**
+	 * The fetch implementation for the request, such as one from
+	 * `createDpopFetch` to send DPoP proofs (RFC 9449).
+	 *
+	 * @default globalThis.fetch
+	 */
+	fetch?: BetterFetchOption["customFetchImpl"];
 }
 
 /**
@@ -51,8 +73,10 @@ export async function refreshAccessTokenRequest({
 	authentication,
 	tokenEndpointAuth,
 	tokenEndpoint,
+	issuer,
 	extraParams,
 	resource,
+	headers,
 }: RefreshAccessTokenRequestInput) {
 	options = typeof options === "function" ? await options() : options;
 	const request = buildRefreshAccessTokenRequest({
@@ -60,6 +84,7 @@ export async function refreshAccessTokenRequest({
 		options,
 		extraParams,
 		resource,
+		headers,
 	});
 
 	await applyTokenEndpointAuth({
@@ -68,6 +93,7 @@ export async function refreshAccessTokenRequest({
 		options,
 		tokenEndpoint: tokenEndpoint ?? "",
 		grantType: "refresh_token",
+		issuer,
 		tokenEndpointAuth,
 		authentication,
 	});
@@ -91,12 +117,14 @@ function buildRefreshAccessTokenRequest({
 	options,
 	extraParams,
 	resource,
+	headers: extraHeaders,
 }: RefreshAccessTokenRequestBaseInput) {
 	const body = new URLSearchParams();
 	const headers: Record<string, string> = {
 		"content-type": "application/x-www-form-urlencoded",
 		accept: "application/json",
 	};
+	setCallerTokenRequestHeaders(headers, extraHeaders);
 
 	body.set("grant_type", "refresh_token");
 	body.set("refresh_token", refreshToken);
@@ -125,34 +153,46 @@ export async function refreshAccessToken({
 	tokenEndpoint,
 	authentication,
 	tokenEndpointAuth,
+	issuer,
 	extraParams,
 	resource,
+	headers: extraHeaders,
+	fetch,
 }: RefreshAccessTokenInput): Promise<OAuth2Tokens> {
+	// A client assertion's audience must be the endpoint that receives it.
+	const requestEndpoint = options.tokenEndpoint ?? tokenEndpoint;
 	const { body, headers } = await refreshAccessTokenRequest({
 		refreshToken,
 		options,
 		authentication,
 		tokenEndpointAuth,
-		tokenEndpoint,
+		tokenEndpoint: requestEndpoint,
+		issuer,
 		extraParams,
 		resource,
+		headers: extraHeaders,
 	});
 
 	const { data, error } = await fetchRefusingRedirects<{
-		access_token: string;
+		access_token?: string | undefined;
 		refresh_token?: string | undefined;
 		expires_in?: number | undefined;
 		refresh_token_expires_in?: number | undefined;
 		token_type?: string | undefined;
 		scope?: unknown;
 		id_token?: string | undefined;
-	}>(tokenEndpoint, {
+	}>(requestEndpoint, {
 		method: "POST",
 		body,
 		headers,
+		customFetchImpl: fetch,
 	});
 	if (error) {
 		throw error;
+	}
+	// A response without an access token is not a successful one, even with a 200 status.
+	if (typeof data.access_token !== "string" || !data.access_token) {
+		throw data;
 	}
 	const tokens: OAuth2Tokens = {
 		accessToken: data.access_token,

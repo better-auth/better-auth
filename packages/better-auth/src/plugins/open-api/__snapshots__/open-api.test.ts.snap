@@ -389,6 +389,55 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         "operationId": undefined,
         "parameters": [
           {
+            "in": "query",
+            "name": "code",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "error",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "device_id",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "error_description",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "user",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "iss",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
             "in": "path",
             "name": "id",
             "required": true,
@@ -508,6 +557,55 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         "description": undefined,
         "operationId": undefined,
         "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "error",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "device_id",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "error_description",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "user",
+            "schema": {
+              "type": "string",
+            },
+          },
+          {
+            "in": "query",
+            "name": "iss",
+            "schema": {
+              "type": "string",
+            },
+          },
           {
             "in": "path",
             "name": "id",
@@ -1650,7 +1748,24 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
       "get": {
         "description": "Get the current session",
         "operationId": "getSession",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "disableCookieCache",
+            "schema": {
+              "description": "Disable cookie cache and fetch session from database",
+              "type": "boolean",
+            },
+          },
+          {
+            "in": "query",
+            "name": "disableRefresh",
+            "schema": {
+              "description": "Disable session refresh. Useful for checking session status, without updating the session",
+              "type": "boolean",
+            },
+          },
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1786,7 +1901,24 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
       "post": {
         "description": "Get the current session",
         "operationId": "getSessionPost",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "disableCookieCache",
+            "schema": {
+              "description": "Disable cookie cache and fetch session from database",
+              "type": "boolean",
+            },
+          },
+          {
+            "in": "query",
+            "name": "disableRefresh",
+            "schema": {
+              "description": "Disable session refresh. Useful for checking session status, without updating the session",
+              "type": "boolean",
+            },
+          },
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1818,6 +1950,200 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
                     "object",
                     "null",
                   ],
+                },
+              },
+            },
+            "description": "Success",
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "message",
+                  ],
+                  "type": "object",
+                },
+              },
+            },
+            "description": "Bad Request. Usually due to missing parameters, or invalid parameters.",
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "message",
+                  ],
+                  "type": "object",
+                },
+              },
+            },
+            "description": "Unauthorized. Due to missing or invalid authentication.",
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                    },
+                  },
+                  "type": "object",
+                },
+              },
+            },
+            "description": "Forbidden. You do not have permission to access this resource or to perform this action.",
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                    },
+                  },
+                  "type": "object",
+                },
+              },
+            },
+            "description": "Not Found. The requested resource was not found.",
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                    },
+                  },
+                  "type": "object",
+                },
+              },
+            },
+            "description": "Too Many Requests. You have exceeded the rate limit. Try again later.",
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                    },
+                  },
+                  "type": "object",
+                },
+              },
+            },
+            "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
+          },
+        },
+        "security": [
+          {
+            "bearerAuth": [],
+          },
+        ],
+        "tags": [
+          "Default",
+        ],
+      },
+    },
+    "/id-token/nonce": {
+      "post": {
+        "description": "Issue a single-use nonce to bind a provider ID token to one sign-in or account-linking request",
+        "operationId": undefined,
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "apple",
+                          "atlassian",
+                          "cloudflare",
+                          "cognito",
+                          "discord",
+                          "facebook",
+                          "figma",
+                          "github",
+                          "microsoft",
+                          "google",
+                          "huggingface",
+                          "slack",
+                          "spotify",
+                          "twitch",
+                          "twitter",
+                          "dropbox",
+                          "kick",
+                          "linear",
+                          "linkedin",
+                          "gitlab",
+                          "tiktok",
+                          "reddit",
+                          "roblox",
+                          "salesforce",
+                          "vk",
+                          "zoom",
+                          "notion",
+                          "kakao",
+                          "naver",
+                          "line",
+                          "paybin",
+                          "paypal",
+                          "polar",
+                          "railway",
+                          "vercel",
+                          "wechat",
+                        ],
+                        "type": "string",
+                      },
+                      {
+                        "type": "string",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "provider",
+                ],
+                "type": "object",
+              },
+            },
+          },
+          "required": true,
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "nonce": {
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "nonce",
+                  ],
+                  "type": "object",
                 },
               },
             },
@@ -2949,7 +3275,15 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
       "post": {
         "description": "Reset the password for a user",
         "operationId": "resetPassword",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "token",
+            "schema": {
+              "type": "string",
+            },
+          },
+        ],
         "requestBody": {
           "content": {
             "application/json": {

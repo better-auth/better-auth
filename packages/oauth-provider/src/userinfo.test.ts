@@ -1,20 +1,21 @@
+import { createAuthMiddleware } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
+	DPOP_SIGNING_ALGORITHMS,
 	deriveDpopAth,
-	deriveDpopJkt,
 	refreshAccessTokenRequest,
 } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { APIError } from "better-call";
-import type { JWK } from "jose";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { SignJWT } from "jose";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
+import { createDpopKey, createDpopProof } from "./test-utils/dpop";
 import type { OAuthClient } from "./types/oauth";
 
 type MakeRequired<T, K extends keyof T> = Omit<T, K> & Required<Pick<T, K>>;
@@ -133,40 +134,6 @@ describe("oauth userinfo", async () => {
 		return tokens;
 	}
 
-	async function createDpopKey() {
-		const { privateKey, publicKey } = await generateKeyPair("ES256", {
-			extractable: true,
-		});
-		const publicJwk = await exportJWK(publicKey);
-		const jkt = await deriveDpopJkt(publicJwk);
-		return { privateKey, publicJwk, jkt };
-	}
-
-	async function createDpopProof(params: {
-		privateKey: CryptoKey;
-		publicJwk: JWK;
-		method: string;
-		url: string;
-		jti: string;
-		accessToken?: string;
-	}) {
-		return new SignJWT({
-			jti: params.jti,
-			htm: params.method,
-			htu: params.url,
-			iat: Math.floor(Date.now() / 1000),
-			...(params.accessToken
-				? { ath: await deriveDpopAth(params.accessToken) }
-				: {}),
-		})
-			.setProtectedHeader({
-				typ: "dpop+jwt",
-				alg: "ES256",
-				jwk: params.publicJwk,
-			})
-			.sign(params.privateKey);
-	}
-
 	async function getTokens(
 		overrides?: Partial<Parameters<typeof createAuthUrl>[0]>,
 		resource?: string,
@@ -272,20 +239,53 @@ describe("oauth userinfo", async () => {
 		},
 	);
 
-	it("should fail without the openid scope", async () => {
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#UserInfoError
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3.1
+	 */
+	it("answers a token without the openid scope with insufficient_scope", async () => {
 		const tokens = await getTokens({
 			scopes: ["profile"],
 		});
 		expect(tokens.data?.access_token).toBeDefined();
+		let challenge: string | null = null;
 		const userinfo = await client.$fetch<Record<string, string>>(
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
+				},
+				onError(context) {
+					challenge = context.response.headers.get("WWW-Authenticate");
 				},
 			},
 		);
-		expect(userinfo.error?.status).toBe(400);
+		expect(userinfo.error?.status).toBe(403);
+		expect(userinfo.error).toMatchObject({ error: "insufficient_scope" });
+		expect(challenge).toBe(
+			'Bearer error="insufficient_scope", scope="openid", error_description="access token is missing required scope: openid"',
+		);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3.1
+	 */
+	it("answers a token sent without a scheme as a request without credentials", async () => {
+		const tokens = await getTokens();
+		let challenge: string | null = null;
+		const userinfo = await client.$fetch<Record<string, string>>(
+			"/oauth2/userinfo",
+			{
+				headers: { authorization: tokens.data?.access_token ?? "" },
+				onError(context) {
+					challenge = context.response.headers.get("WWW-Authenticate");
+				},
+			},
+		);
+		expect(userinfo.error?.status).toBe(401);
+		expect(challenge).toMatch(
+			/^Bearer scope="openid", DPoP scope="openid", algs=/,
+		);
 	});
 
 	it("rejects a revoked access token with invalid_token (401), not invalid_scope", async () => {
@@ -325,7 +325,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -444,7 +444,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -470,9 +470,7 @@ describe("oauth userinfo", async () => {
 			},
 		});
 		const callbackUrl = new URL(callbackRedirectUrl);
-		const tokenDpopProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const tokenDpopProof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: `${authServerBaseUrl}/api/auth/oauth2/token`,
 			jti: "token-proof",
@@ -528,9 +526,7 @@ describe("oauth userinfo", async () => {
 			)?.error_description,
 		).toBe("DPoP-bound access token requires the DPoP authorization scheme");
 
-		const userinfoDpopProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const userinfoDpopProof = await createDpopProof(dpopKey, {
 			method: "GET",
 			url: `${authServerBaseUrl}/api/auth/oauth2/userinfo`,
 			jti: "userinfo-proof",
@@ -576,9 +572,7 @@ describe("oauth userinfo", async () => {
 				resource: validResource,
 			},
 			{
-				DPoP: await createDpopProof({
-					privateKey: dpopKey.privateKey,
-					publicJwk: dpopKey.publicJwk,
+				DPoP: await createDpopProof(dpopKey, {
 					method: "POST",
 					url: `${authServerBaseUrl}/api/auth/oauth2/token`,
 					jti: "trailing-slash-token-proof",
@@ -590,9 +584,7 @@ describe("oauth userinfo", async () => {
 		const response = await customFetchImpl(userinfoUrl, {
 			headers: {
 				authorization: `DPoP ${accessToken}`,
-				DPoP: await createDpopProof({
-					privateKey: dpopKey.privateKey,
-					publicJwk: dpopKey.publicJwk,
+				DPoP: await createDpopProof(dpopKey, {
 					method: "GET",
 					url: userinfoUrl,
 					jti: "trailing-slash-userinfo-proof",
@@ -605,6 +597,308 @@ describe("oauth userinfo", async () => {
 		expect(await response.json()).toMatchObject({ sub: user.id });
 	});
 
+	/**
+	 * Every 401 carries a challenge (RFC 7235 §3.1). A DPoP-bound token, or a
+	 * request that used the DPoP scheme, is challenged with `DPoP` and the
+	 * accepted proof algorithms; everything else with `Bearer`.
+	 *
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3
+	 */
+	describe("WWW-Authenticate challenges", () => {
+		const userinfoUrl = `${authServerBaseUrl}/api/auth/oauth2/userinfo`;
+		const algs = DPOP_SIGNING_ALGORITHMS.join(" ");
+		const dpopChallenge = (error: string, description: string) =>
+			`DPoP error="${error}", error_description="${description}", algs="${algs}"`;
+
+		async function getDpopBoundToken() {
+			const dpopKey = await createDpopKey();
+			const { url: authUrl, codeVerifier } = await createAuthUrl({
+				additionalParams: { dpop_jkt: dpopKey.jkt },
+			});
+			let callbackRedirectUrl = "";
+			await client.$fetch(authUrl.toString(), {
+				onError(context) {
+					callbackRedirectUrl = context.response.headers.get("Location") || "";
+				},
+			});
+			const tokens = await validateAuthCode(
+				{
+					code: new URL(callbackRedirectUrl).searchParams.get("code")!,
+					codeVerifier,
+					resource: validResource,
+				},
+				{
+					DPoP: await createDpopProof(dpopKey, {
+						method: "POST",
+						url: `${authServerBaseUrl}/api/auth/oauth2/token`,
+						jti: crypto.randomUUID(),
+					}),
+				},
+			);
+			expect(tokens.data?.token_type).toBe("DPoP");
+			return { dpopKey, accessToken: tokens.data!.access_token! };
+		}
+
+		async function requestUserinfo(init: RequestInit) {
+			const response = await customFetchImpl(userinfoUrl, init);
+			return {
+				status: response.status,
+				challenge: response.headers.get("WWW-Authenticate"),
+				exposed: response.headers.get("Access-Control-Expose-Headers"),
+			};
+		}
+
+		it("offers both schemes without an error code when no token is sent", async () => {
+			const result = await requestUserinfo({});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				`Bearer scope="openid", DPoP scope="openid", algs="${algs}"`,
+			);
+			expect(result.exposed).toBe("WWW-Authenticate");
+		});
+
+		it("carries the no-token challenge on an auth.api error", async () => {
+			const error = await auth.api
+				.oauth2UserInfo({ headers: new Headers() })
+				.catch((error: APIError) => error);
+
+			expect((error as APIError).statusCode).toBe(401);
+			expect(
+				new Headers((error as APIError).headers).get("WWW-Authenticate"),
+			).toBe(`Bearer scope="openid", DPoP scope="openid", algs="${algs}"`);
+		});
+
+		it("keeps the Bearer challenge for an invalid token sent with the Bearer scheme", async () => {
+			const result = await requestUserinfo({
+				headers: { authorization: "Bearer this-is-not-a-valid-access-token" },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(INVALID_ACCESS_TOKEN_CHALLENGE);
+			expect(result.exposed).toBe("WWW-Authenticate");
+		});
+
+		it("challenges with DPoP for an invalid token sent with the DPoP scheme", async () => {
+			const result = await requestUserinfo({
+				headers: { authorization: "DPoP this-is-not-a-valid-access-token" },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge("invalid_token", "Invalid access token"),
+			);
+		});
+
+		it("challenges with DPoP when a DPoP-bound token is sent with the Bearer scheme", async () => {
+			const { accessToken } = await getDpopBoundToken();
+			const result = await requestUserinfo({
+				headers: { authorization: `Bearer ${accessToken}` },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_token",
+					"DPoP-bound access token requires the DPoP authorization scheme",
+				),
+			);
+			expect(result.exposed).toBe("WWW-Authenticate");
+		});
+
+		it("challenges with DPoP when a DPoP-bound token is sent in the form body", async () => {
+			const { accessToken } = await getDpopBoundToken();
+			const result = await requestUserinfo({
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ access_token: accessToken }),
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_token",
+					"DPoP-bound access token requires the DPoP authorization scheme",
+				),
+			);
+		});
+
+		it("challenges with DPoP when the DPoP scheme carries a token that is not DPoP-bound", async () => {
+			const tokens = await getTokens();
+			const result = await requestUserinfo({
+				headers: { authorization: `DPoP ${tokens.data!.access_token!}` },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_token",
+					"DPoP authorization requires a DPoP-bound access token",
+				),
+			);
+		});
+
+		it("challenges with invalid_dpop_proof when the proof is missing", async () => {
+			const { accessToken } = await getDpopBoundToken();
+			const result = await requestUserinfo({
+				headers: { authorization: `DPoP ${accessToken}` },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge("invalid_dpop_proof", "DPoP proof header is required"),
+			);
+			expect(result.exposed).toBe("WWW-Authenticate");
+		});
+
+		it("challenges with invalid_dpop_proof when the proof is not a JWT", async () => {
+			const { accessToken } = await getDpopBoundToken();
+			const result = await requestUserinfo({
+				headers: { authorization: `DPoP ${accessToken}`, DPoP: "not-a-jwt" },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge("invalid_dpop_proof", "DPoP proof must be a compact JWT"),
+			);
+		});
+
+		it("challenges with invalid_dpop_proof when the proof htu does not match", async () => {
+			const { dpopKey, accessToken } = await getDpopBoundToken();
+			const result = await requestUserinfo({
+				headers: {
+					authorization: `DPoP ${accessToken}`,
+					DPoP: await createDpopProof(dpopKey, {
+						method: "GET",
+						url: `${authServerBaseUrl}/api/auth/oauth2/introspect`,
+						jti: crypto.randomUUID(),
+						accessToken,
+					}),
+				},
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_dpop_proof",
+					"DPoP proof htu does not match the request URL",
+				),
+			);
+		});
+
+		it("challenges with invalid_dpop_proof when the proof htm does not match", async () => {
+			const { dpopKey, accessToken } = await getDpopBoundToken();
+			const result = await requestUserinfo({
+				headers: {
+					authorization: `DPoP ${accessToken}`,
+					DPoP: await createDpopProof(dpopKey, {
+						method: "POST",
+						url: userinfoUrl,
+						jti: crypto.randomUUID(),
+						accessToken,
+					}),
+				},
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_dpop_proof",
+					"DPoP proof htm does not match the request method",
+				),
+			);
+		});
+
+		it("challenges with invalid_dpop_proof when the proof is signed by another key", async () => {
+			const { accessToken } = await getDpopBoundToken();
+			const otherKey = await createDpopKey();
+			const result = await requestUserinfo({
+				headers: {
+					authorization: `DPoP ${accessToken}`,
+					DPoP: await createDpopProof(otherKey, {
+						method: "GET",
+						url: userinfoUrl,
+						jti: crypto.randomUUID(),
+						accessToken,
+					}),
+				},
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_dpop_proof",
+					"DPoP proof key does not match the bound token",
+				),
+			);
+		});
+
+		it("carries a DPoP challenge on an auth.api error for a DPoP-bound token", async () => {
+			const { accessToken } = await getDpopBoundToken();
+			const error = await auth.api
+				.oauth2UserInfo({
+					headers: new Headers({ authorization: `DPoP ${accessToken}` }),
+				})
+				.catch((error: APIError) => error);
+
+			expect((error as APIError).statusCode).toBe(401);
+			expect(
+				new Headers((error as APIError).headers).get("WWW-Authenticate"),
+			).toBe(
+				dpopChallenge(
+					"invalid_token",
+					"DPoP-bound access token requires an HTTP request context",
+				),
+			);
+		});
+
+		it("sends no challenge on a successful Bearer request", async () => {
+			const tokens = await getTokens();
+			const result = await requestUserinfo({
+				headers: { authorization: `Bearer ${tokens.data!.access_token!}` },
+			});
+
+			expect(result.status).toBe(200);
+			expect(result.challenge).toBeNull();
+		});
+
+		/**
+		 * The message `DPoP proof typ must be "dpop+jwt"` contains quotes, which
+		 * RFC 6750 §3 does not allow in `error_description`. The challenge carries
+		 * them as single quotes instead of failing the request with 500.
+		 *
+		 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3
+		 */
+		it("challenges with invalid_dpop_proof when the proof message contains quotes", async () => {
+			const { dpopKey, accessToken } = await getDpopBoundToken();
+			const proof = await new SignJWT({
+				jti: crypto.randomUUID(),
+				htm: "GET",
+				htu: userinfoUrl,
+				iat: Math.floor(Date.now() / 1000),
+				ath: await deriveDpopAth(accessToken),
+			})
+				.setProtectedHeader({
+					typ: "JWT",
+					alg: "ES256",
+					jwk: dpopKey.publicJwk,
+				})
+				.sign(dpopKey.privateKey);
+			const result = await requestUserinfo({
+				headers: { authorization: `DPoP ${accessToken}`, DPoP: proof },
+			});
+
+			expect(result.status).toBe(401);
+			expect(result.challenge).toBe(
+				dpopChallenge(
+					"invalid_dpop_proof",
+					"DPoP proof typ must be 'dpop+jwt'",
+				),
+			);
+		});
+	});
+
 	it("should pass provide scoped user information - sub only", async () => {
 		const tokens = await getTokens({
 			scopes: ["openid"],
@@ -614,7 +908,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -646,7 +940,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: accessToken ?? "",
+					authorization: `Bearer ${accessToken ?? ""}`,
 				},
 			},
 		);
@@ -705,7 +999,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: refreshedTokens.data?.access_token ?? "",
+					authorization: `Bearer ${refreshedTokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -737,7 +1031,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -759,7 +1053,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -773,6 +1067,47 @@ describe("oauth userinfo", async () => {
 		expect(userinfo.data?.email_verified).toBeUndefined();
 	});
 
+	/**
+	 * The default schema makes `user.name` NOT NULL, so a missing name only
+	 * reaches the provider from a store that allows it. The lookup is stubbed to
+	 * return that row.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/11193
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-2.1
+	 */
+	it("omits the name claims instead of failing when the user has no name", async () => {
+		const ctx = await auth.$context;
+		const tokens = await getTokens({
+			scopes: ["openid", "profile"],
+		});
+		expect(tokens.data?.access_token).toBeDefined();
+
+		const findUserById = ctx.internalAdapter.findUserById;
+		const spy = vi
+			.spyOn(ctx.internalAdapter, "findUserById")
+			.mockImplementation(async (userId) => {
+				const found = await findUserById(userId);
+				return found && { ...found, name: null as unknown as string };
+			});
+		try {
+			const userinfo = await client.$fetch<Record<string, string>>(
+				"/oauth2/userinfo",
+				{
+					headers: {
+						authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
+					},
+				},
+			);
+			expect(userinfo.error).toBeNull();
+			expect(userinfo.data?.sub).toBe(user.id);
+			expect(userinfo.data).not.toHaveProperty("name");
+			expect(userinfo.data).not.toHaveProperty("given_name");
+			expect(userinfo.data).not.toHaveProperty("family_name");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("should pass provide scoped user information - email only", async () => {
 		const tokens = await getTokens({
 			scopes: ["openid", "email"],
@@ -782,7 +1117,7 @@ describe("oauth userinfo", async () => {
 			"/oauth2/userinfo",
 			{
 				headers: {
-					authorization: tokens.data?.access_token ?? "",
+					authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
 				},
 			},
 		);
@@ -794,6 +1129,58 @@ describe("oauth userinfo", async () => {
 		expect(userinfo.data?.name).toBeUndefined();
 		expect(userinfo.data?.given_name).toBeUndefined();
 		expect(userinfo.data?.family_name).toBeUndefined();
+	});
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
+	 */
+	describe("empty profile values", () => {
+		async function userInfoFor(profile: { name: string; image: string }) {
+			const ctx = await auth.$context;
+			const original = { name: user.name, image: user.image ?? null };
+			await ctx.internalAdapter.updateUser(user.id, profile);
+			try {
+				const tokens = await getTokens({ scopes: ["openid", "profile"] });
+				const response = await client.$fetch<Record<string, unknown>>(
+					"/oauth2/userinfo",
+					{
+						headers: {
+							authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
+						},
+					},
+				);
+				return response.data ?? {};
+			} finally {
+				await ctx.internalAdapter.updateUser(user.id, original);
+			}
+		}
+
+		it("omits an empty name and picture", async () => {
+			const claims = await userInfoFor({ name: "", image: "" });
+			expect(claims.sub).toBe(user.id);
+			expect(claims).not.toHaveProperty("name");
+			expect(claims).not.toHaveProperty("picture");
+			expect(claims).not.toHaveProperty("given_name");
+			expect(claims).not.toHaveProperty("family_name");
+		});
+
+		it("returns a non-empty name and picture", async () => {
+			const claims = await userInfoFor({
+				name: "Ada Lovelace",
+				image: "https://example.com/ada.png",
+			});
+			expect(claims).toMatchObject({
+				name: "Ada Lovelace",
+				picture: "https://example.com/ada.png",
+				given_name: "Ada",
+				family_name: "Lovelace",
+			});
+		});
+
+		it("leaves a whitespace-only name and picture unchanged", async () => {
+			const claims = await userInfoFor({ name: " ", image: " " });
+			expect(claims).toMatchObject({ name: " ", picture: " " });
+		});
 	});
 });
 
@@ -845,8 +1232,38 @@ describe("oauth userinfo - unresolved baseURL", async () => {
 				}),
 			}),
 		).rejects.toMatchObject({
-			statusCode: 400,
-			body: { error: "invalid_scope" },
+			statusCode: 403,
+			body: { error: "insufficient_scope" },
 		});
+	});
+});
+
+describe("oauth userinfo - exposed headers from hooks", async () => {
+	const { customFetchImpl } = await getTestInstance({
+		baseURL: "http://localhost:3000",
+		hooks: {
+			before: createAuthMiddleware(async (ctx) => {
+				ctx.setHeader("Access-Control-Expose-Headers", "X-Request-Id");
+			}),
+		},
+		plugins: [
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				disableJwtPlugin: true,
+			}),
+		],
+	});
+
+	it("keeps names a before hook exposed when a 401 exposes its challenge", async () => {
+		const response = await customFetchImpl(
+			"http://localhost:3000/api/auth/oauth2/userinfo",
+			{ headers: { authorization: "Bearer this-is-not-a-valid-access-token" } },
+		);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("Access-Control-Expose-Headers")).toBe(
+			"X-Request-Id, WWW-Authenticate",
+		);
 	});
 });

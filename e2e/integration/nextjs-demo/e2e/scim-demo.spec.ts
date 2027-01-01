@@ -1,32 +1,68 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SQLOutputValue } from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
-import type { DemoProcess } from "./demo-runtime";
+import type { DemoRuntime } from "./demo-runtime";
 import {
+	CONNECTION_RESET_RETRIES,
+	createDemoRuntime,
 	createOrganization,
 	getAvailablePort,
-	migrateDemoDatabase,
-	startNextDevServer,
-	stopProcess,
 } from "./demo-runtime";
 
 const USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User";
 const GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 
-interface NextDemoRuntime extends DemoProcess {
+// `next dev` compiles each route on its first request, which can outlast the
+// 5 s `expect` windows in employee sign-in, so startup requests these first.
+const EMPLOYEE_SIGN_IN_ROUTES = [
+	"/api/scim-demo/idp/.well-known/openid-configuration",
+	"/api/scim-demo/idp/authorize",
+	"/scim-demo/idp/authorize",
+	"/api/scim-demo/idp/token",
+	"/api/scim-demo/idp/jwks",
+];
+
+interface NextDemoRuntime {
 	baseURL: string;
 	databasePath: string;
-	temporaryDirectory: string;
 }
 
-async function startNextDemoRuntime(): Promise<NextDemoRuntime> {
-	const temporaryDirectory = await mkdtemp(
-		join(tmpdir(), "better-auth-scim-managed-demo-"),
+async function compileRoutes(demo: DemoRuntime, baseURL: string) {
+	const deadline = Date.now() + 60_000;
+	await Promise.all(
+		EMPLOYEE_SIGN_IN_ROUTES.map(async (path) => {
+			let status: number;
+			let body: string;
+			try {
+				const response = await fetch(`${baseURL}${path}`, {
+					signal: AbortSignal.timeout(Math.max(deadline - Date.now(), 0)),
+				});
+				status = response.status;
+				// Pages stream, so the render finishes only with the body.
+				body = await response.text();
+			} catch (error) {
+				throw new Error(
+					`Next.js demo did not compile ${path}:\n${demo.output()}`,
+					{ cause: error },
+				);
+			}
+			// `next dev` answers a failed compile with a 500 error page.
+			if (status >= 500) {
+				throw new Error(
+					`Next.js demo failed to compile ${path} (HTTP ${status}):\n${body}\n${demo.output()}`,
+				);
+			}
+		}),
 	);
+}
+
+async function startNextDemoRuntime(
+	demo: DemoRuntime,
+): Promise<NextDemoRuntime> {
+	const temporaryDirectory = await demo.temporaryDirectory();
 	const port = await getAvailablePort();
 	const baseURL = `http://127.0.0.1:${port}`;
 	const databasePath = join(temporaryDirectory, "demo.sqlite");
@@ -44,14 +80,10 @@ async function startNextDemoRuntime(): Promise<NextDemoRuntime> {
 			"e2e-scim-demo-oidc-client-secret-at-least-thirty-two-characters",
 		SCIM_DEMO_OIDC_SIGNING_PRIVATE_KEY: undefined,
 	};
-	try {
-		await migrateDemoDatabase(environment);
-		const demo = await startNextDevServer(port, environment);
-		return { ...demo, baseURL, databasePath, temporaryDirectory };
-	} catch (error) {
-		await rm(temporaryDirectory, { recursive: true, force: true });
-		throw error;
-	}
+	await demo.migrate(environment);
+	await demo.startNextDev(port, environment);
+	await compileRoutes(demo, baseURL);
+	return { baseURL, databasePath };
 }
 
 async function signUp(
@@ -66,6 +98,7 @@ async function signUp(
 				...input,
 				password: "correct-horse-battery-staple",
 			},
+			maxRetries: CONNECTION_RESET_RETRIES,
 		},
 	);
 	expect(response.ok(), await response.text()).toBe(true);
@@ -115,6 +148,7 @@ async function scimRequest(
 			authorization: `Bearer ${token}`,
 			"content-type": "application/scim+json",
 		},
+		maxRetries: CONNECTION_RESET_RETRIES,
 		...(input.data === undefined ? {} : { data: input.data }),
 	});
 }
@@ -213,18 +247,23 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 	test.describe.configure({ mode: "serial" });
 	test.setTimeout(120_000);
 
+	const demo = createDemoRuntime("better-auth-scim-managed-demo-");
 	let runtime: NextDemoRuntime;
 
 	test.beforeAll(async () => {
-		runtime = await startNextDemoRuntime();
+		// Hooks run on the project timeout, so let the startup deadline fire first.
+		test.setTimeout(120_000);
+		runtime = await startNextDemoRuntime(demo);
 	});
 
-	test.afterAll(async () => {
-		await stopProcess(runtime?.process);
-		if (runtime) {
-			await rm(runtime.temporaryDirectory, {
-				recursive: true,
-				force: true,
+	// Runs even when `beforeAll` times out, unlike `afterEach`.
+	test.afterAll(async ({}, testInfo) => {
+		try {
+			await demo.stop();
+		} finally {
+			await testInfo.attach("next-dev.log", {
+				body: demo.output(),
+				contentType: "text/plain",
 			});
 		}
 	});
@@ -261,7 +300,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 		const createResponse = await createResponsePromise;
 		expect(
 			createResponse.status(),
-			`${await createResponse.text()}\n${runtime.readOutput()}`,
+			`${await createResponse.text()}\n${demo.output()}`,
 		).toBe(201);
 		const original = await readIssuedCredential(createResponse);
 		expect(original.token).toMatch(
@@ -283,6 +322,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 		try {
 			const unauthenticated = await anonymousContext.request.get(
 				managementURL(runtime.baseURL, organizationId),
+				{ maxRetries: CONNECTION_RESET_RETRIES },
 			);
 			expect(unauthenticated.status()).toBe(401);
 		} finally {
@@ -293,6 +333,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 			{
 				headers: { origin: "https://attacker.invalid" },
 				data: { organizationId },
+				maxRetries: CONNECTION_RESET_RETRIES,
 			},
 		);
 		expect(crossOriginMutation.status()).toBe(403);
@@ -512,6 +553,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 				{
 					headers: { origin: runtime.baseURL },
 					data: { organizationId: tenantBOrganizationId },
+					maxRetries: CONNECTION_RESET_RETRIES,
 				},
 			);
 			expect(tenantBCreate.status()).toBe(201);
@@ -528,6 +570,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 				(
 					await page.request.get(
 						managementURL(runtime.baseURL, tenantBOrganizationId),
+						{ maxRetries: CONNECTION_RESET_RETRIES },
 					)
 				).status(),
 			).toBe(403);
@@ -575,6 +618,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 		).toBe(true);
 		const finalManagementResponse = await page.request.get(
 			managementURL(runtime.baseURL, organizationId),
+			{ maxRetries: CONNECTION_RESET_RETRIES },
 		);
 		expect(finalManagementResponse.status()).toBe(200);
 		const finalManagementBody: unknown = await finalManagementResponse.json();
@@ -720,7 +764,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 		const database = new DatabaseSync(runtime.databasePath, {
 			readOnly: true,
 		});
-		let maya: Record<string, unknown> = {};
+		let maya: Record<string, SQLOutputValue> = {};
 		try {
 			const users = database
 				.prepare(
@@ -782,6 +826,7 @@ test.describe("Next.js managed SCIM catalog demo", () => {
 					organizationId,
 					scimUserId: maya.id,
 				},
+				maxRetries: CONNECTION_RESET_RETRIES,
 			},
 		);
 		expect(

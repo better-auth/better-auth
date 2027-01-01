@@ -44,6 +44,33 @@ describe("createMcpProtectedRequestHandler", () => {
 		);
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3.1
+	 */
+	it("answers an unsupported authorization scheme with a Bearer challenge and no error code", async () => {
+		const actual =
+			await vi.importActual<typeof import("better-auth/oauth2")>(
+				"better-auth/oauth2",
+			);
+		verifyAccessTokenRequest.mockImplementation(
+			actual.verifyAccessTokenRequest,
+		);
+
+		const response = await createMcpProtectedRequestHandler(
+			protectedRequestOptions,
+			async () => new Response("unreachable"),
+		)(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "Basic dXNlcjpwYXNz" },
+			}),
+		);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toBe(
+			'Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", DPoP resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", algs="EdDSA ES256 ES512 PS256 RS256"',
+		);
+	});
+
 	it("forwards flat JWT verification and challenge options", async () => {
 		verifyAccessTokenRequest.mockRejectedValue(
 			new APIError("UNAUTHORIZED", {
@@ -73,6 +100,52 @@ describe("createMcpProtectedRequestHandler", () => {
 		);
 		expect(response.headers.get("WWW-Authenticate")).toContain(
 			'scope="mcp:read"',
+		);
+	});
+
+	/**
+	 * @see https://fetch.spec.whatwg.org/#cors-safelisted-response-header-name
+	 */
+	it("exposes WWW-Authenticate on a challenge", async () => {
+		verifyAccessTokenRequest.mockRejectedValue(
+			new APIError("UNAUTHORIZED", { message: "missing bearer token" }),
+		);
+
+		const response = await createMcpProtectedRequestHandler(
+			protectedRequestOptions,
+			async () => new Response("unreachable"),
+		)(request());
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toMatch(/^Bearer /);
+		expect(response.headers.get("Access-Control-Expose-Headers")).toBe(
+			"WWW-Authenticate",
+		);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.2
+	 */
+	it("answers a failed DPoP request with a DPoP challenge", async () => {
+		verifyAccessTokenRequest.mockRejectedValue(
+			new APIError("UNAUTHORIZED", {
+				error: "invalid_token",
+				message: "token expired",
+			}),
+		);
+
+		const response = await createMcpProtectedRequestHandler(
+			{ ...protectedRequestOptions, dpop: { signingAlgorithms: ["ES256"] } },
+			async () => new Response("unreachable"),
+		)(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "DPoP access-token" },
+			}),
+		);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toBe(
+			'DPoP error="invalid_token", error_description="token expired", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", algs="ES256"',
 		);
 	});
 
@@ -145,6 +218,29 @@ describe("createMcpProtectedRequestHandler", () => {
 		);
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
+	 */
+	it("answers a handler insufficient-scope error on a DPoP request with a DPoP challenge", async () => {
+		verifyAccessTokenRequest.mockResolvedValue({ sub: "user-5" });
+
+		const response = await createMcpProtectedRequestHandler(
+			{ ...protectedRequestOptions, dpop: { signingAlgorithms: ["ES256"] } },
+			async () => {
+				throw createInsufficientScopeError(["mcp:admin"]);
+			},
+		)(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "DPoP access-token" },
+			}),
+		);
+
+		expect(response.status).toBe(403);
+		expect(response.headers.get("WWW-Authenticate")).toBe(
+			'DPoP error="insufficient_scope", scope="mcp:admin", error_description="access token is missing required scope: mcp:admin", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", algs="ES256"',
+		);
+	});
+
 	it("propagates an unbranded structural insufficient-scope error unchanged", async () => {
 		verifyAccessTokenRequest.mockResolvedValue({ sub: "user-6" });
 		const spoofed = new APIError("FORBIDDEN", {
@@ -177,9 +273,13 @@ describe("createMcpProtectedRequestHandler", () => {
 		).toThrow("MCP resource");
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11337
+	 */
 	it.each([
 		"https://api.example.com/mcp",
 		"http://localhost:3000/mcp",
+		"http://my-branch.api.localhost/mcp",
 		"http://127.0.0.1:3000/mcp",
 		"http://127.42.0.1/mcp",
 		"http://[::1]:3000/mcp",

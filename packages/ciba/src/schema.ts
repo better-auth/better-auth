@@ -1,4 +1,5 @@
 import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
+import type { OAuthActorClaim } from "@better-auth/oauth-provider";
 
 /**
  * A backchannel authentication request.
@@ -47,9 +48,31 @@ export const schema = {
 				type: "string",
 				required: false,
 			},
+			/** ACR values the client requested with `acr_values`, in order. */
+			acrValues: {
+				type: "string[]",
+				required: false,
+			},
+			/**
+			 * RFC 9396 authorization details the client requested, narrowed to the
+			 * granted ones on approval. A JSON array, stored as text: a `json`
+			 * field is not portable for a top-level array.
+			 */
+			authorizationDetails: {
+				type: "string",
+				required: false,
+			},
 			/** RFC 8707 resource indicators the issued token is bound to. */
 			resources: {
 				type: "string[]",
+				required: false,
+			},
+			/**
+			 * RFC 8693 `act` claim `resolveActor` returned for the request, issued in
+			 * the access token so it names the user as `sub` and the actor as `act`.
+			 */
+			actor: {
+				type: "json",
 				required: false,
 			},
 			/** One of `pending`, `approved`, `denied`. */
@@ -84,6 +107,15 @@ export const schema = {
 			/** Consent reference the approval recorded, such as an organization. */
 			referenceId: {
 				type: "string",
+				required: false,
+			},
+			/**
+			 * Set when the user approved on the consent page, which stored a
+			 * consent. Redeeming the request then needs that consent to still cover
+			 * it. `completeCibaRequest` stores no consent and leaves this unset.
+			 */
+			approvedViaConsent: {
+				type: "boolean",
 				required: false,
 			},
 			/**
@@ -129,12 +161,17 @@ export interface CibaRequest {
 	userId: string;
 	scope: string;
 	bindingMessage?: string | null;
+	acrValues?: string[] | null;
+	/** A JSON array of {@link OAuthAuthorizationDetail}. */
+	authorizationDetails?: string | null;
 	resources?: string[] | null;
+	actor?: OAuthActorClaim | null;
 	status: "pending" | "approved" | "denied";
 	clientNotificationEndpoint?: string | null;
 	encryptedClientNotificationToken?: string | null;
 	encryptedAuthReqId?: string | null;
 	referenceId?: string | null;
+	approvedViaConsent?: boolean | null;
 	authTime?: Date | null;
 	acr?: string | null;
 	amr?: string[] | null;

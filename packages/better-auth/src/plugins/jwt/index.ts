@@ -9,7 +9,7 @@ import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import { createCookieCacheSigner } from "./cookie-cache";
 import { schema } from "./schema";
 import { getJwtToken, signJWT } from "./sign";
@@ -227,17 +227,10 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 						return key.expiresAt.getTime() + gracePeriod > now;
 					});
 
-					const keyPairConfig = options?.jwks?.keyPairConfig;
-					const defaultCrv = keyPairConfig
-						? "crv" in keyPairConfig
-							? (keyPairConfig as { crv: string }).crv
-							: undefined
-						: undefined;
 					return ctx.json({
 						keys: keys.map((keySet) => {
 							return {
-								alg: keySet.alg ?? getDefaultKeyAlg(options),
-								crv: keySet.crv ?? defaultCrv,
+								alg: getKeyAlg(keySet, options),
 								...JSON.parse(keySet.publicKey),
 								kid: keySet.id,
 							};

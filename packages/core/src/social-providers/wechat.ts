@@ -1,7 +1,10 @@
 import { betterFetch } from "@better-fetch/fetch";
 import type { OAuth2Tokens, OAuthProvider, ProviderOptions } from "../oauth2";
 import { RESERVED_AUTHORIZATION_PARAMS_SET } from "../oauth2";
+import { withQueryParams } from "../oauth2/create-authorization-url";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { createPlaceholderEmail } from "../utils/email";
+import { appendQueryParams } from "../utils/url";
 
 /**
  * WeChat user profile information
@@ -54,6 +57,11 @@ export interface WeChatOptions extends ProviderOptions<WeChatProfile> {
 	 * @default "cn" if left undefined
 	 */
 	lang?: "cn" | "en";
+	/**
+	 * Custom refresh token endpoint URL.
+	 * WeChat uses a separate refresh endpoint from the authorization code exchange.
+	 */
+	refreshTokenEndpoint?: string;
 }
 
 export const wechat = (options: WeChatOptions) => {
@@ -68,20 +76,27 @@ export const wechat = (options: WeChatOptions) => {
 
 			// WeChat uses non-standard OAuth2 parameters (appid instead of client_id)
 			// and requires a fragment (#wechat_redirect), so we construct the URL manually.
-			const url = new URL("https://open.weixin.qq.com/connect/qrconnect");
-			url.searchParams.set("scope", _scopes.join(","));
-			url.searchParams.set("response_type", "code");
-			url.searchParams.set("appid", options.clientId);
-			url.searchParams.set("redirect_uri", options.redirectURI || redirectURI);
-			url.searchParams.set("state", state);
-			url.searchParams.set("lang", options.lang || "cn");
+			const params = new URLSearchParams();
+			params.set("scope", _scopes.join(","));
+			params.set("response_type", "code");
+			params.set("appid", options.clientId);
+			params.set("redirect_uri", options.redirectURI || redirectURI);
+			params.set("state", state);
+			params.set("lang", options.lang || "cn");
 			if (additionalParams) {
 				for (const [key, value] of Object.entries(additionalParams)) {
 					if (RESERVED_AUTHORIZATION_PARAMS_SET.has(key)) continue;
 					if (key === "appid") continue;
-					url.searchParams.set(key, value);
+					params.set(key, value);
 				}
 			}
+			const url = new URL(
+				withQueryParams(
+					options.authorizationEndpoint ??
+						"https://open.weixin.qq.com/connect/qrconnect",
+					params,
+				),
+			);
 			url.hash = "wechat_redirect";
 
 			return url;
@@ -91,14 +106,7 @@ export const wechat = (options: WeChatOptions) => {
 		// client_id/client_secret, GET instead of POST), so shared helpers
 		// like validateAuthorizationCode/getOAuth2Tokens cannot be used directly.
 		validateAuthorizationCode: async ({ code }) => {
-			const params = new URLSearchParams({
-				appid: options.clientId,
-				secret: options.clientSecret,
-				code: code,
-				grant_type: "authorization_code",
-			});
-
-			const { data: tokenData, error } = await betterFetch<{
+			const { data: tokenData, error } = await fetchRefusingRedirects<{
 				access_token: string;
 				expires_in: number;
 				refresh_token: string;
@@ -108,10 +116,16 @@ export const wechat = (options: WeChatOptions) => {
 				errcode?: number;
 				errmsg?: string;
 			}>(
-				"https://api.weixin.qq.com/sns/oauth2/access_token?" +
-					params.toString(),
+				options.tokenEndpoint ??
+					"https://api.weixin.qq.com/sns/oauth2/access_token",
 				{
 					method: "GET",
+					query: {
+						appid: options.clientId,
+						secret: options.clientSecret,
+						code: code,
+						grant_type: "authorization_code",
+					},
 				},
 			);
 
@@ -139,13 +153,7 @@ export const wechat = (options: WeChatOptions) => {
 		refreshAccessToken: options.refreshAccessToken
 			? options.refreshAccessToken
 			: async (refreshToken) => {
-					const params = new URLSearchParams({
-						appid: options.clientId,
-						grant_type: "refresh_token",
-						refresh_token: refreshToken,
-					});
-
-					const { data: tokenData, error } = await betterFetch<{
+					const { data: tokenData, error } = await fetchRefusingRedirects<{
 						access_token: string;
 						expires_in: number;
 						refresh_token: string;
@@ -154,10 +162,15 @@ export const wechat = (options: WeChatOptions) => {
 						errcode?: number;
 						errmsg?: string;
 					}>(
-						"https://api.weixin.qq.com/sns/oauth2/refresh_token?" +
-							params.toString(),
+						options.refreshTokenEndpoint ??
+							"https://api.weixin.qq.com/sns/oauth2/refresh_token",
 						{
 							method: "GET",
+							query: {
+								appid: options.clientId,
+								grant_type: "refresh_token",
+								refresh_token: refreshToken,
+							},
 						},
 					);
 
@@ -197,9 +210,15 @@ export const wechat = (options: WeChatOptions) => {
 
 			const { data: profile, error } = await betterFetch<
 				WeChatProfile & { errcode?: number; errmsg?: string }
-			>("https://api.weixin.qq.com/sns/userinfo?" + params.toString(), {
-				method: "GET",
-			});
+			>(
+				appendQueryParams(
+					options.userInfoEndpoint ?? "https://api.weixin.qq.com/sns/userinfo",
+					params,
+				),
+				{
+					method: "GET",
+				},
+			);
 
 			if (error || !profile || profile.errcode) {
 				return null;

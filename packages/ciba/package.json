@@ -1,6 +1,6 @@
 {
   "name": "@better-auth/ciba",
-  "version": "1.8.0-beta.3",
+  "version": "1.8.0-beta.13",
   "description": "Client-Initiated Backchannel Authentication (CIBA) plugin for Better Auth",
   "type": "module",
   "license": "MIT",
@@ -70,6 +70,6 @@
     "@better-auth/core": "workspace:^",
     "@better-auth/oauth-provider": "workspace:^",
     "better-auth": "workspace:^",
-    "better-call": "catalog:"
+    "better-call": "catalog:peer"
   }
 }

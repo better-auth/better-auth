@@ -6,13 +6,22 @@ import type {
 } from "@better-auth/core";
 import { runWithEndpointContext } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
+import { createPrivateKeyJwtClientAssertionGetter } from "@better-auth/core/oauth2";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { betterFetch } from "@better-fetch/fetch";
-import { generateKeyPair, SignJWT } from "jose";
+import type { JWK } from "jose";
+import {
+	decodeJwt,
+	decodeProtectedHeader,
+	exportJWK,
+	generateKeyPair,
+	SignJWT,
+} from "jose";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import type {
 	MutableResponse,
+	MutableToken,
 	TokenRequestIncomingMessage,
 } from "oauth2-mock-server";
 import { OAuth2Server } from "oauth2-mock-server";
@@ -24,6 +33,7 @@ import {
 	describe,
 	expect,
 	it,
+	onTestFinished,
 	vi,
 } from "vitest";
 import { createAuthClient } from "../../client";
@@ -36,11 +46,13 @@ import type { Account } from "../../types";
 import { oauthPopup } from "../oauth-popup";
 import { genericOAuth } from ".";
 import { auth0 } from "./providers/auth0";
+import { hubspot } from "./providers/hubspot";
 import { keycloak } from "./providers/keycloak";
 import { microsoftEntraId } from "./providers/microsoft-entra-id";
 import { okta } from "./providers/okta";
 import { slack } from "./providers/slack";
 import { yandex } from "./providers/yandex";
+import type { GenericOAuthConfig } from "./types";
 
 describe("oauth2", async () => {
 	const providerId = "test";
@@ -133,6 +145,37 @@ describe("oauth2", async () => {
 		};
 		userInfoResponse.statusCode = 200;
 	});
+
+	/**
+	 * Issues the next ID token for `sub`, so it names the same subject as the
+	 * UserInfo response.
+	 *
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
+	 */
+	function issueIdTokenFor(sub: unknown) {
+		const alignIdToken = (token: MutableToken) => {
+			// Only the ID token carries an audience.
+			if (!token.payload.aud) return;
+			token.payload.sub = String(sub);
+			server.service.off("beforeTokenSigning", alignIdToken);
+		};
+		server.service.on("beforeTokenSigning", alignIdToken);
+		onTestFinished(() => {
+			server.service.off("beforeTokenSigning", alignIdToken);
+		});
+	}
+
+	/**
+	 * Answers the next UserInfo request with `claims` and issues the next ID
+	 * token for the same subject.
+	 */
+	function mockUserInfo(claims: Record<string, unknown>) {
+		issueIdTokenFor(claims.sub);
+		server.service.once("beforeUserinfo", (userInfoResponse) => {
+			userInfoResponse.body = claims;
+			userInfoResponse.statusCode = 200;
+		});
+	}
 
 	async function simulateOAuthFlow(
 		authUrl: string,
@@ -244,6 +287,7 @@ describe("oauth2", async () => {
 	});
 
 	it("should complete full sign-in flow and return correct session data", async () => {
+		issueIdTokenFor("oauth2");
 		const headers = new Headers();
 		const signInRes = await authClient.signIn.social({
 			provider: "test",
@@ -283,15 +327,12 @@ describe("oauth2", async () => {
 	});
 
 	it("should redirect to the provider and handle the response for a new user", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "oauth2-2@test.com",
-				name: "OAuth2 Test 2",
-				sub: "oauth2-2",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "oauth2-2@test.com",
+			name: "OAuth2 Test 2",
+			sub: "oauth2-2",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const headers = new Headers();
@@ -370,14 +411,11 @@ describe("oauth2", async () => {
 			fetchOptions: { customFetchImpl: localFetch },
 		});
 
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "encode-callback@test.com",
-				name: "Encode Callback",
-				sub: "encode-callback",
-				email_verified: false,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "encode-callback@test.com",
+			name: "Encode Callback",
+			sub: "encode-callback",
+			email_verified: false,
 		});
 
 		const callbackURL = "http://localhost:3000/welcome?ref=oauth&plan=pro";
@@ -440,15 +478,12 @@ describe("oauth2", async () => {
 		});
 
 		const newUserEmail = "first-time-generic-oauth@test.com";
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: newUserEmail,
-				name: "First Time SSO",
-				sub: "first-time-sso",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: newUserEmail,
+			name: "First Time SSO",
+			sub: "first-time-sso",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const headers = new Headers();
@@ -538,14 +573,11 @@ describe("oauth2", async () => {
 		expect(firstContext.options.database).toBeUndefined();
 
 		async function completeSignIn(providerId: string, accountId: string) {
-			server.service.once("beforeUserinfo", (userInfoResponse) => {
-				userInfoResponse.body = {
-					email: sharedEmail,
-					name: "Implicit Link User",
-					sub: accountId,
-					email_verified: true,
-				};
-				userInfoResponse.statusCode = 200;
+			mockUserInfo({
+				email: sharedEmail,
+				name: "Implicit Link User",
+				sub: accountId,
+				email_verified: true,
 			});
 
 			const stateHeaders = new Headers();
@@ -632,14 +664,11 @@ describe("oauth2", async () => {
 			}
 		};
 		server.service.on("beforeResponse", omitExpiresIn);
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "exp-fallback@test.com",
-				name: "Expires In Fallback",
-				sub: "exp-fallback",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "exp-fallback@test.com",
+			name: "Expires In Fallback",
+			sub: "exp-fallback",
+			email_verified: true,
 		});
 
 		try {
@@ -728,14 +757,11 @@ describe("oauth2", async () => {
 			}
 		};
 		server.service.on("beforeResponse", omitExpiresIn);
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "exp-none@test.com",
-				name: "No Fallback",
-				sub: "exp-none",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "exp-none@test.com",
+			name: "No Fallback",
+			sub: "exp-none",
+			email_verified: true,
 		});
 
 		try {
@@ -1006,14 +1032,11 @@ describe("oauth2", async () => {
 			});
 
 			async function signIn(providerId: string) {
-				server.service.once("beforeUserinfo", (userInfoResponse) => {
-					userInfoResponse.body = {
-						email: `${providerId}@test.com`,
-						name: providerId,
-						sub: providerId,
-						email_verified: true,
-					};
-					userInfoResponse.statusCode = 200;
+				mockUserInfo({
+					email: `${providerId}@test.com`,
+					name: providerId,
+					sub: providerId,
+					email_verified: true,
 				});
 				const headers = new Headers();
 				const signInRes = await client.signIn.social({
@@ -1144,6 +1167,7 @@ describe("oauth2", async () => {
 	});
 
 	it("should redirect to the provider and handle the response after linked", async () => {
+		issueIdTokenFor("oauth2");
 		const headers = new Headers();
 		const res = await authClient.signIn.social({
 			provider: "test",
@@ -1213,6 +1237,7 @@ describe("oauth2", async () => {
 	});
 
 	it("should work with custom redirect uri", async () => {
+		issueIdTokenFor("oauth2");
 		const { customFetchImpl } = await getTestInstance({
 			plugins: [
 				genericOAuth({
@@ -1256,15 +1281,12 @@ describe("oauth2", async () => {
 	});
 
 	it("should not create user when sign ups are disabled", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "oauth2-signup-disabled@test.com",
-				name: "OAuth2 Test Signup Disabled",
-				sub: "oauth2-signup-disabled",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "oauth2-signup-disabled@test.com",
+			name: "OAuth2 Test Signup Disabled",
+			sub: "oauth2-signup-disabled",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -1336,14 +1358,11 @@ describe("oauth2", async () => {
 			},
 		});
 
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "generic-unverified@test.com",
-				name: "Generic Unverified",
-				sub: "generic-unverified",
-				email_verified: false,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "generic-unverified@test.com",
+			name: "Generic Unverified",
+			sub: "generic-unverified",
+			email_verified: false,
 		});
 
 		const headers = new Headers();
@@ -1365,15 +1384,12 @@ describe("oauth2", async () => {
 	});
 
 	it("should create user when sign ups are disabled and sign up is requested", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "oauth2-signup-disabled-and-requested@test.com",
-				name: "OAuth2 Test Signup Disabled And Requested",
-				sub: "oauth2-signup-disabled-and-requested",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "oauth2-signup-disabled-and-requested@test.com",
+			name: "OAuth2 Test Signup Disabled And Requested",
+			sub: "oauth2-signup-disabled-and-requested",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -1422,15 +1438,12 @@ describe("oauth2", async () => {
 	 * @see https://github.com/better-auth/better-auth/issues/9702
 	 */
 	it("should redirect to cross-origin errorCallbackURL when a session hook throws APIError", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "hook-reject@test.com",
-				name: "Hook Reject User",
-				sub: "hook-reject",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "hook-reject@test.com",
+			name: "Hook Reject User",
+			sub: "hook-reject",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, cookieSetter } = await getTestInstance(
@@ -1547,7 +1560,76 @@ describe("oauth2", async () => {
 		expect(receivedHeaders["x-custom-header"]).toBe("test-value");
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-6
+	 */
+	it("should pass authorization headers on token refresh", async () => {
+		const refreshHeaders: Record<string, unknown>[] = [];
+		const captureRefresh = (
+			_response: MutableResponse,
+			req: TokenRequestIncomingMessage,
+		) => {
+			if (req.body?.grant_type === "refresh_token") {
+				refreshHeaders.push(req.headers);
+			}
+		};
+		server.service.on("beforeResponse", captureRefresh);
+		mockUserInfo({
+			email: "refresh-headers@test.com",
+			name: "Refresh Headers",
+			sub: "refresh-headers",
+			email_verified: true,
+		});
+
+		try {
+			const { client, customFetchImpl } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "refresh-headers",
+								discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+								clientId,
+								clientSecret,
+								pkce: true,
+								authorizationHeaders: { "X-Custom-Header": "test-value" },
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const signInRes = await client.signIn.social({
+				provider: "refresh-headers",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { headers: postCallbackHeaders } = await simulateOAuthFlow(
+				signInRes.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			const accounts = await client.listAccounts({
+				fetchOptions: { headers: postCallbackHeaders },
+			});
+			const accountId = accounts.data?.[0]?.id;
+			expect(accountId).toBeDefined();
+			const refreshed = await client.refreshToken({
+				accountId: accountId!,
+				fetchOptions: { headers: postCallbackHeaders },
+			});
+			expect(refreshed.data?.accessToken).toBeTruthy();
+			expect(refreshHeaders).toHaveLength(1);
+			expect(refreshHeaders[0]?.["x-custom-header"]).toBe("test-value");
+		} finally {
+			server.service.off("beforeResponse", captureRefresh);
+		}
+	});
+
 	it("should delete oauth user with verification flow without password", async () => {
+		issueIdTokenFor("oauth2");
 		let token = "";
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
 			user: {
@@ -1639,15 +1721,12 @@ describe("oauth2", async () => {
 		const numericAccountId = 123456789;
 		const userEmail = "numeric-id-test@test.com";
 
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: userEmail,
-				name: "Numeric ID Test User",
-				sub: numericAccountId,
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: userEmail,
+			name: "Numeric ID Test User",
+			sub: numericAccountId,
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, auth, cookieSetter } = await getTestInstance({
@@ -1707,15 +1786,12 @@ describe("oauth2", async () => {
 			userId: userId,
 		});
 
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: userEmail,
-				name: "Numeric ID Test User",
-				sub: numericAccountId,
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: userEmail,
+			name: "Numeric ID Test User",
+			sub: numericAccountId,
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const secondSignIn = await authClient.signIn.social({
@@ -1910,6 +1986,138 @@ describe("oauth2", async () => {
 		expect(accounts).toHaveLength(0);
 	});
 
+	describe("custom getUserInfo against a verified ID token", () => {
+		async function signInWithCustomProfile(
+			providerId: string,
+			profile: Record<string, unknown>,
+			config: Partial<GenericOAuthConfig> = {},
+		) {
+			const { client, customFetchImpl, cookieSetter, auth } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId,
+									discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getUserInfo: async () => ({
+										email: `${providerId}@test.com`,
+										name: "Custom Profile",
+										emailVerified: true,
+										...profile,
+									}),
+									accountSubject: ({ profile }) =>
+										String(profile.sub ?? profile.account_id),
+									...config,
+								},
+							],
+						}),
+					],
+				});
+			const headers = new Headers();
+			const signIn = await client.signIn.social({
+				provider: providerId,
+				callbackURL: "http://localhost:3000/dashboard",
+				newUserCallbackURL: "http://localhost:3000/new_user",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			const flow = await simulateOAuthFlow(
+				signIn.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+			const ctx = await auth.$context;
+			const accounts = await ctx.adapter.findMany<Account>({
+				model: "account",
+				where: [{ field: "providerId", value: providerId }],
+			});
+			return { callbackURL: flow.callbackURL, accounts, auth };
+		}
+
+		it("rejects a custom profile whose sub differs from the ID token", async () => {
+			issueIdTokenFor("id-token-subject");
+			const { callbackURL, accounts } = await signInWithCustomProfile(
+				"custom-sub-mismatch",
+				{ sub: "other-subject" },
+			);
+			expect(callbackURL).toContain("error=unable_to_get_user_info");
+			expect(accounts).toHaveLength(0);
+		});
+
+		it("accepts a custom profile that carries no sub to compare", async () => {
+			issueIdTokenFor("id-token-subject");
+			const { callbackURL, accounts } = await signInWithCustomProfile(
+				"custom-no-sub",
+				{ account_id: "custom-account" },
+			);
+			expect(callbackURL).toBe("http://localhost:3000/new_user");
+			expect(accounts.map((account) => account.accountId)).toEqual([
+				"custom-account",
+			]);
+		});
+
+		it("keeps /account-info working on stored tokens for a custom profile without sub", async () => {
+			issueIdTokenFor("id-token-subject");
+			const { accounts, auth } = await signInWithCustomProfile(
+				"custom-no-sub-account-info",
+				{ account_id: "custom-account" },
+			);
+			const [account] = accounts;
+			const info = await auth.api.accountInfo({
+				query: {
+					accountId: account!.id,
+					userId: account!.userId,
+				},
+			});
+			expect(info?.data).toMatchObject({ account_id: "custom-account" });
+		});
+
+		it("keeps /account-info working on refreshed tokens for a custom profile without sub", async () => {
+			issueIdTokenFor("id-token-subject");
+			const { accounts, auth } = await signInWithCustomProfile(
+				"custom-no-sub-account-info-refresh",
+				{ account_id: "custom-account" },
+			);
+			const [account] = accounts;
+			const ctx = await auth.$context;
+			await ctx.internalAdapter.updateAccount(account!.id, {
+				accessTokenExpiresAt: new Date(Date.now() - 60_000),
+				refreshToken: "stored-refresh-token",
+			});
+			const info = await auth.api.accountInfo({
+				query: {
+					accountId: account!.id,
+					userId: account!.userId,
+				},
+			});
+			expect(info?.data).toMatchObject({ account_id: "custom-account" });
+			const [refreshed] = await ctx.internalAdapter.findAccounts(
+				account!.userId,
+			);
+			expect(refreshed?.accessTokenExpiresAt?.getTime()).toBeGreaterThan(
+				Date.now(),
+			);
+		});
+
+		it("takes the account subject from the ID token when a custom profile has no sub", async () => {
+			issueIdTokenFor("id-token-subject");
+			const { callbackURL, accounts } = await signInWithCustomProfile(
+				"custom-no-sub-default-subject",
+				{ account_id: "custom-account" },
+				{ accountSubject: undefined },
+			);
+			expect(callbackURL).toBe("http://localhost:3000/new_user");
+			expect(accounts.map((account) => account.accountId)).toEqual([
+				"id-token-subject",
+			]);
+		});
+	});
+
 	it("does not switch a plain OAuth account from id to sub", async () => {
 		const { customFetchImpl, auth, cookieSetter, client } =
 			await getTestInstance({
@@ -1974,15 +2182,13 @@ describe("oauth2", async () => {
 	});
 
 	it("completes sign-in when accountSubject derives identity from a non-standard profile field", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				username: "derived-id-user",
-				email: "derived-id@test.com",
-				name: "Derived Id User",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			sub: "derived-id-sub",
+			username: "derived-id-user",
+			email: "derived-id@test.com",
+			name: "Derived Id User",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, auth, cookieSetter } = await getTestInstance({
@@ -2050,16 +2256,13 @@ describe("oauth2", async () => {
 	});
 
 	it("uses the OIDC sub when the userinfo id field is empty", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				sub: "abc",
-				id: "",
-				email: "sub-over-empty-id@test.com",
-				name: "Sub Over Empty Id",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			sub: "abc",
+			id: "",
+			email: "sub-over-empty-id@test.com",
+			name: "Sub Over Empty Id",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, auth, cookieSetter } = await getTestInstance({
@@ -2119,16 +2322,13 @@ describe("oauth2", async () => {
 	});
 
 	it("uses the OIDC sub when the userinfo id field is null", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				sub: "null-id-sub",
-				id: null,
-				email: "sub-over-null-id@test.com",
-				name: "Sub Over Null Id",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			sub: "null-id-sub",
+			id: null,
+			email: "sub-over-null-id@test.com",
+			name: "Sub Over Null Id",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, auth, cookieSetter } = await getTestInstance({
@@ -2188,16 +2388,13 @@ describe("oauth2", async () => {
 	});
 
 	it("uses the OIDC sub as the account subject when userinfo also has an id field", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				sub: "subject-1",
-				id: "raw-id-1",
-				email: "id-over-sub@test.com",
-				name: "Id Over Sub",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			sub: "subject-1",
+			id: "raw-id-1",
+			email: "id-over-sub@test.com",
+			name: "Id Over Sub",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, auth, cookieSetter } = await getTestInstance({
@@ -2287,15 +2484,12 @@ describe("oauth2", async () => {
 			profileId: string,
 			name: string,
 		) {
-			server.service.once("beforeUserinfo", (userInfoResponse) => {
-				userInfoResponse.body = {
-					sub: "workforce-subject",
-					id: profileId,
-					email: "employee@workforce.test",
-					name,
-					email_verified: true,
-				};
-				userInfoResponse.statusCode = 200;
+			mockUserInfo({
+				sub: "workforce-subject",
+				id: profileId,
+				email: "employee@workforce.test",
+				name,
+				email_verified: true,
 			});
 			const stateHeaders = new Headers();
 			const response = await client.signIn.social({
@@ -2362,16 +2556,13 @@ describe("oauth2", async () => {
 		});
 
 		async function signIn(subject: string, email: string) {
-			server.service.once("beforeUserinfo", (userInfoResponse) => {
-				userInfoResponse.body = {
-					subject,
-					sub: subject,
-					id: "reused-profile-id",
-					email,
-					name: subject,
-					email_verified: true,
-				};
-				userInfoResponse.statusCode = 200;
+			mockUserInfo({
+				subject,
+				sub: subject,
+				id: "reused-profile-id",
+				email,
+				name: subject,
+				email_verified: true,
 			});
 			const stateHeaders = new Headers();
 			const response = await client.signIn.social({
@@ -2478,16 +2669,13 @@ describe("oauth2", async () => {
 	it("should handle accountSubject returning a numeric subject", async () => {
 		const numericProfileId = 111222333;
 
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "map-profile-numeric@test.com",
-				name: "Map Profile Numeric User",
-				sub: "string-sub-id",
-				user_id: numericProfileId,
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "map-profile-numeric@test.com",
+			name: "Map Profile Numeric User",
+			sub: "string-sub-id",
+			user_id: numericProfileId,
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, auth, cookieSetter } = await getTestInstance({
@@ -2648,12 +2836,9 @@ describe("oauth2", async () => {
 	 * @see https://github.com/better-auth/better-auth/issues/9124
 	 */
 	it("redirects with email_not_found when both the provider and mapProfileToUser omit email", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				sub: "no-email-no-synthesis",
-				name: "No Email User",
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			sub: "no-email-no-synthesis",
+			name: "No Email User",
 		});
 
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -2695,15 +2880,12 @@ describe("oauth2", async () => {
 	});
 
 	it("should work with cookie-based state storage", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "oauth2-cookie-state@test.com",
-				name: "OAuth2 Cookie State",
-				sub: "oauth2-cookie-state",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "oauth2-cookie-state@test.com",
+			name: "OAuth2 Cookie State",
+			sub: "oauth2-cookie-state",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -2934,6 +3116,37 @@ describe("oauth2", async () => {
 			expect(oktaConfig.getUserInfo).toBeUndefined();
 		});
 
+		it("signs private_key_jwt assertions for the token endpoint, not the discovered issuer", async () => {
+			const { privateKey } = await generateKeyPair("RS256", {
+				extractable: true,
+			});
+			const issuer = "https://dev-12345.okta.com/oauth2/default";
+			const tokenEndpoint = `${issuer}/v1/token`;
+			const oktaConfig = okta({
+				clientId: "okta-client-id",
+				issuer,
+				tokenEndpointAuth: {
+					method: "private_key_jwt",
+					getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+						privateKeyJwk: await exportJWK(privateKey),
+					}),
+				},
+			});
+			if (oktaConfig.tokenEndpointAuth?.method !== "private_key_jwt") {
+				throw new Error("expected private_key_jwt");
+			}
+
+			const assertion = await oktaConfig.tokenEndpointAuth.getClientAssertion({
+				clientId: "okta-client-id",
+				tokenEndpoint,
+				grantType: "authorization_code",
+				issuer,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
+		});
+
 		it("should handle issuer with trailing slash", () => {
 			const oktaConfig = okta({
 				clientId: "okta-client-id",
@@ -3059,6 +3272,36 @@ describe("oauth2", async () => {
 			expect(msConfig.getUserInfo).toBeDefined();
 			expect(typeof msConfig.getUserInfo).toBe("function");
 			expect(msConfig.requireIdTokenVerification).toBe(true);
+		});
+
+		it("signs private_key_jwt assertions for the token endpoint, not the discovered issuer", async () => {
+			const { privateKey } = await generateKeyPair("RS256", {
+				extractable: true,
+			});
+			const tokenEndpoint = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+			const msConfig = microsoftEntraId({
+				clientId: "ms-client-id",
+				tenantId,
+				tokenEndpointAuth: {
+					method: "private_key_jwt",
+					getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+						privateKeyJwk: await exportJWK(privateKey),
+					}),
+				},
+			});
+			if (msConfig.tokenEndpointAuth?.method !== "private_key_jwt") {
+				throw new Error("expected private_key_jwt");
+			}
+
+			const assertion = await msConfig.tokenEndpointAuth.getClientAssertion({
+				clientId: "ms-client-id",
+				tokenEndpoint,
+				grantType: "authorization_code",
+				issuer: `https://login.microsoftonline.com/${tenantId}/v2.0`,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
 		});
 
 		it("should handle tenant ID as GUID", () => {
@@ -3539,6 +3782,54 @@ describe("oauth2", async () => {
 		});
 	});
 
+	describe("HubSpot Provider Helper", () => {
+		it("sends the access token as a single path segment encoded once", async () => {
+			const accessToken = "tok/with%reserved";
+			const requestedPaths: string[] = [];
+			mswServer.use(
+				http.get("https://api.hubapi.com/*", ({ request }) => {
+					requestedPaths.push(new URL(request.url).pathname);
+					return HttpResponse.json({
+						user: "hubspot-user@example.com",
+						user_id: "4242",
+						hub_domain: "example.hubspot.com",
+						hub_id: "99",
+					});
+				}),
+			);
+			const hubspotConfig = hubspot({
+				clientId: "hubspot-client-id",
+				clientSecret: "hubspot-client-secret",
+			});
+
+			const userInfo = await hubspotConfig.getUserInfo?.({ accessToken });
+
+			expect(requestedPaths).toEqual([
+				"/oauth/v1/access-tokens/tok%2Fwith%25reserved",
+			]);
+			expect(userInfo?.id).toBe("4242");
+		});
+
+		it("returns null without calling HubSpot when the access token is missing", async () => {
+			const requestedPaths: string[] = [];
+			mswServer.use(
+				http.get("https://api.hubapi.com/*", ({ request }) => {
+					requestedPaths.push(new URL(request.url).pathname);
+					return HttpResponse.json({});
+				}),
+			);
+			const hubspotConfig = hubspot({
+				clientId: "hubspot-client-id",
+				clientSecret: "hubspot-client-secret",
+			});
+
+			const userInfo = await hubspotConfig.getUserInfo?.({});
+
+			expect(userInfo).toBeNull();
+			expect(requestedPaths).toEqual([]);
+		});
+	});
+
 	describe("Keycloak Provider Helper", () => {
 		it("should return correct GenericOAuthConfig", () => {
 			const keycloakConfig = keycloak({
@@ -3594,7 +3885,24 @@ describe("oauth2", async () => {
 		});
 	});
 
+	// Serve provider discovery locally so these tests never reach a real host.
+	function mockDiscovery(issuer: string) {
+		mswServer.use(
+			http.get(`${issuer}/.well-known/openid-configuration`, () =>
+				HttpResponse.json({
+					issuer,
+					authorization_endpoint: `${issuer}/authorize`,
+					token_endpoint: `${issuer}/token`,
+					userinfo_endpoint: `${issuer}/userinfo`,
+					jwks_uri: `${issuer}/keys`,
+					id_token_signing_alg_values_supported: ["RS256"],
+				}),
+			),
+		);
+	}
+
 	it("should integrate okta provider helper with genericOAuth", async () => {
+		mockDiscovery("https://dev-12345.okta.com/oauth2/default");
 		const { auth: testAuth } = await getTestInstance({
 			plugins: [
 				genericOAuth({
@@ -3613,6 +3921,7 @@ describe("oauth2", async () => {
 	});
 
 	it("should integrate auth0 provider helper with genericOAuth", async () => {
+		mockDiscovery("https://dev-xxx.eu.auth0.com");
 		const { auth: testAuth } = await getTestInstance({
 			plugins: [
 				genericOAuth({
@@ -3680,6 +3989,7 @@ describe("oauth2", async () => {
 	});
 
 	it("should integrate keycloak provider helper with genericOAuth", async () => {
+		mockDiscovery("https://my-domain.com/realms/MyRealm");
 		const { auth: testAuth } = await getTestInstance({
 			plugins: [
 				genericOAuth({
@@ -3796,15 +4106,12 @@ describe("oauth2", async () => {
 	// This test is redundant as the GET-based and custom provider tests verify raw data preservation
 
 	it("should handle errors in custom getToken", async () => {
-		server.service.once("beforeUserinfo", (userInfoResponse) => {
-			userInfoResponse.body = {
-				email: "error-test@test.com",
-				name: "Error Test User",
-				sub: "error-test",
-				picture: "https://test.com/picture.png",
-				email_verified: true,
-			};
-			userInfoResponse.statusCode = 200;
+		mockUserInfo({
+			email: "error-test@test.com",
+			name: "Error Test User",
+			sub: "error-test",
+			picture: "https://test.com/picture.png",
+			email_verified: true,
 		});
 
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -4138,15 +4445,12 @@ describe("oauth2", async () => {
 
 	describe("storeIdentifier: hashed", () => {
 		it("should complete oauth flow when verification identifiers are hashed", async () => {
-			server.service.once("beforeUserinfo", (userInfoResponse) => {
-				userInfoResponse.body = {
-					email: "hashed-oauth@test.com",
-					name: "Hashed OAuth Test",
-					sub: "hashed-oauth",
-					picture: "https://test.com/picture.png",
-					email_verified: true,
-				};
-				userInfoResponse.statusCode = 200;
+			mockUserInfo({
+				email: "hashed-oauth@test.com",
+				name: "Hashed OAuth Test",
+				sub: "hashed-oauth",
+				picture: "https://test.com/picture.png",
+				email_verified: true,
 			});
 
 			const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -4289,8 +4593,139 @@ describe("oauth2", async () => {
 		expect(provider?.issuer).toBe(`http://localhost:${port}`);
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc8414#section-3.3
+	 * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation
+	 */
+	describe("discovered issuer", () => {
+		function serveDiscovery(discoveryUrl: string, issuer?: string) {
+			mswServer.use(
+				http.get(discoveryUrl, () =>
+					HttpResponse.json({
+						...(issuer === undefined ? {} : { issuer }),
+						authorization_endpoint: "https://idp.test/authorize",
+						token_endpoint: "https://idp.test/token",
+					}),
+				),
+			);
+		}
+
+		async function registeredIssuer(config: {
+			discoveryUrl: string;
+			issuer?: string;
+		}) {
+			const { auth } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "issuer-check",
+								clientId,
+								clientSecret,
+								...config,
+							},
+						],
+					}),
+				],
+			});
+			const ctx = await auth.$context;
+			const provider = ctx.socialProviders.find((p) => p.id === "issuer-check");
+			return provider ? (provider.issuer ?? null) : undefined;
+		}
+
+		it("skips a provider whose discovery document names another issuer", async () => {
+			const discoveryUrl =
+				"https://idp.test/tenant-a/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://idp.test/tenant-b");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("accepts an issuer with a trailing slash", async () => {
+			const discoveryUrl = "https://idp.test/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://idp.test/");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBe(
+				"https://idp.test/",
+			);
+		});
+
+		it("accepts an RFC 8414 well-known URL for an issuer with a path", async () => {
+			const discoveryUrl =
+				"https://idp.test/.well-known/oauth-authorization-server/tenant-a";
+			serveDiscovery(discoveryUrl, "https://idp.test/tenant-a");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBe(
+				"https://idp.test/tenant-a",
+			);
+		});
+
+		it("accepts the configured issuer when the discovery URL names the tenant differently", async () => {
+			const discoveryUrl =
+				"https://idp.test/contoso.example/v2.0/.well-known/openid-configuration";
+			const issuer = "https://idp.test/7f0c2d4e/v2.0";
+			serveDiscovery(discoveryUrl, issuer);
+
+			expect(await registeredIssuer({ discoveryUrl, issuer })).toBe(issuer);
+		});
+
+		it("skips a provider with a non-well-known discovery URL unless issuer is set", async () => {
+			const discoveryUrl = "https://idp.test/oauth/metadata";
+			const issuer = "https://idp.test";
+			serveDiscovery(discoveryUrl, issuer);
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+			expect(await registeredIssuer({ discoveryUrl, issuer })).toBe(issuer);
+		});
+
+		it("skips a provider with a non-well-known discovery URL whose document has no issuer", async () => {
+			const discoveryUrl = "https://idp.test/oauth/metadata";
+			serveDiscovery(discoveryUrl);
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("skips a provider whose well-known discovery document has no issuer", async () => {
+			const discoveryUrl = "https://idp.test/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl);
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("accepts an RFC 8414 well-known URL with a trailing slash", async () => {
+			const discoveryUrl =
+				"https://idp.test/.well-known/oauth-authorization-server/tenant-a/";
+			serveDiscovery(discoveryUrl, "https://idp.test/tenant-a");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBe(
+				"https://idp.test/tenant-a",
+			);
+		});
+
+		it("skips a provider whose discovered issuer differs from the discovery URL outside its origin", async () => {
+			const discoveryUrl = "https://idp.test/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://attacker@idp.test");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("skips a provider whose discovery document does not match the configured issuer", async () => {
+			const discoveryUrl =
+				"https://idp.test/contoso.example/v2.0/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://idp.test/other/v2.0");
+
+			expect(
+				await registeredIssuer({
+					discoveryUrl,
+					issuer: "https://idp.test/7f0c2d4e/v2.0",
+				}),
+			).toBeUndefined();
+		});
+	});
+
 	describe("tokenEndpointAuth", () => {
 		it("should send client_assertion instead of client_secret at the token endpoint", async () => {
+			issueIdTokenFor("oauth2");
 			const assertion = "test-client-assertion-jwt";
 			const getClientAssertion = vi.fn(async () => assertion);
 			let capturedBody: Record<string, unknown> | null = null;
@@ -4347,6 +4782,7 @@ describe("oauth2", async () => {
 				clientId,
 				tokenEndpoint: expect.stringContaining(`localhost:${port}`),
 				grantType: "authorization_code",
+				issuer: `http://localhost:${port}`,
 			});
 			expect(capturedBody).not.toBeNull();
 			const body = capturedBody!;
@@ -4357,6 +4793,181 @@ describe("oauth2", async () => {
 				"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
 			);
 			expect(body.client_assertion).toBe(assertion);
+		});
+
+		it("should sign private_key_jwt assertions for the discovered issuer when audience is issuer", async () => {
+			issueIdTokenFor("oauth2");
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			let capturedAssertion: unknown;
+			server.service.once("beforeTokenSigning", (_token, req) => {
+				if (
+					"body" in req &&
+					typeof req.body === "object" &&
+					req.body !== null &&
+					"client_assertion" in req.body
+				) {
+					capturedAssertion = req.body.client_assertion;
+				}
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-assertion-issuer",
+								discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "private_key_jwt",
+									getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+										privateKeyJwk: await exportJWK(privateKey),
+										algorithm: "ES256",
+										audience: "issuer",
+									}),
+								},
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-assertion-issuer",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			expect(callbackURL).toBe("http://localhost:3000/dashboard");
+			expect(typeof capturedAssertion).toBe("string");
+			expect(decodeJwt(capturedAssertion as string).aud).toBe(
+				`http://localhost:${port}`,
+			);
+			expect(decodeProtectedHeader(capturedAssertion as string).typ).toBe(
+				"client-authentication+jwt",
+			);
+		});
+
+		it("should sign private_key_jwt assertions as JWT for the token endpoint when no issuer is discovered", async () => {
+			issueIdTokenFor("oauth2");
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			let capturedAssertion: unknown;
+			server.service.once("beforeTokenSigning", (_token, req) => {
+				if (
+					"body" in req &&
+					typeof req.body === "object" &&
+					req.body !== null &&
+					"client_assertion" in req.body
+				) {
+					capturedAssertion = req.body.client_assertion;
+				}
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-assertion-token-endpoint",
+								authorizationUrl: `http://localhost:${port}/authorize`,
+								tokenUrl: `http://localhost:${port}/token`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "private_key_jwt",
+									getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+										privateKeyJwk: await exportJWK(privateKey),
+										algorithm: "ES256",
+									}),
+								},
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-assertion-token-endpoint",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			await simulateOAuthFlow(res.data?.url || "", headers, customFetchImpl);
+
+			expect(typeof capturedAssertion).toBe("string");
+			expect(decodeJwt(capturedAssertion as string).aud).toBe(
+				`http://localhost:${port}/token`,
+			);
+			expect(decodeProtectedHeader(capturedAssertion as string).typ).toBe(
+				"JWT",
+			);
+		});
+
+		it("should fail sign-in without a token request when audience is issuer and no issuer is discovered", async () => {
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			const tokenRequest = vi.fn();
+			server.service.once("beforeTokenSigning", tokenRequest);
+			onTestFinished(() => {
+				server.service.off("beforeTokenSigning", tokenRequest);
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-assertion-no-issuer",
+								authorizationUrl: `http://localhost:${port}/authorize`,
+								tokenUrl: `http://localhost:${port}/token`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "private_key_jwt",
+									getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+										privateKeyJwk: await exportJWK(privateKey),
+										algorithm: "ES256",
+										audience: "issuer",
+									}),
+								},
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-assertion-no-issuer",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			expect(callbackURL).toContain("error=");
+			expect(tokenRequest).not.toHaveBeenCalled();
 		});
 
 		it("should reject secretless token endpoint auth combined with clientSecret", async () => {
@@ -4385,6 +4996,78 @@ describe("oauth2", async () => {
 			).rejects.toThrow(
 				'Provider "test-assertion-with-secret": tokenEndpointAuth.method "private_key_jwt" cannot be combined with clientSecret',
 			);
+		});
+
+		it.each(["Authorization", "authorization", "AUTHORIZATION"])(
+			"should reject a %s header in authorizationHeaders",
+			async (name) => {
+				await expect(
+					getTestInstance({
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "test-authorization-header",
+										discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+										clientId,
+										clientSecret,
+										authorizationHeaders: { [name]: "Bearer provider-token" },
+									},
+								],
+							}),
+						],
+					}),
+				).rejects.toThrow(
+					'Provider "test-authorization-header": authorizationHeaders cannot set "Authorization"',
+				);
+			},
+		);
+
+		it("should send the authorization header a custom method sets", async () => {
+			issueIdTokenFor("oauth2");
+			let capturedHeaders: Record<string, unknown> = {};
+			server.service.once("beforeTokenSigning", (_token, req) => {
+				capturedHeaders = { ...req.headers };
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-custom-authorization",
+								discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "custom",
+									customizeRequest: ({ body, headers }) => {
+										body.set("client_id", clientId);
+										headers.authorization = "Provider custom-credential";
+									},
+								},
+								authorizationHeaders: { "X-Custom-Header": "test-value" },
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-custom-authorization",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			expect(callbackURL).toBe("http://localhost:3000/dashboard");
+			expect(capturedHeaders.authorization).toBe("Provider custom-credential");
+			expect(capturedHeaders["x-custom-header"]).toBe("test-value");
 		});
 
 		it.each(["client_secret_basic", "client_secret_post"] as const)(
@@ -4562,15 +5245,12 @@ describe("oauth2", async () => {
 
 	describe("validateUserInfo callback", () => {
 		it("should reject sign-in with provider metadata and raw profile", async () => {
-			server.service.once("beforeUserinfo", (userInfoResponse) => {
-				userInfoResponse.body = {
-					email: "bad@blocked.com",
-					name: "Bad User",
-					sub: "bad-oauth",
-					email_verified: true,
-					custom_field: "custom-value",
-				};
-				userInfoResponse.statusCode = 200;
+			mockUserInfo({
+				email: "bad@blocked.com",
+				name: "Bad User",
+				sub: "bad-oauth",
+				email_verified: true,
+				custom_field: "custom-value",
 			});
 
 			let capturedProfile: unknown;
@@ -4635,14 +5315,11 @@ describe("oauth2", async () => {
 		});
 
 		it("should work in stateless mode (no database)", async () => {
-			server.service.once("beforeUserinfo", (userInfoResponse) => {
-				userInfoResponse.body = {
-					email: "stateless@blocked.com",
-					name: "Stateless User",
-					sub: "stateless-oauth",
-					email_verified: true,
-				};
-				userInfoResponse.statusCode = 200;
+			mockUserInfo({
+				email: "stateless@blocked.com",
+				name: "Stateless User",
+				sub: "stateless-oauth",
+				email_verified: true,
 			});
 
 			const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -5147,6 +5824,146 @@ describe("oauth2", async () => {
 			expect(res.data).toMatchObject({ token: expect.any(String) });
 		});
 
+		describe("client-submitted id_token with an access token", () => {
+			const issueIdToken = (
+				sub: string,
+				claims: Record<string, unknown> = {},
+			) =>
+				server.issuer.buildToken({
+					scopesOrTransform: (_header, payload) => {
+						Object.assign(payload, {
+							aud: clientId,
+							sub,
+							...claims,
+						});
+					},
+				});
+
+			/**
+			 * Counts UserInfo requests until the test finishes.
+			 */
+			function countUserInfoRequests() {
+				const requests = { count: 0 };
+				const count = () => {
+					requests.count++;
+				};
+				server.service.on("beforeUserinfo", count);
+				onTestFinished(() => {
+					server.service.off("beforeUserinfo", count);
+				});
+				return requests;
+			}
+
+			it("rejects a sign-in whose UserInfo sub differs from the ID token", async () => {
+				const res = await authClient.signIn.social({
+					provider: providerId,
+					idToken: {
+						token: await issueIdToken("other-subject"),
+						accessToken: "access-token-for-oauth2",
+					},
+				});
+				expect(res.data).toBeNull();
+				expect(res.error?.status).toBe(401);
+			});
+
+			it("does not call UserInfo with the caller's access token", async () => {
+				const userInfo = countUserInfoRequests();
+				const res = await authClient.signIn.social({
+					provider: providerId,
+					idToken: {
+						token: await issueIdToken("oauth2"),
+						accessToken: "access-token-for-oauth2",
+					},
+				});
+				expect(res.data).toBeNull();
+				expect(res.error?.status).toBe(401);
+				expect(userInfo.count).toBe(0);
+			});
+
+			it("signs in from the verified ID token claims alone", async () => {
+				const userInfo = countUserInfoRequests();
+				const res = await authClient.signIn.social({
+					provider: providerId,
+					idToken: {
+						token: await issueIdToken("id-token-claims-user", {
+							email: "id-token-claims@test.com",
+							email_verified: true,
+						}),
+						accessToken: "access-token-for-oauth2",
+					},
+				});
+				expect(res.error).toBeNull();
+				expect(res.data).toMatchObject({ token: expect.any(String) });
+				expect(userInfo.count).toBe(0);
+			});
+
+			/**
+			 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation
+			 */
+			it.for(["sign-in", "link"] as const)(
+				"%s only passes a verified ID token to custom getUserInfo",
+				async (action) => {
+					const received: unknown[] = [];
+					const { client, auth, signInWithTestUser } = await getTestInstance({
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "client-custom-no-sub",
+										discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+										clientId,
+										clientSecret,
+										getUserInfo: async (tokens) => {
+											received.push(tokens);
+											if (tokens.accessToken) {
+												return {
+													account_id: "access-token-owner",
+													email: "access-token-owner@test.com",
+													name: "Access Token Owner",
+													emailVerified: true,
+												};
+											}
+											return null;
+										},
+										accountSubject: ({ profile }) => String(profile.account_id),
+									},
+								],
+							}),
+						],
+					});
+					const { headers } = await signInWithTestUser();
+					const submit = (token: string) => {
+						const body = {
+							provider: "client-custom-no-sub",
+							idToken: {
+								token,
+								accessToken: "access-token-for-someone-else",
+								refreshToken: "refresh-token-for-someone-else",
+							},
+						};
+						return action === "sign-in"
+							? client.signIn.social(body)
+							: client.linkSocial(body, { headers });
+					};
+					const invalid = await submit("invalid-id-token");
+					expect(invalid.error?.status).toBe(401);
+					expect(received).toEqual([]);
+
+					const res = await submit(await issueIdToken("id-token-subject"));
+					expect(res.data).toBeNull();
+					expect(res.error?.status).toBe(401);
+					expect(received).toEqual([{ idToken: expect.any(String) }]);
+					const ctx = await auth.$context;
+					expect(
+						await ctx.adapter.count({
+							model: "account",
+							where: [{ field: "providerId", value: "client-custom-no-sub" }],
+						}),
+					).toBe(0);
+				},
+			);
+		});
+
 		it("should keep the decode posture for providers without discovery", async () => {
 			const forged = await forgeIdToken();
 			const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -5423,16 +6240,168 @@ describe("oauth2", async () => {
 	});
 
 	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12151
+	 */
+	describe("discoveryHeaders on a header-gated provider", () => {
+		const gate = { "x-gate": "bypass-token" };
+		let privateKey: CryptoKey;
+		let jwks: { keys: JWK[] };
+		let gated: Awaited<ReturnType<typeof startServer>>;
+		let other: Awaited<ReturnType<typeof startServer>>;
+		let jwksUri = "";
+
+		const route = (path: string, origin: string): [number, object | string] => {
+			if (path === "/jwks") return [200, jwks];
+			if (path === "/same-origin-redirect") return [302, "/discovery"];
+			if (path === "/cross-origin-redirect")
+				return [302, `${other.url}/discovery`];
+			return [
+				200,
+				{
+					issuer: origin,
+					authorization_endpoint: `${origin}/authorize`,
+					token_endpoint: `${origin}/token`,
+					jwks_uri: jwksUri,
+					id_token_signing_alg_values_supported: ["RS256"],
+				},
+			];
+		};
+
+		// Records every x-gate value it receives; a gated server rejects requests without it.
+		async function startServer(requireGate: boolean) {
+			const gates: unknown[] = [];
+			const server = createServer((req, res) => {
+				gates.push(req.headers["x-gate"]);
+				if (requireGate && req.headers["x-gate"] !== gate["x-gate"]) {
+					res.statusCode = 401;
+					return res.end();
+				}
+				const [status, body] = route(req.url ?? "", url);
+				res.statusCode = status;
+				if (typeof body === "string") {
+					res.setHeader("location", body);
+					return res.end();
+				}
+				res.setHeader("content-type", "application/json");
+				res.end(JSON.stringify(body));
+			});
+			await new Promise<void>((resolve) => server.listen(0, resolve));
+			const url = `http://localhost:${(server.address() as AddressInfo).port}`;
+			const close = () =>
+				new Promise<void>((resolve, reject) =>
+					server.close((err) => (err ? reject(err) : resolve())),
+				);
+			return { url, close, gates };
+		}
+
+		beforeAll(async () => {
+			const keys = await generateKeyPair("RS256");
+			privateKey = keys.privateKey;
+			const jwk = await exportJWK(keys.publicKey);
+			jwks = { keys: [{ ...jwk, kid: "gated", alg: "RS256" }] };
+			gated = await startServer(true);
+			other = await startServer(false);
+		});
+		afterAll(async () => {
+			await gated.close();
+			await other.close();
+		});
+		afterEach(() => {
+			other.gates.length = 0;
+		});
+
+		async function signInWithIdToken(discoveryPath: string, issuer: string) {
+			const { client, auth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "gated",
+									discoveryUrl: `${gated.url}${discoveryPath}`,
+									issuer,
+									discoveryHeaders: gate,
+									clientId: "gated-client",
+									clientSecret: "gated-secret",
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const token = await new SignJWT({
+				email: "gated@test.com",
+				email_verified: true,
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "gated" })
+				.setSubject("gated-user")
+				.setIssuer(issuer)
+				.setAudience("gated-client")
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			const res = await client.signIn.social({
+				provider: "gated",
+				idToken: { token },
+			});
+			const providers = (await auth.$context).socialProviders;
+			return { res, registered: providers.some((p) => p.id === "gated") };
+		}
+
+		it("sends discoveryHeaders to a same-origin jwks_uri", async () => {
+			jwksUri = `${gated.url}/jwks`;
+			const { res } = await signInWithIdToken("/discovery", gated.url);
+			expect(res.error).toBeNull();
+			expect(res.data).toMatchObject({ token: expect.any(String) });
+		});
+
+		it("does not send discoveryHeaders to a jwks_uri on another origin", async () => {
+			jwksUri = `${other.url}/jwks`;
+			const { res } = await signInWithIdToken("/discovery", gated.url);
+			expect(res.error).toBeNull();
+			expect(other.gates).toEqual([undefined]);
+		});
+
+		it("follows a same-origin discovery redirect with discoveryHeaders", async () => {
+			jwksUri = `${gated.url}/jwks`;
+			const { res } = await signInWithIdToken(
+				"/same-origin-redirect",
+				gated.url,
+			);
+			expect(res.error).toBeNull();
+		});
+
+		it("refuses a cross-origin discovery redirect instead of sending discoveryHeaders to its target", async () => {
+			jwksUri = `${other.url}/jwks`;
+			const { registered } = await signInWithIdToken(
+				"/cross-origin-redirect",
+				other.url,
+			);
+			expect(registered).toBe(false);
+			expect(other.gates).toEqual([]);
+		});
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11404
 	 */
 	describe("retrying discovery that failed at startup", () => {
 		// Serves a discovery document for `${providerId}.test` only once `idp.up` is set.
 		function flakyDiscovery(providerId: string) {
 			const origin = `https://${providerId}.test`;
-			const idp = { up: false, fetches: 0 };
+			// Set `gate` to hold the next fetch until it resolves.
+			const idp = {
+				up: false,
+				fetches: 0,
+				gate: undefined as Promise<void> | undefined,
+			};
 			mswServer.use(
-				http.get(`${origin}/.well-known/openid-configuration`, () => {
+				http.get(`${origin}/.well-known/openid-configuration`, async () => {
 					idp.fetches++;
+					const gate = idp.gate;
+					idp.gate = undefined;
+					await gate;
 					return idp.up
 						? HttpResponse.json({
 								issuer: origin,
@@ -5463,17 +6432,71 @@ describe("oauth2", async () => {
 				});
 			await expect(signIn()).rejects.toThrow();
 			expect(idp.fetches).toBe(2);
-			// Concurrent requests share one retry, and a failed retry stays pending.
+			// Each request retries, and a failed retry stays pending.
 			await Promise.all([
 				expect(signIn()).rejects.toThrow(),
 				expect(signIn()).rejects.toThrow(),
 			]);
-			expect(idp.fetches).toBe(3);
+			expect(idp.fetches).toBe(4);
 
 			idp.up = true;
 			expect((await signIn()).url).toContain(authorizeUrl);
 			await signIn();
-			expect(idp.fetches).toBe(4);
+			expect(idp.fetches).toBe(5);
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/10315
+		 */
+		it("does not wait on another request's pending retry", async () => {
+			const { idp, config, authorizeUrl } = flakyDiscovery("flaky-idp");
+			const { auth } = await getTestInstance(
+				{ plugins: [genericOAuth({ config: [config] })] },
+				{ disableTestUser: true },
+			);
+			const signIn = () =>
+				auth.api.signInSocial({
+					body: { provider: "flaky-idp", callbackURL: "/" },
+				});
+			await auth.$context;
+			expect(idp.fetches).toBe(1);
+			const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+			idp.gate = gate;
+			let aSettled = false;
+			const a = signIn().finally(() => {
+				aSettled = true;
+			});
+			await vi.waitFor(() => expect(idp.fetches).toBe(2));
+
+			idp.up = true;
+			expect((await signIn()).url).toContain(authorizeUrl);
+			expect(aSettled).toBe(false);
+			release();
+			expect((await a).url).toContain(authorizeUrl);
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/10315
+		 */
+		it("installs a recovered provider once when concurrent retries succeed", async () => {
+			const { idp, config, authorizeUrl } = flakyDiscovery("flaky-idp");
+			const { auth } = await getTestInstance(
+				{ plugins: [genericOAuth({ config: [config] })] },
+				{ disableTestUser: true },
+			);
+			const signIn = () =>
+				auth.api.signInSocial({
+					body: { provider: "flaky-idp", callbackURL: "/" },
+				});
+			await auth.$context;
+			idp.up = true;
+			const results = await Promise.all([signIn(), signIn()]);
+			expect(idp.fetches).toBe(3);
+			for (const { url } of results) expect(url).toContain(authorizeUrl);
+			const { socialProviders } = await auth.$context;
+			expect(socialProviders.filter((p) => p.id === "flaky-idp")).toHaveLength(
+				1,
+			);
 		});
 
 		it("recovers a provider requested through the popup start endpoint", async () => {
@@ -5554,6 +6577,147 @@ describe("oauth2", async () => {
 				expect((await signIn(instance)).url).toContain(authorizeUrl);
 			}
 		});
+	});
+
+	describe("string email_verified claims", () => {
+		const verifiedEmail = "owner@example.com";
+
+		/**
+		 * Creates an instance with an email-verified owner and a helper that
+		 * signs in through the mock IdP.
+		 */
+		async function setup() {
+			let verificationUrl = "";
+			const { client, auth, cookieSetter, customFetchImpl } =
+				await getTestInstance({
+					emailAndPassword: {
+						enabled: true,
+					},
+					emailVerification: {
+						async sendVerificationEmail({ url }) {
+							verificationUrl = url;
+						},
+					},
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "string-claims",
+									discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+									clientId: "client",
+									clientSecret: "secret",
+									pkce: true,
+								},
+								{
+									providerId: "string-claims-strict",
+									discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+									clientId: "client",
+									clientSecret: "secret",
+									pkce: true,
+									requireEmailVerification: true,
+								},
+							],
+						}),
+					],
+				});
+
+			const signUp = await client.signUp.email({
+				email: verifiedEmail,
+				password: "owner-password-123",
+				name: "Owner",
+			});
+			const ownerId = signUp.data!.user.id;
+			await client.sendVerificationEmail({
+				email: verifiedEmail,
+			});
+			await betterFetch(verificationUrl, {
+				customFetchImpl,
+				redirect: "manual",
+			});
+
+			async function signInThroughIdp(providerId: string) {
+				const headers = new Headers();
+				const start = await client.signIn.social({
+					provider: providerId,
+					callbackURL: "http://localhost:3000/dashboard",
+					fetchOptions: {
+						onSuccess: cookieSetter(headers),
+					},
+				});
+				const { callbackURL, headers: sessionHeaders } =
+					await simulateOAuthFlow(start.data!.url!, headers, customFetchImpl);
+				const session = await client.getSession({
+					fetchOptions: {
+						headers: sessionHeaders,
+					},
+				});
+				return { location: callbackURL, session: session.data };
+			}
+			return { auth, ownerId, signInThroughIdp };
+		}
+
+		it('does not link a string "false" claim to an existing verified user', async () => {
+			mockUserInfo({
+				sub: "string-false-link",
+				email: verifiedEmail,
+				name: "Other",
+				email_verified: "false",
+			});
+			const { signInThroughIdp } = await setup();
+			const { location, session } = await signInThroughIdp("string-claims");
+			expect(location).toContain("error=account_not_linked");
+			expect(session).toBeNull();
+		});
+
+		it('stores a new user with a string "false" claim as unverified', async () => {
+			mockUserInfo({
+				sub: "string-false-new",
+				email: "string-false-new@example.com",
+				name: "Newcomer",
+				email_verified: "false",
+			});
+			const { auth, signInThroughIdp } = await setup();
+			const { session } = await signInThroughIdp("string-claims");
+			const ctx = await auth.$context;
+			const found = await ctx.internalAdapter.findUserByEmail(
+				"string-false-new@example.com",
+			);
+			expect(found?.user.emailVerified).toBe(false);
+			expect(session?.user.emailVerified).toBe(false);
+		});
+
+		it('issues no session for a string "false" claim when email verification is required', async () => {
+			mockUserInfo({
+				sub: "string-false-strict",
+				email: "string-false-strict@example.com",
+				name: "Strict",
+				email_verified: "false",
+			});
+			const { signInThroughIdp } = await setup();
+			const { location, session } = await signInThroughIdp(
+				"string-claims-strict",
+			);
+			expect(location).toContain("error=email_not_verified");
+			expect(session).toBeNull();
+		});
+
+		it.for([
+			["string", "true"],
+			["boolean", true],
+		] as const)(
+			"links a %s true claim to the existing verified user",
+			async ([_, emailVerified]) => {
+				mockUserInfo({
+					sub: `verified-${typeof emailVerified}`,
+					email: verifiedEmail,
+					name: "Owner",
+					email_verified: emailVerified,
+				});
+				const { ownerId, signInThroughIdp } = await setup();
+				const { session } = await signInThroughIdp("string-claims");
+				expect(session?.user.id).toBe(ownerId);
+			},
+		);
 	});
 });
 

@@ -1,4 +1,7 @@
-import { SafeUrlSchema } from "@better-auth/core/utils/redirect-uri";
+import {
+	RedirectUriSyntaxSchema,
+	SafeUrlSchema,
+} from "@better-auth/core/utils/redirect-uri";
 import * as z from "zod";
 import {
 	claimsRequestInputSchema,
@@ -9,7 +12,7 @@ import {
  * Re-exported from `@better-auth/core` so every OAuth provider plugin shares one
  * redirect-URI scheme policy. See `@better-auth/core/utils/redirect-uri`.
  */
-export { SafeUrlSchema };
+export { RedirectUriSyntaxSchema, SafeUrlSchema };
 
 const DANGEROUS_SCHEMES = ["javascript:", "data:", "vbscript:"];
 
@@ -122,7 +125,7 @@ export const authorizationQuerySchema = z
 			.optional(),
 		request: z.string().optional(),
 		request_uri: z.string().optional(),
-		redirect_uri: SafeUrlSchema.optional(),
+		redirect_uri: RedirectUriSyntaxSchema.optional(),
 		scope: z.string().optional(),
 		state: z.string().optional(),
 		client_id: z.string().min(1, "client_id is required"),
@@ -154,8 +157,19 @@ export const authorizationQuerySchema = z
 // conditional match; forcing it here would reject valid headless codes as
 // "malformed verification value".
 const storedAuthorizationQuerySchema = authorizationQuerySchema.extend({
-	redirect_uri: SafeUrlSchema.optional(),
+	redirect_uri: RedirectUriSyntaxSchema.optional(),
 	claims: claimsRequestParameterSchema.optional(),
+});
+
+/**
+ * What the token endpoint keeps about a redeemed authorization code while
+ * tokens derived from it can be valid, so a reuse can be checked against the
+ * client and PKCE challenge the code was issued for.
+ */
+export const consumedAuthorizationCodeSchema = z.object({
+	clientId: z.string(),
+	codeChallenge: z.string().optional(),
+	codeChallengeMethod: z.enum(["S256"]).optional(),
 });
 
 /**
@@ -174,6 +188,7 @@ export const verificationValueSchema = z
 		acr: z.string().optional(),
 		amr: z.array(z.string()).optional(),
 		resource: z.array(z.string()).optional(),
+		serverContext: z.record(z.string(), z.unknown()).optional(),
 	})
 	.passthrough();
 
@@ -191,7 +206,7 @@ export const verificationValueSchema = z
  * @see https://datatracker.ietf.org/doc/html/rfc7591#section-2
  */
 export const clientRegistrationRequestSchema = z.object({
-	redirect_uris: z.array(SafeUrlSchema).min(1).optional(),
+	redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 	scope: z.string().optional(),
 	client_name: z
 		.string()
@@ -205,7 +220,7 @@ export const clientRegistrationRequestSchema = z.object({
 	software_id: z.string().optional(),
 	software_version: z.string().optional(),
 	software_statement: z.string().optional(),
-	post_logout_redirect_uris: z.array(SafeUrlSchema).min(1).optional(),
+	post_logout_redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 	backchannel_logout_uri: SafeUrlSchema.optional(),
 	backchannel_logout_session_required: z.boolean().optional(),
 	frontchannel_logout_uri: SafeUrlSchema.optional(),
@@ -219,8 +234,11 @@ export const clientRegistrationRequestSchema = z.object({
 	// client authentication.
 	application_type: z.enum(["web", "native"]).optional(),
 	subject_type: z.enum(["public", "pairwise"]).optional(),
+	id_token_signed_response_alg: z.string().trim().min(1).optional(),
 	// RFC 9449 §5.2: client asks for DPoP-bound access tokens.
 	dpop_bound_access_tokens: z.boolean().optional(),
+	// RFC 9126 §6: client accepts authorization requests only through PAR.
+	require_pushed_authorization_requests: z.boolean().optional(),
 	// RFC 7591 §2 extension: declare the RFC 8707 resource indicators this client
 	// will request. Each must be a valid resource URI matching an existing
 	// oauthResource row; the registration handler links them on success.

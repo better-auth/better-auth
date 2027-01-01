@@ -82,6 +82,12 @@ export interface ClientAssertionContext {
 	clientId: string;
 	tokenEndpoint: string;
 	grantType: ClientAssertionGrantType;
+	/**
+	 * The authorization server's issuer identifier, when the caller knows it,
+	 * for example from discovery. FAPI 2.0 and RFC 10070 require it as the
+	 * assertion audience.
+	 */
+	issuer?: string | undefined;
 }
 
 export type ClientAssertionGetter = (
@@ -99,6 +105,20 @@ export interface PrivateKeyJwtClientAssertionGetterOptions {
 	algorithm?: PrivateKeyJwtSigningAlgorithm;
 	/** Assertion lifetime in seconds. @default 120 */
 	expiresIn?: number;
+	/**
+	 * The `aud` claim of the assertion.
+	 *
+	 * - `"issuer"`: the authorization server's issuer identifier, as FAPI 2.0
+	 *   and RFC 10070 §4 require. Signing fails when the caller does not
+	 *   provide the issuer.
+	 * - `"token_endpoint"`: the token endpoint URL. Use it only for an
+	 *   authorization server that accepts nothing else.
+	 *
+	 * When omitted, the assertion is signed for the issuer when the caller
+	 * provides it, for example from the provider's discovery document. When no
+	 * issuer is known, it falls back to the token endpoint URL.
+	 */
+	audience?: "token_endpoint" | "issuer";
 }
 
 /**
@@ -108,10 +128,17 @@ export interface PrivateKeyJwtClientAssertionGetterOptions {
  *
  * - iss=clientId
  * - sub=clientId
- * - aud=tokenEndpoint
+ * - aud=audience, or tokenEndpoint when no audience is given
  * - exp=now + 120s
  * - jti=unique
  * - iat=now
+ *
+ * The JOSE header sets `typ` to `client-authentication+jwt` (RFC 10070 §4)
+ * only when `aud` is the known `issuer`. Every other assertion, such as one
+ * signed for a token endpoint URL that is not the issuer or one signed
+ * without a known `issuer`, gets `typ: "JWT"`. The explicit type signals RFC 10070 compliance, which
+ * requires the issuer as the sole audience, and some authorization servers
+ * enforce that audience when they see it.
  */
 export async function signPrivateKeyJwtClientAssertion({
 	clientId,
@@ -121,9 +148,17 @@ export async function signPrivateKeyJwtClientAssertion({
 	kid,
 	algorithm,
 	expiresIn = 120,
+	audience = tokenEndpoint,
+	issuer,
 }: {
 	clientId: string;
 	tokenEndpoint: string;
+	audience?: string;
+	/**
+	 * The authorization server's issuer identifier, when known. It does not set
+	 * the audience; it decides the `typ` header.
+	 */
+	issuer?: string | undefined;
 	privateKeyJwk?: JsonWebKey;
 	privateKeyPem?: string;
 	kid?: string;
@@ -147,7 +182,13 @@ export async function signPrivateKeyJwtClientAssertion({
 	const now = Math.floor(Date.now() / 1000);
 	const jti = crypto.randomUUID();
 
-	const header: JWTHeaderParameters = { alg: resolvedAlg, typ: "JWT" };
+	const header: JWTHeaderParameters = {
+		alg: resolvedAlg,
+		typ:
+			issuer !== undefined && audience === issuer
+				? "client-authentication+jwt"
+				: "JWT",
+	};
 	if (resolvedKid) {
 		header.kid = resolvedKid;
 	}
@@ -156,7 +197,7 @@ export async function signPrivateKeyJwtClientAssertion({
 		.setProtectedHeader(header)
 		.setIssuer(clientId)
 		.setSubject(clientId)
-		.setAudience(tokenEndpoint)
+		.setAudience(audience)
 		.setIssuedAt(now)
 		.setExpirationTime(now + expiresIn)
 		.setJti(jti)
@@ -179,16 +220,33 @@ export function createPrivateKeyJwtClientAssertionGetter(
 		privateKeyPem: options.privateKeyPem,
 		algorithm: options.algorithm,
 	});
-	return ({ clientId, tokenEndpoint }) =>
-		signPrivateKeyJwtClientAssertion({
+	if (
+		options.audience !== undefined &&
+		options.audience !== "token_endpoint" &&
+		options.audience !== "issuer"
+	) {
+		throw new Error(
+			`Unsupported private_key_jwt audience: ${String(options.audience)}. Use "token_endpoint" or "issuer".`,
+		);
+	}
+	return async ({ clientId, tokenEndpoint, issuer }) => {
+		if (options.audience === "issuer" && !issuer) {
+			throw new Error(
+				'private_key_jwt audience "issuer" requires the authorization server issuer as `issuer` in the client assertion context. Generic OAuth sets it from the provider\'s discovery document; other callers must pass it themselves.',
+			);
+		}
+		return signPrivateKeyJwtClientAssertion({
 			clientId,
 			tokenEndpoint,
+			audience: options.audience === "token_endpoint" ? undefined : issuer,
+			issuer,
 			privateKeyJwk: options.privateKeyJwk,
 			privateKeyPem: options.privateKeyPem,
 			kid: options.kid,
 			algorithm: options.algorithm,
 			expiresIn: options.expiresIn,
 		});
+	};
 }
 
 /**

@@ -6,9 +6,17 @@ import {
 } from "node:crypto";
 import type { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
+import { inflateRawSync } from "node:zlib";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
+import { createPlaceholderEmail } from "@better-auth/core/utils/email";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { betterFetch } from "@better-fetch/fetch";
-import type { Account, DBTransactionAdapter, User } from "better-auth";
+import type {
+	Account,
+	DBTransactionAdapter,
+	User,
+	Verification,
+} from "better-auth";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { APIError } from "better-auth/api";
@@ -39,12 +47,21 @@ import { getMigrations } from "../../better-auth/src/db/get-migration";
 import { getAuthStateVerificationIdentifier } from "../../better-auth/src/state";
 import { sso, validateSAMLTimestamp } from ".";
 import { ssoClient } from "./client";
-import { DEFAULT_CLOCK_SKEW_MS } from "./constants";
+import {
+	DEFAULT_CLOCK_SKEW_MS,
+	SAML_EMAIL_NAME_ID_FORMAT,
+	USED_ASSERTION_KEY_PREFIX,
+} from "./constants";
 import { computeSSOProviderReference } from "./provider-reference";
 import { findSAMLProvider } from "./routes/helpers";
 import { getSafeRedirectUrl } from "./routes/saml-pipeline";
+import { readSAMLEmail } from "./saml";
 import { saml } from "./samlify";
-import type { SSOOptions, SSOUserResolutionInput } from "./types";
+import type {
+	SSOOptions,
+	SSOProfileMappingInput,
+	SSOUserResolutionInput,
+} from "./types";
 import { normalizePem } from "./utils";
 
 const spMetadata = `
@@ -372,7 +389,13 @@ interface MockSAMLTemplateOverrides {
 	audience?: string;
 	destination?: string;
 	inResponseTo?: string;
+	nameID?: string;
+	nameIDFormat?: string;
 	subjectRecipient?: string;
+	/** `NotOnOrAfter` for `Conditions`; an empty string omits the attribute. */
+	conditionsNotOnOrAfter?: string;
+	/** `NotOnOrAfter` for bearer `SubjectConfirmationData`; an empty string omits it. */
+	subjectConfirmationNotOnOrAfter?: string;
 }
 
 const createTemplateCallback =
@@ -409,10 +432,13 @@ const createTemplateCallback =
 			AssertionConsumerServiceURL: assertionConsumerServiceUrl,
 			StatusCode: "urn:oasis:names:tc:SAML:2.0:status:Success",
 			ConditionsNotBefore: now.toISOString(),
-			ConditionsNotOnOrAfter: fiveMinutesLater.toISOString(),
-			SubjectConfirmationDataNotOnOrAfter: fiveMinutesLater.toISOString(),
-			NameIDFormat: selectedNameIDFormat,
-			NameID: email,
+			ConditionsNotOnOrAfter:
+				overrides.conditionsNotOnOrAfter ?? fiveMinutesLater.toISOString(),
+			SubjectConfirmationDataNotOnOrAfter:
+				overrides.subjectConfirmationNotOnOrAfter ??
+				fiveMinutesLater.toISOString(),
+			NameIDFormat: overrides.nameIDFormat ?? selectedNameIDFormat,
+			NameID: overrides.nameID ?? email,
 			InResponseTo: overrides.inResponseTo ?? "null",
 			AuthnStatement: "",
 			attrFirstName: "Test",
@@ -422,7 +448,10 @@ const createTemplateCallback =
 
 		return {
 			id,
-			context: saml.SamlLib.replaceTagsByValue(template, tagValues),
+			context: saml.SamlLib.replaceTagsByValue(template, tagValues).replaceAll(
+				' NotOnOrAfter=""',
+				"",
+			),
 		};
 	};
 
@@ -592,7 +621,13 @@ const createMockSAMLIdP = (port: number, options: MockIdPOptions = {}) => {
 					: typeof requestId === "string"
 						? requestId
 						: "null",
+				nameID: queryValue(req.query.nameID),
+				nameIDFormat: queryValue(req.query.nameIDFormat),
 				subjectRecipient: queryValue(req.query.recipient),
+				conditionsNotOnOrAfter: queryValue(req.query.conditionsNotOnOrAfter),
+				subjectConfirmationNotOnOrAfter: queryValue(
+					req.query.confirmationNotOnOrAfter,
+				),
 			};
 			const { context, entityEndpoint } = (await idp.createLoginResponse(
 				sp,
@@ -1717,6 +1752,64 @@ describe("SAML SSO", async () => {
 		});
 	});
 
+	it("should enforce the provider cap when more providers exist than findMany returns", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ providersLimit: 2 })],
+			advanced: { database: { defaultFindManyLimit: 1 } },
+		});
+		const { headers, user } = await signInWithTestUser();
+
+		const registerBody = (providerId: string) => ({
+			providerId,
+			issuer: "http://localhost:8081",
+			domain: "http://localhost:8081",
+			samlConfig: {
+				entryPoint: sharedMockIdP.metadataUrl,
+				cert: certificate,
+				idpMetadata: mockIdentityProviderMetadata,
+				wantAssertionsSigned: false,
+				signatureAlgorithm: "sha256",
+				digestAlgorithm: "sha256",
+				spMetadata: {
+					metadata: spMetadata,
+				},
+			},
+		});
+
+		await auth.api.registerSSOProvider({
+			body: registerBody("saml-provider-1"),
+			headers,
+		});
+		await auth.api.registerSSOProvider({
+			body: registerBody("saml-provider-2"),
+			headers,
+		});
+
+		const context = await auth.$context;
+		const listedProviders = await context.adapter.findMany({
+			model: "ssoProvider",
+			where: [{ field: "userId", value: user.id }],
+		});
+		const providerCount = await context.adapter.count({
+			model: "ssoProvider",
+			where: [{ field: "userId", value: user.id }],
+		});
+		expect(listedProviders).toHaveLength(1);
+		expect(providerCount).toBe(2);
+
+		await expect(
+			auth.api.registerSSOProvider({
+				body: registerBody("saml-provider-3"),
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "FORBIDDEN",
+			body: {
+				message: "You have reached the maximum number of SSO providers",
+			},
+		});
+	});
+
 	it("should reject registration when no cert source is provided", async () => {
 		const { auth, signInWithTestUser } = await getTestInstance({
 			plugins: [sso()],
@@ -2496,6 +2589,392 @@ describe("SAML SSO", async () => {
 		expect(response.status).toBe(302);
 		const redirectLocation = response.headers.get("location") || "";
 		expect(redirectLocation).toContain("error=invalid_saml_response");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10209
+	 */
+	describe("profiles without an email attribute", () => {
+		const PERSISTENT_NAME_ID_FORMAT =
+			"urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+
+		describe("readSAMLEmail", () => {
+			const from =
+				(attributes: Record<string, string>) =>
+				(name: string): string | undefined =>
+					attributes[name];
+			const nameID = "nameid-user@example.com";
+
+			it.each([
+				"http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+				"mail",
+				"urn:oid:0.9.2342.19200300.100.1.3",
+			])("falls back to the %s attribute", (name) => {
+				expect(
+					readSAMLEmail(from({ [name]: "user@example.com" }), {
+						nameID: "opaque",
+						nameIDFormat: PERSISTENT_NAME_ID_FORMAT,
+					}),
+				).toBe("user@example.com");
+			});
+
+			it("prefers the email attribute, then an emailAddress NameID, over the fallbacks", () => {
+				expect(
+					readSAMLEmail(
+						from({ email: "email@example.com", mail: "mail@example.com" }),
+						{},
+					),
+				).toBe("email@example.com");
+				expect(
+					readSAMLEmail(from({ mail: "mail@example.com" }), {
+						nameID,
+						nameIDFormat: SAML_EMAIL_NAME_ID_FORMAT,
+					}),
+				).toBe(nameID);
+			});
+
+			it("reads only the mapped attribute when one is set", () => {
+				expect(
+					readSAMLEmail(
+						from({ email: "default@example.com", mail: "mail@example.com" }),
+						{ mappedAttribute: "workEmail" },
+					),
+				).toBeUndefined();
+			});
+
+			it("uses the NameID only when its Format is emailAddress", () => {
+				expect(
+					readSAMLEmail(from({}), {
+						nameID,
+						nameIDFormat: SAML_EMAIL_NAME_ID_FORMAT,
+					}),
+				).toBe(nameID);
+				expect(readSAMLEmail(from({}), { nameID })).toBeUndefined();
+			});
+		});
+
+		async function signInWithNameID(
+			options: SSOOptions,
+			nameID: string,
+			nameIDFormat: string,
+			logs: unknown[][] = [],
+		) {
+			const { auth, signInWithTestUser } = await getTestInstance({
+				logger: {
+					level: "error",
+					log: (...entry: unknown[]) => {
+						logs.push(entry);
+					},
+				},
+				plugins: [sso({ ...options, saml: { allowIdpInitiated: true } })],
+			});
+			const { headers } = await signInWithTestUser();
+			await auth.api.registerSSOProvider({
+				body: {
+					providerId: "nameid-provider",
+					issuer: "http://localhost:8081",
+					domain: "http://localhost:8081",
+					samlConfig: {
+						entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+						cert: certificate,
+						wantAssertionsSigned: false,
+						signatureAlgorithm: "sha256",
+						digestAlgorithm: "sha256",
+						idpMetadata: { metadata: idpMetadata },
+						spMetadata: { metadata: spMetadata },
+						// The mock IdP sends no `mail` attribute.
+						mapping: { email: "mail", name: "displayName" },
+					},
+				},
+				headers,
+			});
+			const idpResponseUrl = new URL(
+				"http://localhost:8081/api/sso/saml2/idp/post",
+			);
+			idpResponseUrl.searchParams.set("idpInitiated", "true");
+			idpResponseUrl.searchParams.set("nameID", nameID);
+			idpResponseUrl.searchParams.set("nameIDFormat", nameIDFormat);
+			let samlResponse: MockSAMLResponse | undefined;
+			await betterFetch(idpResponseUrl.toString(), {
+				onSuccess: async (context) => {
+					samlResponse = (await context.data) as MockSAMLResponse;
+				},
+			});
+			const response = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/sso/saml2/sp/acs/nameid-provider",
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							SAMLResponse: samlResponse!.samlResponse,
+						}),
+					},
+				),
+			);
+			const context = await auth.$context;
+			const users = await context.adapter.findMany<{
+				email: string;
+				emailVerified: boolean;
+				name: string;
+			}>({ model: "user" });
+			const accounts = await context.adapter.findMany<{
+				accountId: string;
+				providerId: string;
+			}>({
+				model: "account",
+				where: [{ field: "providerId", value: "nameid-provider" }],
+			});
+			return {
+				location: response.headers.get("location") ?? "",
+				ssoUsers: users.filter((user) => user.email !== "test@test.com"),
+				ssoAccountIds: accounts.map((account) => account.accountId),
+			};
+		}
+
+		it.each([
+			PERSISTENT_NAME_ID_FORMAT,
+			"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+			"urn:oasis:names:tc:SAML:2.0:nameid-format:emailAddress",
+		])(
+			"does not use an email-valued NameID with Format %s as the email",
+			async (format) => {
+				const { location, ssoUsers } = await signInWithNameID(
+					{},
+					"nameid-user@example.com",
+					format,
+				);
+
+				expect(location).toContain("error=missing_user_info");
+				expect(ssoUsers).toEqual([]);
+			},
+		);
+
+		it("uses an emailAddress-format NameID as the email", async () => {
+			const { location, ssoUsers } = await signInWithNameID(
+				{},
+				"nameid-user@example.com",
+				SAML_EMAIL_NAME_ID_FORMAT,
+			);
+
+			expect(location).not.toContain("error=");
+			expect(ssoUsers).toEqual([
+				expect.objectContaining({
+					email: "nameid-user@example.com",
+					name: "nameid-user@example.com",
+				}),
+			]);
+		});
+
+		it("does not use an opaque NameID as the name", async () => {
+			let providerName: string | undefined = "unset";
+			const { location, ssoUsers } = await signInWithNameID(
+				{
+					mapProfileToUser: (input) => {
+						providerName = input.providerUser.name;
+						return {
+							email: "opaque-user@example.com",
+							name: input.providerUser.name ?? "Member",
+						};
+					},
+				},
+				"a1b2c3d4-opaque",
+				PERSISTENT_NAME_ID_FORMAT,
+			);
+
+			expect(location).not.toContain("error=");
+			expect(providerName).toBeUndefined();
+			expect(ssoUsers).toEqual([expect.objectContaining({ name: "Member" })]);
+		});
+
+		it("logs the NameID Format and the fix when a NameID is not used as the email", async () => {
+			const logs: unknown[][] = [];
+			await signInWithNameID(
+				{},
+				"nameid-user@example.com",
+				"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+				logs,
+			);
+
+			expect(logs).toContainEqual([
+				"error",
+				expect.stringContaining("set samlConfig.mapping.email"),
+				expect.objectContaining({
+					providerId: "nameid-provider",
+					nameIDFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+				}),
+			]);
+		});
+
+		describe("the provisioning docs' email-valued NameID recipe", () => {
+			const NAME_ID_EMAIL_PROVIDERS = new Set(["nameid-provider"]);
+			const UNSPECIFIED_NAME_ID_FORMATS = [
+				undefined,
+				"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+				"urn:oasis:names:tc:SAML:1.0:nameid-format:unspecified",
+			];
+			const recipe: SSOOptions["mapProfileToUser"] = (input) =>
+				input.protocol === "saml" &&
+				NAME_ID_EMAIL_PROVIDERS.has(input.providerId) &&
+				!input.providerUser.email &&
+				UNSPECIFIED_NAME_ID_FORMATS.includes(input.nameIDFormat) &&
+				input.nameID.includes("@")
+					? { email: input.nameID }
+					: {};
+
+			it("uses an email-valued unspecified NameID as the email", async () => {
+				const { location, ssoUsers } = await signInWithNameID(
+					{ mapProfileToUser: recipe },
+					"Nameid-User@example.com",
+					"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+				);
+
+				expect(location).not.toContain("error=");
+				expect(ssoUsers).toEqual([
+					expect.objectContaining({
+						email: "nameid-user@example.com",
+						emailVerified: false,
+					}),
+				]);
+			});
+
+			it("still rejects a persistent NameID", async () => {
+				const { location, ssoUsers } = await signInWithNameID(
+					{ mapProfileToUser: recipe },
+					"nameid-user@example.com",
+					PERSISTENT_NAME_ID_FORMAT,
+				);
+
+				expect(location).toContain("error=missing_user_info");
+				expect(ssoUsers).toEqual([]);
+			});
+		});
+
+		it("redirects with an error when mapProfileToUser returns an email that is not an address", async () => {
+			const logs: unknown[][] = [];
+			const { location, ssoUsers } = await signInWithNameID(
+				{
+					mapProfileToUser: (input) => ({
+						email: input.protocol === "saml" ? input.nameID : undefined,
+					}),
+				},
+				"a1b2c3d4-opaque",
+				PERSISTENT_NAME_ID_FORMAT,
+				logs,
+			);
+
+			expect(location).toContain("error=SSO_PROFILE_MAPPING_FAILED");
+			expect(ssoUsers).toEqual([]);
+			expect(logs).toContainEqual([
+				"error",
+				"SSO profile mapper returned an invalid profile",
+				{ providerId: "nameid-provider", protocol: "saml" },
+			]);
+		});
+
+		it("keeps the signed NameID as the account ID when mapProfileToUser mutates its input", async () => {
+			const { location, ssoAccountIds } = await signInWithNameID(
+				{
+					mapProfileToUser: (input) => {
+						input.accountKey.accountId = "attacker-chosen-subject";
+						return { email: "mutating@example.com" };
+					},
+				},
+				"a1b2c3d4-opaque",
+				PERSISTENT_NAME_ID_FORMAT,
+			);
+
+			expect(location).not.toContain("error=");
+			expect(ssoAccountIds).toEqual(["a1b2c3d4-opaque"]);
+		});
+
+		it("redirects with an error when mapProfileToUser throws", async () => {
+			const logs: unknown[][] = [];
+			const thrown = new Error("directory unavailable");
+			const { location, ssoUsers } = await signInWithNameID(
+				{
+					mapProfileToUser: () => {
+						throw thrown;
+					},
+				},
+				"nameid-user@example.com",
+				SAML_EMAIL_NAME_ID_FORMAT,
+				logs,
+			);
+
+			expect(logs).toContainEqual([
+				"error",
+				"SSO profile mapping failed",
+				{ providerId: "nameid-provider", protocol: "saml", error: thrown },
+			]);
+
+			expect(location).toContain("error=SSO_PROFILE_MAPPING_FAILED");
+			expect(location).not.toContain("directory");
+			expect(ssoUsers).toEqual([]);
+		});
+
+		it("rejects the sign-in when mapProfileToUser discards the email", async () => {
+			const logs: unknown[][] = [];
+			const { location, ssoUsers } = await signInWithNameID(
+				{ mapProfileToUser: () => ({ email: null }) },
+				"nameid-user@example.com",
+				SAML_EMAIL_NAME_ID_FORMAT,
+				logs,
+			);
+
+			expect(logs).toContainEqual([
+				"error",
+				"mapProfileToUser refused the email the SAML provider sent",
+				expect.objectContaining({ providerId: "nameid-provider" }),
+			]);
+
+			expect(location).toContain("error=missing_user_info");
+			expect(ssoUsers).toEqual([]);
+		});
+
+		it("creates the user with the email returned by mapProfileToUser", async () => {
+			let mappingInput: SSOProfileMappingInput | undefined;
+			let provisionedUserInfo: Record<string, unknown> | undefined;
+			const { location, ssoUsers } = await signInWithNameID(
+				{
+					provisionUser: async ({ userInfo }) => {
+						provisionedUserInfo = userInfo;
+					},
+					mapProfileToUser(input) {
+						mappingInput = input;
+						return {
+							email:
+								input.providerUser.email ??
+								createPlaceholderEmail({
+									identifier: input.accountKey.accountId,
+									namespace: input.providerId,
+								}),
+						};
+					},
+				},
+				"a1b2c3d4-opaque",
+				PERSISTENT_NAME_ID_FORMAT,
+			);
+
+			expect(location).not.toContain("error=");
+			expect(mappingInput).toMatchObject({
+				protocol: "saml",
+				providerId: "nameid-provider",
+				accountKey: { accountId: "a1b2c3d4-opaque" },
+				nameID: "a1b2c3d4-opaque",
+				nameIDFormat: PERSISTENT_NAME_ID_FORMAT,
+			});
+			expect(mappingInput?.providerUser.email).toBeUndefined();
+			expect(ssoUsers).toEqual([
+				expect.objectContaining({
+					email: "a1b2c3d4-opaque@nameid-provider.placeholder.invalid",
+					emailVerified: false,
+				}),
+			]);
+			expect(provisionedUserInfo?.email).toBe(
+				"a1b2c3d4-opaque@nameid-provider.placeholder.invalid",
+			);
+		});
 	});
 
 	it("should allow unsolicited SAML response when allowIdpInitiated is explicitly true", async () => {
@@ -4345,6 +4824,10 @@ describe("SAML SSO - Timestamp Validation", () => {
 		});
 	});
 
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf#page=23
+	 * @see https://tc39.es/ecma262/multipage/numbers-and-dates.html#sec-number.isfinite
+	 */
 	describe("Custom clock skew configuration", () => {
 		it("should use custom clockSkew when provided", () => {
 			const twoSecondsAgo = new Date(Date.now() - 2 * 1000).toISOString();
@@ -4375,6 +4858,39 @@ describe("SAML SSO - Timestamp Validation", () => {
 				validateSAMLTimestamp({ notOnOrAfter: sixMinutesAgo }),
 			).toThrow("SAML assertion has expired");
 		});
+
+		it("should allow no clock skew when clockSkew is 0", () => {
+			const oneSecondAgo = new Date(Date.now() - 1000).toISOString();
+			const oneMinuteFromNow = new Date(Date.now() + 60 * 1000).toISOString();
+
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter: oneSecondAgo }, { clockSkew: 0 }),
+			).toThrow("SAML assertion has expired");
+			expect(() =>
+				validateSAMLTimestamp(
+					{ notOnOrAfter: oneMinuteFromNow },
+					{ clockSkew: 0 },
+				),
+			).not.toThrow();
+		});
+
+		it.each([
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			-1,
+			"60000" as unknown as number,
+			null as unknown as number,
+		])("should reject a clockSkew of %o", (clockSkew) => {
+			const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+			for (const conditions of [{ notOnOrAfter: tenMinutesAgo }, undefined]) {
+				const validate = () => validateSAMLTimestamp(conditions, { clockSkew });
+				expect(validate).toThrow(TypeError);
+				expect(validate).toThrow(
+					"SAML clockSkew must be a finite, nonnegative number",
+				);
+			}
+		});
 	});
 
 	describe("Malformed timestamp handling", () => {
@@ -4388,6 +4904,19 @@ describe("SAML SSO - Timestamp Validation", () => {
 			expect(() =>
 				validateSAMLTimestamp({ notOnOrAfter: "invalid-timestamp" }),
 			).toThrow("SAML assertion has invalid NotOnOrAfter timestamp");
+		});
+
+		/**
+		 * @see https://tc39.es/ecma262/#sec-timeclip
+		 */
+		it("rejects a replay expiry outside the Date range after clock skew", () => {
+			const notOnOrAfter = new Date(8_640_000_000_000_000).toISOString();
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter }, { clockSkew: 1 }),
+			).toThrow("SAML assertion has invalid NotOnOrAfter timestamp");
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter }, { clockSkew: 0 }),
+			).not.toThrow();
 		});
 
 		it("should treat empty string timestamps as missing (falsy values)", () => {
@@ -4829,6 +5358,77 @@ describe("SAML SSO - Assertion Replay Protection", () => {
 		expect(replayLocation).toContain("error=replay_detected");
 	});
 
+	/**
+	 * A character reference spells the same attribute value, so the signature
+	 * still verifies and the replay key must not change.
+	 * @see https://www.w3.org/TR/xml/#sec-references
+	 */
+	it("should reject a replay that re-spells the assertion ID with character references", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ saml: { enableInResponseToValidation: false } })],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId: "respelled-replay-provider",
+				issuer: "http://localhost:8081",
+				domain: "http://localhost:8081",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: certificate,
+					wantAssertionsSigned: false,
+					signatureAlgorithm: "sha256",
+					digestAlgorithm: "sha256",
+					idpMetadata: { metadata: idpMetadata },
+					spMetadata: { metadata: spMetadata },
+					identifierFormat:
+						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				},
+			},
+			headers,
+		});
+
+		const { data } = await betterFetch<{ samlResponse: string }>(
+			"http://localhost:8081/api/sso/saml2/idp/post",
+		);
+		if (!data) throw new Error("mock IdP returned no SAML response");
+		const xml = Buffer.from(data.samlResponse, "base64").toString();
+		const respelled = xml.replace(
+			/(<saml:Assertion ID=")(.)/,
+			(_, prefix: string, first: string) =>
+				`${prefix}&#${first.charCodeAt(0)};`,
+		);
+		expect(respelled).not.toBe(xml);
+
+		const submit = (body: string) =>
+			auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/sso/saml2/sp/acs/respelled-replay-provider",
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							SAMLResponse: Buffer.from(body).toString("base64"),
+						}),
+					},
+				),
+			);
+
+		const first = await submit(xml);
+		expect(first.status).toBe(302);
+		expect(first.headers.get("location")).not.toContain("error");
+		expect(
+			parseSetCookieHeader(first.headers.get("set-cookie") ?? "").get(
+				"better-auth.session_token",
+			)?.value,
+		).toBeDefined();
+
+		const replay = await submit(respelled);
+		expect(replay.headers.get("location") || "").toContain(
+			"error=replay_detected",
+		);
+	});
+
 	it("should reject replayed SAML assertion on ACS endpoint", async () => {
 		const { auth, signInWithTestUser } = await getTestInstance({
 			plugins: [sso({ saml: { enableInResponseToValidation: false } })],
@@ -5152,6 +5752,160 @@ describe("SAML SSO - Assertion Replay Protection", () => {
 
 		expect(succeeded).toHaveLength(1);
 		expect(replayed).toHaveLength(1);
+	});
+});
+
+/**
+ * The Web Browser SSO profile requires `NotOnOrAfter` on bearer
+ * `SubjectConfirmationData`, and the SP keeps used assertion IDs for as long as
+ * that `NotOnOrAfter` allows the assertion to be delivered.
+ * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf (§4.1.4.2, §4.1.4.3, §4.1.4.5)
+ */
+describe("SAML SSO - Bearer SubjectConfirmationData NotOnOrAfter", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function setup(providerId: string) {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ saml: { allowIdpInitiated: true } })],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId,
+				issuer: "http://localhost:8081",
+				domain: "http://localhost:8081",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: certificate,
+					wantAssertionsSigned: false,
+					signatureAlgorithm: "sha256",
+					digestAlgorithm: "sha256",
+					idpMetadata: { metadata: idpMetadata },
+					spMetadata: { metadata: spMetadata },
+					identifierFormat:
+						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				},
+			},
+			headers,
+		});
+		const issue = async (validity: {
+			conditions?: string;
+			confirmation?: string;
+		}) => {
+			const query = new URLSearchParams({
+				idpInitiated: "true",
+				conditionsNotOnOrAfter: validity.conditions ?? "",
+				confirmationNotOnOrAfter: validity.confirmation ?? "",
+			});
+			const { data } = await betterFetch<{ samlResponse: string }>(
+				`http://localhost:8081/api/sso/saml2/idp/post?${query}`,
+			);
+			if (!data) throw new Error("mock IdP returned no SAML response");
+			return data.samlResponse;
+		};
+		const submit = (samlResponse: string) =>
+			auth.handler(
+				new Request(
+					`http://localhost:3000/api/auth/sso/saml2/sp/acs/${providerId}`,
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							SAMLResponse: samlResponse,
+						}),
+					},
+				),
+			);
+		return { auth, issue, submit };
+	}
+
+	const minutesFromNow = (minutes: number) =>
+		new Date(Date.now() + minutes * 60 * 1000).toISOString();
+
+	it("rejects a bearer assertion without SubjectConfirmationData NotOnOrAfter", async () => {
+		const { issue, submit } = await setup("scd-missing-provider");
+		const response = await submit(await issue({}));
+
+		const location = response.headers.get("location") || "";
+		expect(location).toContain("error=invalid_saml_response");
+		expect(new URL(location).searchParams.get("error_description")).toBe(
+			"SAML bearer SubjectConfirmationData is missing NotOnOrAfter",
+		);
+		expect(response.headers.get("set-cookie") ?? "").not.toContain(
+			"better-auth.session_token=",
+		);
+	});
+
+	it("rejects a bearer assertion whose SubjectConfirmationData NotOnOrAfter has passed", async () => {
+		const { issue, submit } = await setup("scd-expired-provider");
+		const response = await submit(
+			await issue({ confirmation: minutesFromNow(-10) }),
+		);
+
+		const location = response.headers.get("location") || "";
+		expect(location).toContain("error=invalid_saml_response");
+		expect(new URL(location).searchParams.get("error_description")).toBe(
+			"SAML bearer SubjectConfirmationData has expired",
+		);
+	});
+
+	it.each([
+		{ confirmation: 10, conditions: 30, earliest: 10 },
+		{ confirmation: 30, conditions: 10, earliest: 10 },
+		{ confirmation: 30, conditions: undefined, earliest: 30 },
+	])(
+		"retains the assertion ID through the earlier deadline plus skew (bearer $confirmation, Conditions $conditions)",
+		async ({ confirmation, conditions, earliest }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const { auth, issue, submit } = await setup("scd-expiry-provider");
+			const response = await submit(
+				await issue({
+					confirmation: minutesFromNow(confirmation),
+					...(conditions === undefined
+						? {}
+						: { conditions: minutesFromNow(conditions) }),
+				}),
+			);
+			expect(response.headers.get("location")).not.toContain("error");
+			const { adapter } = await auth.$context;
+			const records = await adapter.findMany<{
+				identifier: string;
+				expiresAt: Date;
+			}>({ model: "verification" });
+			const reservations = records.filter(({ identifier }) =>
+				identifier.startsWith(USED_ASSERTION_KEY_PREFIX),
+			);
+			expect(reservations).toHaveLength(1);
+			expect(reservations[0]?.expiresAt).toEqual(
+				new Date(Date.now() + earliest * 60_000 + DEFAULT_CLOCK_SKEW_MS),
+			);
+		},
+	);
+
+	it("rejects an IdP-initiated replay for as long as SubjectConfirmationData NotOnOrAfter allows delivery", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const { auth, issue, submit } = await setup("scd-replay-provider");
+		const assertion = await issue({ confirmation: minutesFromNow(60) });
+
+		const first = await submit(assertion);
+		expect(first.headers.get("location") || "").not.toContain("error");
+		expect(
+			parseSetCookieHeader(first.headers.get("set-cookie") ?? "").get(
+				"better-auth.session_token",
+			)?.value,
+		).toBeDefined();
+
+		vi.setSystemTime(Date.now() + 30 * 60 * 1000);
+		// Any verification lookup runs the periodic sweep of expired rows, as
+		// other sign-in traffic would.
+		const context = await auth.$context;
+		await context.internalAdapter.findVerificationValue("saml-sweep-trigger");
+		const replay = await submit(assertion);
+		expect(replay.headers.get("location") || "").toContain(
+			"error=replay_detected",
+		);
 	});
 });
 
@@ -6031,7 +6785,7 @@ describe("SAML Single Logout (SLO)", () => {
 			const logoutRequest = idp.createLogoutRequest(
 				sp,
 				saml.Constants.wording.binding.redirect,
-				{ nameID: "test@email.com" },
+				{ logoutNameID: "test@email.com" },
 				"http://localhost:8081/after-logout",
 			) as { context: string };
 
@@ -6627,6 +7381,10 @@ describe("SAML user resolution HTTP", () => {
 		return { response, body: (await response.json()) as ResponseBody };
 	}
 
+	type SAMLConfiguration = NonNullable<
+		NonNullable<SSOOptions["defaultSSO"]>[number]["samlConfig"]
+	>;
+
 	function persistedSAMLConfiguration() {
 		return {
 			issuer: "https://service.example.com/saml",
@@ -6640,15 +7398,14 @@ describe("SAML user resolution HTTP", () => {
 			},
 			identifierFormat:
 				"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
-		} satisfies NonNullable<
-			NonNullable<SSOOptions["defaultSSO"]>[number]["samlConfig"]
-		>;
+		} satisfies SAMLConfiguration;
 	}
 
 	async function createSAMLUserResolutionInstance(
 		options: SSOOptions,
 		authOptions: Record<string, unknown> = {},
-		samlConfiguration = persistedSAMLConfiguration(),
+		samlConfiguration: SAMLConfiguration = persistedSAMLConfiguration(),
+		adapter: "kysely" | "memory" | "mongodb" = "kysely",
 	) {
 		const sqlite = new DatabaseSync(":memory:");
 		const database = new Kysely({
@@ -6660,11 +7417,22 @@ describe("SAML user resolution HTTP", () => {
 		const instance = await getHttpTestInstance(
 			{
 				...authOptions,
-				database: {
-					db: database,
-					type: "sqlite",
-					transaction: true,
-				},
+				...(adapter === "kysely" && {
+					database: {
+						db: database,
+						type: "sqlite",
+						transaction: true,
+					},
+				}),
+				...(adapter === "memory" && {
+					database: memoryAdapter({
+						user: [],
+						session: [],
+						account: [],
+						verification: [],
+						ssoProvider: [],
+					}),
+				}),
 				plugins: [
 					sso({
 						...options,
@@ -6673,11 +7441,16 @@ describe("SAML user resolution HTTP", () => {
 				],
 				trustedOrigins: ["http://localhost:8081"],
 			},
-			{ disableTestUser: true, testWith: "sqlite" },
+			{
+				disableTestUser: true,
+				testWith: adapter === "mongodb" ? "mongodb" : "sqlite",
+			},
 		);
 		deferredCleanups.push(() => instance.server.close());
-		const migrations = await getMigrations(instance.auth.options);
-		await migrations.runMigrations();
+		if (adapter === "kysely") {
+			const migrations = await getMigrations(instance.auth.options);
+			await migrations.runMigrations();
+		}
 
 		const context = await instance.auth.$context;
 		const providerOwner = await context.adapter.create<User>({
@@ -7731,6 +8504,361 @@ describe("SAML user resolution HTTP", () => {
 		expect(await instance.db.count({ model: "account", where: [] })).toBe(0);
 		expect(await instance.db.count({ model: "session", where: [] })).toBe(0);
 	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf SAML Profiles §4.4 (Single Logout Profile)
+	 */
+	describe("SAML Single Logout without a stored SAML session record", () => {
+		// The IdP metadata XML advertises a Redirect SingleLogoutService.
+		const sloSAMLConfiguration = () => ({
+			...persistedSAMLConfiguration(),
+			idpMetadata: { metadata: idpMetadata },
+		});
+
+		it("identifies the principal by the assertion's NameID, not the user's email", async () => {
+			let selectedUserId = "";
+			const instance = await createSAMLUserResolutionInstance(
+				{
+					saml: { enableSingleLogout: true },
+					resolveUser: () => ({
+						action: "link",
+						userId: selectedUserId,
+						profile: "preserve",
+					}),
+				},
+				{},
+				sloSAMLConfiguration(),
+			);
+			const context = await instance.auth.$context;
+			const directoryUser = await context.adapter.create<User>({
+				model: "user",
+				data: {
+					email: "directory-user@example.com",
+					emailVerified: false,
+					name: "Directory User",
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+			selectedUserId = directoryUser.id;
+			// An older link to the same provider must not win over the current one.
+			const staleDate = new Date(Date.now() - 24 * 60 * 60 * 1000);
+			await context.adapter.create({
+				model: "account",
+				data: {
+					userId: directoryUser.id,
+					providerId: "workforce-saml",
+					accountId: "stale-name-id",
+					createdAt: staleDate,
+					updatedAt: staleDate,
+				},
+			});
+			const signIn = await completeSAMLSignIn(instance.baseURL);
+			expect(signIn.callback.status).toBe(302);
+
+			// The record is best-effort: its write can fail and it expires.
+			await context.adapter.deleteMany({ model: "verification", where: [] });
+
+			const logout = await fetch(
+				`${instance.baseURL}/api/auth/sso/saml2/logout/workforce-saml`,
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						origin: instance.baseURL,
+						cookie: cookieHeader(signIn.cookies),
+					},
+					body: JSON.stringify({}),
+					redirect: "manual",
+				},
+			);
+
+			expect(logout.status).toBe(302);
+			const samlRequest = new URL(
+				logout.headers.get("location")!,
+			).searchParams.get("SAMLRequest")!;
+			const logoutRequest = inflateRawSync(
+				Buffer.from(samlRequest, "base64"),
+			).toString("utf8");
+			expect(logoutRequest).toMatch(/<saml:NameID[^>]*>test@email\.com</);
+			expect(logoutRequest).not.toContain("directory-user@example.com");
+		});
+
+		it("revokes a session refreshed past its original expiry on IdP-initiated logout", async () => {
+			const instance = await createSAMLUserResolutionInstance(
+				{ saml: { enableSingleLogout: true } },
+				{},
+				sloSAMLConfiguration(),
+			);
+			const signIn = await completeSAMLSignIn(instance.baseURL);
+			expect(signIn.callback.status).toBe(302);
+
+			vi.useFakeTimers({ toFake: ["Date"] });
+			deferredCleanups.push(async () => {
+				vi.useRealTimers();
+			});
+			const hour = 60 * 60 * 1000;
+			// Default session: 7 days, refreshed once it is older than 1 day.
+			vi.setSystemTime(Date.now() + 7 * 24 * hour - hour);
+			const refreshed = await fetch(
+				`${instance.baseURL}/api/auth/get-session`,
+				{
+					headers: { cookie: cookieHeader(signIn.cookies) },
+				},
+			);
+			expect(refreshed.status).toBe(200);
+			expect((await refreshed.json())?.session).toBeTruthy();
+
+			vi.setSystemTime(Date.now() + 2 * hour);
+			// Any verification read deletes expired rows.
+			const context = await instance.auth.$context;
+			await context.internalAdapter.findVerificationValue("unrelated");
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const identityProvider = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+			});
+			const serviceProvider = saml.ServiceProvider({
+				entityID: "http://localhost:8081",
+				singleLogoutService: [
+					{
+						Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+						Location: sloLocation,
+					},
+				],
+			});
+			const logoutRequest = identityProvider.createLogoutRequest(
+				serviceProvider,
+				saml.Constants.wording.binding.redirect,
+				{ logoutNameID: "test@email.com" },
+			) as { context: string };
+			const samlRequest = new URL(logoutRequest.context).searchParams.get(
+				"SAMLRequest",
+			)!;
+
+			const slo = await fetch(
+				`${sloLocation}?SAMLRequest=${encodeURIComponent(samlRequest)}`,
+				{ redirect: "manual" },
+			);
+
+			expect(slo.status).toBe(302);
+			expect(await instance.db.count({ model: "session", where: [] })).toBe(0);
+		});
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf SAML Profiles §4.4 (Single Logout Profile)
+	 */
+	describe("SAML Single Logout after refreshing one of several sessions for a NameID", () => {
+		function createExpiringStorage() {
+			const entries = new Map<string, { value: string; expiresAt?: number }>();
+			return {
+				get(key: string) {
+					const entry = entries.get(key);
+					if (!entry) return null;
+					if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+						entries.delete(key);
+						return null;
+					}
+					return entry.value;
+				},
+				set(key: string, value: string, ttl?: number) {
+					entries.set(key, {
+						value,
+						expiresAt: ttl ? Date.now() + ttl * 1000 : undefined,
+					});
+				},
+				delete(key: string) {
+					entries.delete(key);
+				},
+				getAndDelete(key: string) {
+					const value = this.get(key);
+					entries.delete(key);
+					return value;
+				},
+			};
+		}
+
+		// The adapter contract updates one row; Prisma and MongoDB write only the
+		// first match, while the Kysely and memory adapters write every match.
+		function updateOnlyFirstMatch(
+			adapter: Pick<DBAdapter, "findMany" | "update">,
+		) {
+			const update = adapter.update;
+			adapter.update = async <T>(data: Parameters<DBAdapter["update"]>[0]) => {
+				const [first] = await adapter.findMany<{ id: string }>({
+					model: data.model,
+					where: data.where,
+					limit: 1,
+				});
+				if (!first) return null;
+				return update<T>({
+					...data,
+					where: [{ field: "id", value: first.id }],
+				});
+			};
+		}
+
+		const storages = [
+			{ name: "Kysely", adapter: "kysely" },
+			{ name: "the memory adapter", adapter: "memory" },
+			{ name: "MongoDB", adapter: "mongodb" },
+			{
+				name: "a first-match-only update",
+				adapter: "kysely",
+				singleRowUpdate: true,
+			},
+			{
+				name: "secondary storage and the database",
+				adapter: "kysely",
+				secondaryStorage: true,
+				storeInDatabase: true,
+				singleRowUpdate: true,
+			},
+			{
+				name: "more records for the NameID than one page",
+				adapter: "kysely",
+				singleRowUpdate: true,
+				newerRecords: 100,
+			},
+		] as const satisfies ReadonlyArray<{
+			name: string;
+			adapter: "kysely" | "memory" | "mongodb";
+			singleRowUpdate?: boolean;
+			secondaryStorage?: boolean;
+			storeInDatabase?: boolean;
+			newerRecords?: number;
+		}>;
+
+		it.each(storages)(
+			"revokes the refreshed session on IdP-initiated logout with $name",
+			async (storage) => {
+				const instance = await createSAMLUserResolutionInstance(
+					{ saml: { enableSingleLogout: true } },
+					{
+						...("secondaryStorage" in storage && {
+							secondaryStorage: createExpiringStorage(),
+						}),
+						...("storeInDatabase" in storage && {
+							verification: { storeInDatabase: true },
+						}),
+					},
+					{
+						...persistedSAMLConfiguration(),
+						idpMetadata: { metadata: idpMetadata },
+					},
+					storage.adapter,
+				);
+				const context = await instance.auth.$context;
+				if ("singleRowUpdate" in storage) {
+					updateOnlyFirstMatch(context.adapter);
+				}
+
+				// Both sign-ins share the NameID, so they share the SLO record key.
+				const firstSignIn = await completeSAMLSignIn(instance.baseURL);
+				expect(firstSignIn.callback.status).toBe(302);
+				const recordIdentifier = "saml-session:workforce-saml:test@email.com";
+				if ("newerRecords" in storage) {
+					// Rows inserted after the first record and dated after the second one
+					// push the second record past the first page in either order.
+					for (let index = 0; index < storage.newerRecords; index++) {
+						await context.adapter.create({
+							model: "verification",
+							data: {
+								identifier: recordIdentifier,
+								value: JSON.stringify({ sessionId: `other-${index}` }),
+								expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+								createdAt: new Date(Date.now() + 60 * 60 * 1000 + index),
+								updatedAt: new Date(),
+							},
+						});
+					}
+				}
+				const secondSignIn = await completeSAMLSignIn(instance.baseURL);
+				expect(secondSignIn.callback.status).toBe(302);
+				const current = await fetch(
+					`${instance.baseURL}/api/auth/get-session`,
+					{
+						headers: { cookie: cookieHeader(secondSignIn.cookies) },
+					},
+				);
+				const refreshedSessionId: string = (await current.json()).session.id;
+
+				async function otherRecordExpiries() {
+					const records = await context.adapter.findMany<Verification>({
+						model: "verification",
+						where: [{ field: "identifier", value: recordIdentifier }],
+						limit: 1000,
+					});
+					return records
+						.filter(
+							(record) =>
+								JSON.parse(record.value).sessionId !== refreshedSessionId,
+						)
+						.map((record) => [record.id, new Date(record.expiresAt).getTime()])
+						.sort(([a], [b]) => String(a).localeCompare(String(b)));
+				}
+				const otherExpiriesBeforeRefresh = await otherRecordExpiries();
+				expect(otherExpiriesBeforeRefresh.length).toBeGreaterThan(0);
+
+				vi.useFakeTimers({ toFake: ["Date"] });
+				deferredCleanups.push(async () => {
+					vi.useRealTimers();
+				});
+				const hour = 60 * 60 * 1000;
+				// Default session: 7 days, refreshed once it is older than 1 day.
+				vi.setSystemTime(Date.now() + 7 * 24 * hour - hour);
+				const refreshed = await fetch(
+					`${instance.baseURL}/api/auth/get-session`,
+					{ headers: { cookie: cookieHeader(secondSignIn.cookies) } },
+				);
+				expect((await refreshed.json())?.session).toBeTruthy();
+				// Refreshing one session leaves the other sessions' records alone.
+				expect(await otherRecordExpiries()).toEqual(otherExpiriesBeforeRefresh);
+
+				vi.setSystemTime(Date.now() + 2 * hour);
+				// Any verification read deletes expired rows.
+				await context.internalAdapter.findVerificationValue("unrelated");
+
+				const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+				const identityProvider = saml.IdentityProvider({
+					metadata: idpMetadata,
+					privateKey: idPk,
+					privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				});
+				const serviceProvider = saml.ServiceProvider({
+					entityID: "http://localhost:8081",
+					singleLogoutService: [
+						{
+							Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+							Location: sloLocation,
+						},
+					],
+				});
+				const logoutRequest = identityProvider.createLogoutRequest(
+					serviceProvider,
+					saml.Constants.wording.binding.redirect,
+					{ logoutNameID: "test@email.com" },
+				) as { context: string };
+				const samlRequest = new URL(logoutRequest.context).searchParams.get(
+					"SAMLRequest",
+				)!;
+				const slo = await fetch(
+					`${sloLocation}?SAMLRequest=${encodeURIComponent(samlRequest)}`,
+					{ redirect: "manual" },
+				);
+				expect(slo.status).toBe(302);
+
+				const afterLogout = await fetch(
+					`${instance.baseURL}/api/auth/get-session`,
+					{ headers: { cookie: cookieHeader(secondSignIn.cookies) } },
+				);
+				expect(await afterLogout.json()).toBeNull();
+			},
+		);
+	});
 });
 
 describe("PEM normalization", () => {
@@ -8762,5 +9890,53 @@ describe("SAML SSO Hardening", () => {
 			expect(redirectUrl.pathname).toBe("/global-idp-redirect");
 			expect(redirectUrl.searchParams.get("error")).toBe("saml_error");
 		});
+	});
+});
+
+describe("SAML AuthnRequest vetoed by a verification hook", () => {
+	it("does not redirect to the IdP when the AuthnRequest was not stored", async () => {
+		const veto = { active: false };
+		const { auth, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					create: {
+						async before(verification) {
+							const isAuthnRequest = verification.identifier.startsWith(
+								"saml-authn-request:",
+							);
+							return veto.active && isAuthnRequest ? false : undefined;
+						},
+					},
+				},
+			},
+			plugins: [sso()],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId: "vetoed-authn-request",
+				issuer: "http://localhost:8081",
+				domain: "vetoed-authn-request.com",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: certificate,
+					idpMetadata: { metadata: idpMetadata },
+					spMetadata: { metadata: spMetadata },
+				},
+			},
+			headers,
+		});
+		veto.active = true;
+
+		const res = await auth.api.signInSSO({
+			body: {
+				providerId: "vetoed-authn-request",
+				callbackURL: "http://localhost:3000/dashboard",
+			},
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(500);
+		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
 	});
 });

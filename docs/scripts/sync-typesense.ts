@@ -3,9 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Client } from "typesense";
 import type { DocumentRecord } from "typesense-fumadocs-adapter";
-import { sync } from "typesense-fumadocs-adapter";
+import { getDefaultCollectionFields, sync } from "typesense-fumadocs-adapter";
 
 const typesenseCollectionName = "better-auth-docs";
+// The adapter applies collection settings only to records with a locale.
+const searchLocale = "en";
 
 export function getTypesenseSyncSkipReason(env: NodeJS.ProcessEnv) {
 	const url = env.NEXT_PUBLIC_TYPESENSE_SERVER_URL;
@@ -86,7 +88,24 @@ async function main() {
 
 	await sync(client, {
 		typesenseCollectionName,
-		documents: records,
+		documents: records.map((record) => ({ ...record, locale: searchLocale })),
+		customLocaleCollectionSettings: {
+			[searchLocale]: {
+				// The adapter does not index section headings by default; searches rank by them.
+				field_definitions: [
+					...getDefaultCollectionFields(searchLocale).filter(
+						(field) => field.name !== "section",
+					),
+					{
+						name: "section",
+						type: "string",
+						optional: true,
+						index: true,
+						locale: searchLocale,
+					},
+				],
+			},
+		},
 	});
 	const collection = await client
 		.collections(typesenseCollectionName)

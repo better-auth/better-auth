@@ -6,6 +6,7 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 export interface LineIdTokenPayload {
 	iss: string;
@@ -44,7 +45,8 @@ export interface LineOptions
 export const line = (options: LineOptions) => {
 	const authorizationEndpoint = "https://access.line.me/oauth2/v2.1/authorize";
 	const tokenEndpoint = "https://api.line.me/oauth2/v2.1/token";
-	const userInfoEndpoint = "https://api.line.me/oauth2/v2.1/userinfo";
+	const userInfoEndpoint =
+		options.userInfoEndpoint ?? "https://api.line.me/oauth2/v2.1/userinfo";
 	const verifyIdTokenEndpoint = "https://api.line.me/oauth2/v2.1/verify";
 
 	return {
@@ -82,7 +84,7 @@ export const line = (options: LineOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		refreshAccessToken: options.refreshAccessToken
@@ -94,7 +96,7 @@ export const line = (options: LineOptions) => {
 							clientId: options.clientId,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		idToken: {
@@ -103,16 +105,17 @@ export const line = (options: LineOptions) => {
 				body.set("id_token", token);
 				body.set("client_id", options.clientId);
 				if (nonce) body.set("nonce", nonce);
-				const { data, error } = await betterFetch<LineIdTokenPayload>(
-					verifyIdTokenEndpoint,
-					{
-						method: "POST",
-						headers: {
-							"content-type": "application/x-www-form-urlencoded",
+				const { data, error } =
+					await fetchRefusingRedirects<LineIdTokenPayload>(
+						verifyIdTokenEndpoint,
+						{
+							method: "POST",
+							headers: {
+								"content-type": "application/x-www-form-urlencoded",
+							},
+							body,
 						},
-						body,
-					},
-				);
+					);
 				if (error || !data) {
 					return false;
 				}

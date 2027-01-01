@@ -1,10 +1,15 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { defineRequestState, hasRequestState } from "@better-auth/core/context";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
-import { isLoopbackHost, isLoopbackIP } from "@better-auth/core/utils/host";
+import { isLoopbackIP } from "@better-auth/core/utils/host";
+import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import { getSessionFromCtx } from "better-auth/api";
+import {
+	getAuthoritativeSessionFromCtx,
+	getSessionFromCtx,
+	isAPIError,
+} from "better-auth/api";
 import { generateRandomString, makeSignature } from "better-auth/crypto";
-import type { Verification } from "better-auth/db";
 import { APIError } from "better-call";
 import {
 	getAcrValuesSupported,
@@ -16,39 +21,64 @@ import {
 	getRequestedUserInfoClaims,
 	isValidOidcClaimsRequest,
 } from "./claims-request";
-import { getExtensionInteractionRequest } from "./extensions";
+import { clientAllowsGrant } from "./client-authentication";
+import {
+	getBeforeAuthorizationHooks,
+	getExtensionInteractionRequest,
+} from "./extensions";
+import { getIssuer } from "./issuer";
+import { oauthAuthorizationServerMetadata } from "./metadata";
 import { oAuthState } from "./oauth";
 import type { OAuthErrorCode, OAuthRedirectOnError } from "./oauth-endpoint";
 import { mapIssuesToOAuthError } from "./oauth-endpoint";
+import {
+	authenticateAuthorizationRequest,
+	consumePushedAuthorizationRequest,
+	isPushedAuthorizationRequestEnabled,
+	loadPushedAuthorizationRequest,
+	withoutClientAuthentication,
+} from "./par";
 import { resolveResourcePolicy } from "./resources";
 import {
 	canonicalizeOAuthQueryParams,
+	DEFAULT_CODE_EXPIRES_IN,
+	getSignedQueryExpiresIn,
 	postLoginClearedParam,
 	setSignedOAuthQueryParameterNames,
 	signedQueryIssuedAtParam,
 } from "./signed-query";
 import { getSupportedClaims } from "./standard-claims";
 import type {
+	IssueAuthorizationCodeParams,
+	IssuedAuthorizationCode,
 	OAuthAuthenticationContext,
 	OAuthAuthorizationQuery,
+	OAuthAuthorizationRequestClient,
+	OAuthBeforeAuthorizationInput,
 	OAuthInteractionQuery,
 	OAuthInteractionRequest,
 	OAuthOptions,
+	SchemaClient,
 	Scope,
+	StoredAuthorizationQuery,
+	ValidateAuthorizationRequestParams,
+	ValidatedAuthorizationRequest,
 	VerificationValue,
 } from "./types";
-import { authorizationQuerySchema, SafeUrlSchema } from "./types/zod";
+import { authorizationQuerySchema, RedirectUriSyntaxSchema } from "./types/zod";
 
 import {
-	clientAllowsGrant,
 	consentCovers,
 	findConsent,
 	getClient,
 	getConsentReferenceId,
-	getJwtPlugin,
 	isPKCERequired,
+	isRecord,
+	isRedirectUriTransportAllowed,
 	parsePrompt,
+	parseScopes,
 	storeToken,
+	tokenError,
 	toResourceList,
 } from "./utils";
 
@@ -70,6 +100,23 @@ export type OAuthRedirectResult = {
 	redirect: true;
 	url: string;
 };
+
+const sessionsCreatedInRequest = defineRequestState(() => new Set<string>());
+
+/**
+ * Records a session created during the current request. Such a session is a
+ * sign-in that happened after the authorization request arrived, which is what
+ * `prompt=login` and `max_age` ask for (OIDC Core §3.1.2.1).
+ */
+export async function recordSessionCreatedInRequest(sessionId: string) {
+	if (!(await hasRequestState())) return;
+	(await sessionsCreatedInRequest.get()).add(sessionId);
+}
+
+async function wasSessionCreatedInRequest(sessionId: string) {
+	if (!(await hasRequestState())) return false;
+	return (await sessionsCreatedInRequest.get()).has(sessionId);
+}
 
 function removeMaxAgeFromAuthorizationQuery<
 	Query extends { max_age?: number | undefined },
@@ -131,10 +178,6 @@ const authorizationQueryErrorCodesByField = {
 	response_type: { invalid: "unsupported_response_type" },
 	resource: { invalid: "invalid_target" },
 } as const;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function getStringParameter(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
@@ -199,7 +242,7 @@ export function getAPIErrorURL(
 	error: unknown,
 	errorPage?: string,
 ) {
-	if (!(error instanceof APIError)) throw error;
+	if (!isAPIError(error)) throw error;
 	const body = error.body as
 		| { error?: OAuthErrorCode; error_description?: string }
 		| undefined;
@@ -211,59 +254,10 @@ export function getAPIErrorURL(
 }
 
 /**
- * Validates that the issuer URL
- * - MUST use HTTPS scheme (HTTP allowed for localhost in dev)
- * - MUST NOT contain query components
- * - MUST NOT contain fragment components
- *
- * @returns The validated issuer URL, or a sanitized version if invalid
- */
-export function validateIssuerUrl(issuer: string): string {
-	try {
-		const url = new URL(issuer);
-
-		if (url.protocol !== "https:" && !isLoopbackHost(url.host)) {
-			url.protocol = "https:";
-		}
-
-		url.search = "";
-		url.hash = "";
-
-		return url.toString().replace(/\/$/, "");
-	} catch {
-		// If URL parsing fails, return as-is
-		return issuer;
-	}
-}
-
-/**
- * Gets the issuer identifier
- */
-export function getIssuer(
-	ctx: GenericEndpointContext,
-	opts: OAuthOptions<Scope[]>,
-): string {
-	let issuer: string;
-
-	if (opts.disableJwtPlugin) {
-		issuer = ctx.context.baseURL;
-	} else {
-		try {
-			const jwtPluginOptions = getJwtPlugin(ctx.context).options;
-			issuer = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-		} catch {
-			issuer = ctx.context.baseURL;
-		}
-	}
-
-	return validateIssuerUrl(issuer);
-}
-
-/**
  * Error page url if redirect_uri has not been verified yet
  * Generates Url for custom error page
  */
-function getErrorURL(
+export function getErrorURL(
 	ctx: GenericEndpointContext,
 	error: OAuthErrorCode,
 	description: string,
@@ -329,9 +323,10 @@ function stripLoopbackRedirectPort(uri: string): string | undefined {
 /**
  * Finds the matching entry in a client's registered redirect URIs.
  *
- * Registration limits loopback redirects to native-compatible HTTP forms.
- * Within that boundary, only the port may vary; every other character must
- * match the registered URI.
+ * For clients that are not `web`, registration limits loopback redirects to
+ * native-compatible HTTP forms. Within that boundary, only the port may vary;
+ * every other character must match the registered URI. Web clients, which
+ * reach loopback only through `allowInsecureRedirectUri`, must match exactly.
  *
  * @see https://www.rfc-editor.org/rfc/rfc9700.html#section-4.1.3
  * @see https://www.rfc-editor.org/rfc/rfc8252.html#section-8.3
@@ -339,6 +334,7 @@ function stripLoopbackRedirectPort(uri: string): string | undefined {
 function findRegisteredRedirectUri(
 	registered: readonly string[] | undefined,
 	requested: string | undefined,
+	isWebClient: boolean,
 ): string | undefined {
 	if (!registered || !requested) return undefined;
 
@@ -359,7 +355,9 @@ function findRegisteredRedirectUri(
 	if (hasFragment || hasUserinfo) {
 		return undefined;
 	}
-	const requestedWithoutPort = stripLoopbackRedirectPort(requested);
+	const requestedWithoutPort = isWebClient
+		? undefined
+		: stripLoopbackRedirectPort(requested);
 
 	return registered.find((url) => {
 		if (url === requested) return true;
@@ -368,9 +366,12 @@ function findRegisteredRedirectUri(
 	});
 }
 
-/** Keep URI syntax and credential checks outside the custom trust decision. */
+/**
+ * Keep URI syntax and credential checks outside the custom trust decision.
+ * Callers apply the HTTPS policy first.
+ */
 function isSafeCustomRedirectUri(uri: string): boolean {
-	if (!SafeUrlSchema.safeParse(uri).success) return false;
+	if (!RedirectUriSyntaxSchema.safeParse(uri).success) return false;
 	const parsed = new URL(uri);
 	return parsed.username.length === 0 && parsed.password.length === 0;
 }
@@ -383,7 +384,7 @@ function isSafeCustomRedirectUri(uri: string): boolean {
  * callers can fall back to the server error page (avoiding open-redirect
  * risk on validation failures).
  */
-async function resolveTrustedRedirectUri(
+export async function resolveTrustedRedirectUri(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	clientId: string | undefined,
@@ -397,8 +398,16 @@ async function resolveTrustedRedirectUri(
 		return null;
 	}
 	if (!client || client.disabled) return null;
+	const isWebClient = client.applicationType === "web";
+	if (!isRedirectUriTransportAllowed(opts, redirectUri, isWebClient)) {
+		return null;
+	}
 	const registeredUris = client.redirectUris ?? [];
-	const matched = findRegisteredRedirectUri(registeredUris, redirectUri);
+	const matched = findRegisteredRedirectUri(
+		registeredUris,
+		redirectUri,
+		isWebClient,
+	);
 	if (opts.validateRedirectUri) {
 		if (!isSafeCustomRedirectUri(redirectUri)) return null;
 		try {
@@ -473,13 +482,13 @@ export async function authorizeEndpoint(
 	opts: OAuthOptions<Scope[]>,
 	settings?: AuthorizeEndpointSettings,
 ): Promise<OAuthRedirectResult> {
-	if (!ctx.request) {
+	const headers = ctx.request?.headers ?? ctx.headers;
+	if (!headers) {
 		throw new APIError("UNAUTHORIZED", {
 			error_description: "request not found",
 			error: "invalid_request",
 		});
 	}
-	const request = ctx.request;
 
 	// Normalize GET query serialization and POST form serialization through one
 	// authorization-request path (OIDC Core §3.1.2.1).
@@ -519,10 +528,25 @@ export async function authorizeEndpoint(
 		} catch (error) {
 			return handleRedirect(ctx, toErrorURL(error));
 		}
-		return runAuthorizationInteraction(ctx, opts, request.headers, settings, {
+		return runAuthorizationInteraction(ctx, opts, headers, settings, {
 			...interactionRequest,
-			approve: (approval) =>
-				interactionRequest.approve(approval).catch(toErrorURL),
+			approve: async (approval) => {
+				try {
+					// The cookie cache can serve a session the store already revoked, so
+					// confirm it with the store before the decision is recorded.
+					const live = await getAuthoritativeSessionFromCtx(ctx);
+					if (live?.session.id !== approval.sessionId) {
+						tokenError(
+							"UNAUTHORIZED",
+							"access_denied",
+							"session is no longer active",
+						);
+					}
+					return await interactionRequest.approve(approval);
+				} catch (error) {
+					return toErrorURL(error);
+				}
+			},
 			errorURL: toErrorURL,
 		});
 	}
@@ -549,8 +573,10 @@ export async function authorizeEndpoint(
 		});
 	}
 
-	// Resolve request_uri (PAR) before processing
-	if (requestUri !== undefined) {
+	// Resolve request_uri (PAR) before processing. A resumed request carries
+	// the parameters this server signed after resolving it.
+	let fromParStore = settings?.isAuthorize !== true && requestUri !== undefined;
+	if (requestUri !== undefined && settings?.isAuthorize === true) {
 		const clientId = getStringParameter(query.client_id);
 		if (!clientId) {
 			return authorizeRedirectOnError(opts)({
@@ -559,18 +585,25 @@ export async function authorizeEndpoint(
 				ctx,
 			});
 		}
-		if (!opts.requestUriResolver) {
+		const builtInPar = isPushedAuthorizationRequestEnabled(opts);
+		if (!builtInPar && !opts.requestUriResolver) {
 			return authorizeRedirectOnError(opts)({
 				error: "request_uri_not_supported",
 				error_description: "request_uri not supported",
 				ctx,
 			});
 		}
-		const resolvedParams = await opts.requestUriResolver({
-			requestUri,
-			clientId,
-			ctx,
-		});
+		// Values issued by /oauth2/par are resolved here; any other value goes
+		// to the app's resolver.
+		const pushed = builtInPar
+			? await loadPushedAuthorizationRequest(ctx, opts, requestUri, clientId)
+			: ({ status: "not_found" } as const);
+		const resolvedParams =
+			pushed.status === "found"
+				? pushed.query
+				: pushed.status === "not_found" && opts.requestUriResolver
+					? await opts.requestUriResolver({ requestUri, clientId, ctx })
+					: null;
 		if (!resolvedParams) {
 			return authorizeRedirectOnError(opts)({
 				error: "invalid_request_uri",
@@ -579,11 +612,17 @@ export async function authorizeEndpoint(
 			});
 		}
 		// RFC 9126 §4: all params come from the stored request, not the URL.
-		// Only client_id is carried from the authorization URL.
+		// Only client_id is carried from the authorization URL. A request_uri
+		// from /oauth2/par stays in the query, so code issuance can use it up.
 		const urlClientId = query.client_id;
-		query = resolvedParams as unknown as OAuthAuthorizationQuery;
+		const { request_uri: _resolvedUri, ...parameters } = resolvedParams;
+		query = parameters as unknown as OAuthAuthorizationQuery;
 		if (urlClientId) {
 			query.client_id = urlClientId;
+		}
+		if (pushed.status === "found") {
+			fromParStore = true;
+			query.request_uri = requestUri;
 		}
 	}
 	ctx.query = query;
@@ -604,72 +643,305 @@ export async function authorizeEndpoint(
 		query: serializeAuthorizationQuery(query).toString(),
 	});
 
-	if (!query.response_type) {
-		return authorizeRedirectOnError(opts)({
-			error: "invalid_request",
-			error_description: "response_type is required",
-			ctx,
-		});
+	const validation = await validateAuthorizationRequest(ctx, opts, query);
+	if (!validation.valid) {
+		switch (validation.deliverTo) {
+			case "client":
+				return handleRedirect(
+					ctx,
+					formatErrorURL(
+						query.redirect_uri,
+						validation.error,
+						validation.error_description,
+						query.state,
+						getIssuer(ctx, opts),
+					),
+				);
+			case "trusted_redirect":
+				return authorizeRedirectOnError(opts)({
+					error: validation.error,
+					error_description: validation.error_description,
+					ctx,
+				});
+			default:
+				return handleRedirect(
+					ctx,
+					getErrorURL(ctx, validation.error, validation.error_description),
+				);
+		}
 	}
+	const { client } = validation;
+	query = validation.query;
 
-	const promptSet = ctx.query?.prompt
-		? parsePrompt(ctx.query?.prompt)
-		: undefined;
-	if (promptSet?.has("select_account") && !opts.selectAccount?.page) {
+	// Required PAR applies to requests that reach this endpoint directly.
+	// Resumed requests carry the parameters this server signed.
+	if (
+		settings?.isAuthorize === true &&
+		requestUri === undefined &&
+		(opts.pushedAuthorizationRequests?.required === true ||
+			client.requirePushedAuthorizationRequests === true)
+	) {
 		return handleRedirect(
 			ctx,
-			getErrorURL(
-				ctx,
-				`unsupported_prompt_select_account`,
-				"unsupported prompt type",
+			formatErrorURL(
+				query.redirect_uri,
+				"invalid_request",
+				"pushed authorization request is required",
+				query.state,
+				getIssuer(ctx, opts),
 			),
+		);
+	}
+	const policy = await runBeforeAuthorization(ctx, opts, headers, {
+		query,
+		client,
+		pushed: fromParStore,
+	});
+	if ("redirect" in policy) return policy.redirect;
+	query = policy.query;
+	return runAuthorizationInteraction(ctx, opts, headers, settings, {
+		query,
+		client,
+		approve: (approval) =>
+			createAuthorizationCodeURL(ctx, opts, {
+				...approval,
+				// An authorization request always carries its validated redirect_uri.
+				query: approval.query as OAuthAuthorizationQuery,
+				resource: toResourceList(approval.query.resource) ?? [],
+			}),
+	});
+}
+
+/**
+ * Runs the `beforeAuthorization` hooks on a validated authorization request.
+ * Returns the OAuth error a hook refused it with, or whether a hook asked
+ * for a new sign-in. Errors without an OAuth `error` are rethrown.
+ */
+async function evaluateBeforeAuthorization(
+	opts: OAuthOptions<Scope[]>,
+	input: Omit<OAuthBeforeAuthorizationInput, "query"> & {
+		query: StoredAuthorizationQuery;
+	},
+): Promise<
+	| { refused: { error: OAuthErrorCode; error_description: string } }
+	| { requiresLogin: boolean }
+> {
+	const { query, ...context } = input;
+	const {
+		request_uri: _requestUri,
+		request: _requestObject,
+		...requestParameters
+	} = withoutClientAuthentication(
+		query as unknown as Record<string, unknown>,
+	) as unknown as StoredAuthorizationQuery;
+	let requiresLogin = false;
+	for (const hook of getBeforeAuthorizationHooks(opts)) {
+		try {
+			const result = await hook({
+				...context,
+				// Each hook gets its own copy, so one cannot change what the next sees.
+				query: structuredClone(
+					requestParameters,
+				) as OAuthBeforeAuthorizationInput["query"],
+			});
+			if (result?.prompt === "login") requiresLogin = true;
+		} catch (error) {
+			const body = isAPIError(error)
+				? (error.body as
+						| { error?: unknown; error_description?: unknown }
+						| undefined)
+				: undefined;
+			if (typeof body?.error !== "string") throw error;
+			return {
+				refused: {
+					error: body.error,
+					error_description:
+						typeof body.error_description === "string"
+							? body.error_description
+							: "the authorization request was refused",
+				},
+			};
+		}
+	}
+	return { requiresLogin };
+}
+
+/**
+ * Applies `beforeAuthorization` at `/oauth2/authorize`. A refusal goes to the
+ * client's redirect URI in the query, as every error after validation does,
+ * before anything is consumed. A request the policy sends to sign in gets the `login` prompt,
+ * which the sign-in clears as it does for a client's own.
+ */
+async function runBeforeAuthorization(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	headers: Headers,
+	request: {
+		query: OAuthAuthorizationQuery;
+		client: SchemaClient<Scope[]>;
+		pushed: boolean;
+	},
+): Promise<
+	{ query: OAuthAuthorizationQuery } | { redirect: OAuthRedirectResult }
+> {
+	const { query } = request;
+	if (!getBeforeAuthorizationHooks(opts).length) return { query };
+	const session = await getSessionFromCtx(ctx);
+	const outcome = await evaluateBeforeAuthorization(opts, {
+		...request,
+		session: session ? { session: session.session, user: session.user } : null,
+		headers,
+		ctx,
+	});
+	const promptSet = query.prompt ? parsePrompt(query.prompt) : undefined;
+	const toClient = (error: OAuthErrorCode, description: string) => ({
+		redirect: redirectWithAuthorizationError(
+			ctx,
+			opts,
+			query,
+			error,
+			description,
+		),
+	});
+	if ("refused" in outcome) {
+		return toClient(outcome.refused.error, outcome.refused.error_description);
+	}
+	if (!outcome.requiresLogin) return { query };
+	if (promptSet?.has("none")) {
+		return toClient("login_required", "authentication required");
+	}
+	const prompts = new Set(promptSet ?? []);
+	prompts.delete("login");
+	const forced = {
+		...query,
+		prompt: ["login", ...prompts].join(" "),
+	} as OAuthAuthorizationQuery;
+	ctx.query = forced;
+	return { query: forced };
+}
+
+/**
+ * Where `/oauth2/authorize` delivers a validation error: the validated client
+ * redirect URI, the requested redirect URI when it is registered for the
+ * client, or the server error page.
+ */
+type AuthorizationErrorDelivery = "client" | "trusted_redirect" | "server";
+
+export type AuthorizationRequestValidation =
+	| {
+			valid: true;
+			query: OAuthAuthorizationQuery;
+			client: SchemaClient<Scope[]>;
+	  }
+	| {
+			valid: false;
+			error: OAuthErrorCode;
+			error_description: string;
+			deliverTo: AuthorizationErrorDelivery;
+	  };
+
+function invalidAuthorizationRequest(
+	error: OAuthErrorCode,
+	errorDescription: string,
+	deliverTo: AuthorizationErrorDelivery,
+): AuthorizationRequestValidation {
+	return {
+		valid: false,
+		error,
+		error_description: errorDescription,
+		deliverTo,
+	};
+}
+
+/**
+ * Validates a parsed authorization request against the client registration and
+ * server configuration. `/oauth2/authorize` and `/oauth2/par` share it, so a
+ * pushed request is checked as the front-channel request would be
+ * (RFC 9126 §2.1).
+ */
+async function validateAuthorizationRequest(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	query: OAuthAuthorizationQuery,
+	options?: {
+		/**
+		 * Accept a request without `redirect_uri`, for a code returned to the
+		 * caller instead of through a redirect (RFC 6749 §4.1.3).
+		 */
+		redirectUriOptional?: boolean;
+	},
+): Promise<AuthorizationRequestValidation> {
+	if (!query.response_type) {
+		return invalidAuthorizationRequest(
+			"invalid_request",
+			"response_type is required",
+			"trusted_redirect",
+		);
+	}
+
+	const promptSet = query.prompt ? parsePrompt(query.prompt) : undefined;
+	if (promptSet?.has("select_account") && !opts.selectAccount?.page) {
+		return invalidAuthorizationRequest(
+			"unsupported_prompt_select_account",
+			"unsupported prompt type",
+			"server",
 		);
 	}
 
 	if (!(query.response_type === "code")) {
-		return handleRedirect(
-			ctx,
-			getErrorURL(
-				ctx,
-				"unsupported_response_type",
-				"unsupported response type",
-			),
+		return invalidAuthorizationRequest(
+			"unsupported_response_type",
+			"unsupported response type",
+			"server",
 		);
 	}
 
 	// Check client
 	const client = await getClient(ctx, opts, query.client_id);
 	if (!client) {
-		return handleRedirect(
-			ctx,
-			getErrorURL(ctx, "invalid_client", "client not found"),
+		return invalidAuthorizationRequest(
+			"invalid_client",
+			"client not found",
+			"server",
 		);
 	}
 	if (client.disabled) {
-		return handleRedirect(
-			ctx,
-			getErrorURL(ctx, "client_disabled", "client is disabled"),
+		return invalidAuthorizationRequest(
+			"client_disabled",
+			"client is disabled",
+			"server",
 		);
 	}
 	// The authorize endpoint only serves the authorization_code grant; reject
 	// clients that are not registered for it.
 	if (!clientAllowsGrant(client, "authorization_code")) {
-		return handleRedirect(
-			ctx,
-			getErrorURL(
-				ctx,
-				"unauthorized_client",
-				"client is not authorized to use the authorization_code grant",
-			),
+		return invalidAuthorizationRequest(
+			"unauthorized_client",
+			"client is not authorized to use the authorization_code grant",
+			"server",
 		);
 	}
 
 	const registeredUris = client.redirectUris ?? [];
+	const isWebClient = client.applicationType === "web";
 	let isValidRedirectUri = false;
-	if (query.redirect_uri) {
+	if (!query.redirect_uri && options?.redirectUriOptional === true) {
+		isValidRedirectUri = true;
+	} else if (query.redirect_uri) {
+		if (!isRedirectUriTransportAllowed(opts, query.redirect_uri, isWebClient)) {
+			return invalidAuthorizationRequest(
+				"invalid_request",
+				INSECURE_REDIRECT_URI_MESSAGE,
+				"server",
+			);
+		}
 		// Default validation: exact match + native loopback port variance
 		const defaultResult = Boolean(
-			findRegisteredRedirectUri(registeredUris, query.redirect_uri),
+			findRegisteredRedirectUri(
+				registeredUris,
+				query.redirect_uri,
+				isWebClient,
+			),
 		);
 		if (
 			opts.validateRedirectUri &&
@@ -691,9 +963,24 @@ export async function authorizeEndpoint(
 		}
 	}
 	if (!isValidRedirectUri) {
-		return handleRedirect(
-			ctx,
-			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
+		return invalidAuthorizationRequest(
+			"invalid_redirect",
+			query.redirect_uri ? "invalid redirect uri" : "redirect_uri is required",
+			"server",
+		);
+	}
+	// RFC 9396 §5: once discovery advertises types, the parameter is recognized
+	// and must not be ignored, but only extension grants such as CIBA issue
+	// authorization details. Otherwise RFC 6749 §3.1 has it ignored.
+	if (
+		"authorization_details" in query &&
+		oauthAuthorizationServerMetadata(ctx, opts)
+			.authorization_details_types_supported?.length
+	) {
+		return invalidAuthorizationRequest(
+			"invalid_authorization_details",
+			"authorization_details is not supported at the authorization endpoint",
+			"client",
 		);
 	}
 	// Check for invalid scopes if requested from query
@@ -704,46 +991,47 @@ export async function authorizeEndpoint(
 			return !validScopes?.has(scope);
 		});
 		if (invalidScopes.length) {
-			return handleRedirect(
-				ctx,
-				formatErrorURL(
-					query.redirect_uri,
-					"invalid_scope",
-					`The following scopes are invalid: ${invalidScopes.join(", ")}`,
-					query.state,
-					getIssuer(ctx, opts),
-				),
+			return invalidAuthorizationRequest(
+				"invalid_scope",
+				`The following scopes are invalid: ${invalidScopes.join(", ")}`,
+				"client",
 			);
 		}
 	}
+	if (opts.requireOpenId && !requestedScopes?.includes("openid")) {
+		return invalidAuthorizationRequest(
+			"invalid_scope",
+			"the openid scope is required",
+			"client",
+		);
+	}
 	// Always set default scopes if not originally sent
 	if (!requestedScopes) {
-		requestedScopes = client.scopes ?? opts.scopes ?? [];
+		const persistedScopes = client.scopes ?? opts.scopes ?? [];
+		// The persisted scope list is the client's capability set, not an
+		// authorization grant. When the request omits `scope`, fall back to
+		// the operator's registration default scopes, intersected with what
+		// this client actually holds.
+		requestedScopes = opts.clientRegistrationDefaultScopes
+			? persistedScopes.filter((scope) =>
+					opts.clientRegistrationDefaultScopes?.includes(scope),
+				)
+			: persistedScopes;
 		query.scope = requestedScopes.join(" ");
 	}
 	const openidRequested = requestedScopes.includes("openid");
 	if (query.claims !== undefined && !openidRequested) {
-		return handleRedirect(
-			ctx,
-			formatErrorURL(
-				query.redirect_uri,
-				"invalid_request",
-				"openid scope must be requested when using the claims parameter",
-				query.state,
-				getIssuer(ctx, opts),
-			),
+		return invalidAuthorizationRequest(
+			"invalid_request",
+			"openid scope must be requested when using the claims parameter",
+			"client",
 		);
 	}
 	if (openidRequested && !isValidOidcClaimsRequest(query.claims)) {
-		return handleRedirect(
-			ctx,
-			formatErrorURL(
-				query.redirect_uri,
-				"invalid_request",
-				"claims must be a valid Claims request object",
-				query.state,
-				getIssuer(ctx, opts),
-			),
+		return invalidAuthorizationRequest(
+			"invalid_request",
+			"claims must be a valid Claims request object",
+			"client",
 		);
 	}
 	// Fail before sign-in when no supported ACR can satisfy an essential request;
@@ -754,15 +1042,10 @@ export async function authorizeEndpoint(
 			canSatisfyEssentialAcrRequest(query.claims, acr),
 		)
 	) {
-		return handleRedirect(
-			ctx,
-			formatErrorURL(
-				query.redirect_uri,
-				"access_denied",
-				"essential acr requirement cannot be met",
-				query.state,
-				getIssuer(ctx, opts),
-			),
+		return invalidAuthorizationRequest(
+			"access_denied",
+			"essential acr requirement cannot be met",
+			"client",
 		);
 	}
 
@@ -778,22 +1061,13 @@ export async function authorizeEndpoint(
 				requestedScopes,
 			});
 		} catch (err) {
-			if (err instanceof APIError) {
+			if (isAPIError(err)) {
 				const error =
 					(err.body as { error?: string })?.error ?? "invalid_target";
 				const description =
 					(err.body as { error_description?: string })?.error_description ??
 					"requested resource invalid";
-				return handleRedirect(
-					ctx,
-					formatErrorURL(
-						query.redirect_uri,
-						error,
-						description,
-						query.state,
-						getIssuer(ctx, opts),
-					),
-				);
+				return invalidAuthorizationRequest(error, description, "client");
 			}
 			throw err;
 		}
@@ -808,15 +1082,10 @@ export async function authorizeEndpoint(
 	// Validate PKCE parameters if required
 	if (pkceRequired) {
 		if (!query.code_challenge || !query.code_challenge_method) {
-			return handleRedirect(
-				ctx,
-				formatErrorURL(
-					query.redirect_uri,
-					"invalid_request",
-					pkceRequired.valueOf(),
-					query.state,
-					getIssuer(ctx, opts),
-				),
+			return invalidAuthorizationRequest(
+				"invalid_request",
+				pkceRequired.valueOf(),
+				"client",
 			);
 		}
 	}
@@ -825,47 +1094,129 @@ export async function authorizeEndpoint(
 	if (query.code_challenge || query.code_challenge_method) {
 		// Both parameters must be provided together
 		if (!query.code_challenge || !query.code_challenge_method) {
-			return handleRedirect(
-				ctx,
-				formatErrorURL(
-					query.redirect_uri,
-					"invalid_request",
-					"code_challenge and code_challenge_method must both be provided",
-					query.state,
-					getIssuer(ctx, opts),
-				),
+			return invalidAuthorizationRequest(
+				"invalid_request",
+				"code_challenge and code_challenge_method must both be provided",
+				"client",
 			);
 		}
 
 		// Check code challenge method is supported (only S256)
 		const codeChallengesSupported = ["S256"];
 		if (!codeChallengesSupported.includes(query.code_challenge_method)) {
-			return handleRedirect(
-				ctx,
-				formatErrorURL(
-					query.redirect_uri,
-					"invalid_request",
-					"invalid code_challenge method, only S256 is supported",
-					query.state,
-					getIssuer(ctx, opts),
-				),
+			return invalidAuthorizationRequest(
+				"invalid_request",
+				"invalid code_challenge method, only S256 is supported",
+				"client",
 			);
 		}
 	}
 
-	return runAuthorizationInteraction(ctx, opts, request.headers, settings, {
-		query,
-		client,
-		approve: (approval) =>
-			createAuthorizationCodeURL(ctx, opts, {
-				...approval,
-				// An authorization request always carries its validated redirect_uri.
-				query: approval.query as OAuthAuthorizationQuery,
-				clientId: client.clientId,
-				resource: toResourceList(approval.query.resource) ?? [],
-			}),
-	});
+	return { valid: true, query, client };
 }
+
+/**
+ * Parses and validates authorization request parameters received outside the
+ * front channel, throwing an OAuth error response for an invalid request.
+ */
+export async function parseAuthorizationRequest(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	params: unknown,
+	options?: Parameters<typeof validateAuthorizationRequest>[3],
+) {
+	const parsed = authorizationQuerySchema.safeParse(params);
+	if (!parsed.success) {
+		const { error, error_description } = mapIssuesToOAuthError(
+			parsed.error.issues,
+			authorizationQueryErrorCodesByField,
+		);
+		tokenError("BAD_REQUEST", error, error_description);
+	}
+	const validation = await validateAuthorizationRequest(
+		ctx,
+		opts,
+		parsed.data as OAuthAuthorizationQuery,
+		options,
+	);
+	if (!validation.valid) {
+		tokenError("BAD_REQUEST", validation.error, validation.error_description);
+	}
+	return validation;
+}
+
+/**
+ * Validates an authorization request for a plugin endpoint before any
+ * session exists, through the request checks `issueAuthorizationCode` runs.
+ * It does not run `beforeAuthorization`, which `issueAuthorizationCode`
+ * runs on the session. Authenticates no client, issues no code, and stores
+ * no pushed request or DPoP `jti`.
+ */
+export async function validateAuthorizationRequestParams(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	params: ValidateAuthorizationRequestParams,
+): Promise<ValidatedAuthorizationRequest> {
+	if (opts.grantTypes && !opts.grantTypes.includes("authorization_code")) {
+		tokenError(
+			"BAD_REQUEST",
+			"unsupported_response_type",
+			"the authorization_code grant is disabled",
+		);
+	}
+	const requestQuery = withoutClientAuthentication(params.query ?? {});
+	// Without client authentication, nothing else names the client.
+	if (typeof requestQuery.client_id !== "string" || !requestQuery.client_id) {
+		tokenError("BAD_REQUEST", "invalid_request", "client_id is required");
+	}
+	if (requestQuery.request_uri !== undefined) {
+		tokenError(
+			"BAD_REQUEST",
+			"invalid_request",
+			"pass the authorization request parameters, not a request_uri",
+		);
+	}
+	if (requestQuery.request !== undefined) {
+		tokenError(
+			"BAD_REQUEST",
+			"request_not_supported",
+			"request object not supported",
+		);
+	}
+	const { query, client } = await parseAuthorizationRequest(
+		ctx,
+		opts,
+		requestQuery,
+		{ redirectUriOptional: true },
+	);
+	return {
+		query: query as ValidatedAuthorizationRequest["query"],
+		client: toAuthorizationRequestClient(client),
+	};
+}
+
+function toAuthorizationRequestClient(
+	client: SchemaClient<Scope[]>,
+): OAuthAuthorizationRequestClient {
+	const view: OAuthAuthorizationRequestClient = { clientId: client.clientId };
+	for (const field of AUTHORIZATION_REQUEST_CLIENT_FIELDS) {
+		const value = client[field];
+		// Database rows hold null for unset fields.
+		if (value != null) Object.assign(view, { [field]: value });
+	}
+	return view;
+}
+
+const AUTHORIZATION_REQUEST_CLIENT_FIELDS = [
+	"name",
+	"uri",
+	"icon",
+	"contacts",
+	"tos",
+	"policy",
+	"tokenEndpointAuthMethod",
+	"applicationType",
+] as const satisfies readonly (keyof OAuthAuthorizationRequestClient)[];
 
 /**
  * Sends the user to the next required interaction page, or approves the
@@ -1040,7 +1391,7 @@ async function runAuthorizationInteraction(
 				query,
 			});
 		} catch (error) {
-			if (!(error instanceof APIError)) throw error;
+			if (!isAPIError(error)) throw error;
 			if (request.errorURL) return handleRedirect(ctx, request.errorURL(error));
 			const body = error.body as
 				| { error?: OAuthErrorCode; error_description?: string }
@@ -1093,13 +1444,7 @@ async function runAuthorizationInteraction(
 	);
 
 	// Prompt again whenever a requested scope, claim, or resource is not covered.
-	if (
-		!consent ||
-		!consentCovers(consent, scopes, resources) ||
-		!userInfoClaims.every((claim) =>
-			(consent.requestedUserInfoClaims ?? []).includes(claim),
-		)
-	) {
+	if (!consent || !consentCovers(consent, scopes, resources, userInfoClaims)) {
 		if (promptNone) {
 			return redirectWithAuthorizationError(
 				ctx,
@@ -1115,6 +1460,238 @@ async function runAuthorizationInteraction(
 	}
 
 	return approve();
+}
+
+/**
+ * Issues an authorization code for a signed-in user without a redirect, for a
+ * plugin endpoint that completes authorization outside `/oauth2/authorize`.
+ * The request is checked as `/oauth2/authorize` checks it, and each step that
+ * would show a page fails instead with the OIDC Core §3.1.2.6 error that
+ * `prompt=none` returns.
+ */
+export async function issueAuthorizationCode(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	params: IssueAuthorizationCodeParams,
+): Promise<IssuedAuthorizationCode> {
+	if (opts.grantTypes && !opts.grantTypes.includes("authorization_code")) {
+		tokenError(
+			"BAD_REQUEST",
+			"unsupported_response_type",
+			"the authorization_code grant is disabled",
+		);
+	}
+	const serverContext = readServerContext(params.serverContext);
+	const { session, user } = params.session;
+	// The client sends this request directly, as it would to /oauth2/par, so
+	// it authenticates the same way.
+	const { params: requestQuery, bindDpopProof } =
+		await authenticateAuthorizationRequest(
+			ctx,
+			opts,
+			{ ...params.query },
+			"pass the authorization request parameters, not a request_uri",
+		);
+	const validation = await parseAuthorizationRequest(ctx, opts, requestQuery, {
+		redirectUriOptional: true,
+	});
+	const { client } = validation;
+	let query: StoredAuthorizationQuery = validation.query;
+	await bindDpopProof(query);
+	// The policy sees the request as validated, before the satisfied `prompt`
+	// and `max_age` are dropped from the stored copy.
+	const policyQuery = query;
+
+	const promptSet = query.prompt ? parsePrompt(query.prompt) : undefined;
+	if (
+		promptSet &&
+		[...promptSet].some((prompt) => prompt !== "none" && prompt !== "login")
+	) {
+		tokenError(
+			"BAD_REQUEST",
+			"interaction_required",
+			"the requested prompt needs the authorization endpoint",
+		);
+	}
+	const now = new Date();
+	const requiresNewSignIn =
+		promptSet?.has("login") ||
+		(query.max_age !== undefined &&
+			!isWithinMaxAge(new Date(session.createdAt), query.max_age, now));
+	if (session.userId !== user.id || new Date(session.expiresAt) <= now) {
+		tokenError("BAD_REQUEST", "login_required", "authentication required");
+	}
+	if (requiresNewSignIn && !(await wasSessionCreatedInRequest(session.id))) {
+		tokenError(
+			"BAD_REQUEST",
+			"login_required",
+			"the request requires a new sign-in",
+		);
+	}
+	if (promptSet?.has("login")) {
+		// `login` cannot be combined with another accepted prompt, so the
+		// satisfied request has none left.
+		const { prompt: _prompt, ...queryWithoutPrompt } = query;
+		query = queryWithoutPrompt;
+	}
+	if (query.max_age !== undefined) {
+		query = removeMaxAgeFromAuthorizationQuery(query);
+	}
+
+	const headers = ctx.request?.headers ?? ctx.headers ?? new Headers();
+	const policy = await evaluateBeforeAuthorization(opts, {
+		query: policyQuery,
+		pushed: false,
+		client,
+		session: params.session,
+		headers,
+		ctx,
+	});
+	if ("refused" in policy) {
+		tokenError(
+			"BAD_REQUEST",
+			policy.refused.error,
+			policy.refused.error_description,
+		);
+	}
+	// Unlike `prompt=login`, a session created in this request does not
+	// satisfy the policy: at `/oauth2/authorize` the hook runs again after
+	// sign-in and decides on the new session, which cannot happen here.
+	if (policy.requiresLogin) {
+		tokenError(
+			"BAD_REQUEST",
+			"login_required",
+			"beforeAuthorization requires a new sign-in",
+		);
+	}
+	const scopes = parseScopes(query.scope);
+	const resources = toResourceList(query.resource) ?? [];
+	// Each hook gets its own copy of the query.
+	const hookContext = () => ({
+		user,
+		session,
+		scopes,
+		query: serializeAuthorizationQuery(query),
+	});
+	// The caller chose the session, so account selection does not apply.
+	if (
+		(await opts.signup?.shouldRedirect?.({ headers, ...hookContext() })) ||
+		(await opts.postLogin?.shouldRedirect({
+			headers,
+			...hookContext(),
+			isContinuation: false,
+		}))
+	) {
+		tokenError(
+			"BAD_REQUEST",
+			"interaction_required",
+			"End-User interaction is required",
+		);
+	}
+
+	const referenceId = await getConsentReferenceId(opts, hookContext());
+	if (!client.skipConsent) {
+		const consent = await findConsent(
+			ctx,
+			client.clientId,
+			user.id,
+			referenceId,
+		);
+		const userInfoClaims = getRequestedUserInfoClaims(
+			query.claims,
+			getSupportedClaims(opts),
+		);
+		if (
+			!consent ||
+			!consentCovers(consent, scopes, resources, userInfoClaims)
+		) {
+			tokenError(
+				"BAD_REQUEST",
+				"consent_required",
+				"End-User consent is required",
+			);
+		}
+	}
+
+	const authenticationContext = await resolveAuthenticationContext(opts, {
+		user,
+		session,
+		client,
+		scopes,
+		headers,
+		query,
+		amr: params.amr,
+	});
+	// OIDC Core §5.5.1.1: an unmet essential acr is a failed authentication.
+	if (
+		!canSatisfyEssentialAcrRequest(
+			query.claims,
+			authenticationContext.acr ?? LEVEL_0_ACR,
+		)
+	) {
+		tokenError(
+			"BAD_REQUEST",
+			"access_denied",
+			"essential acr requirement cannot be met",
+		);
+	}
+
+	const issued = await storeAuthorizationCode(ctx, opts, {
+		query,
+		userId: user.id,
+		sessionId: session.id,
+		authTime: new Date(session.createdAt).getTime(),
+		...authenticationContext,
+		referenceId,
+		resource: resources,
+		serverContext,
+	});
+	if (!issued) {
+		tokenError(
+			"INTERNAL_SERVER_ERROR",
+			"server_error",
+			"unable to issue an authorization code",
+		);
+	}
+	const { code, expiresAt } = issued;
+	return {
+		code,
+		expiresAt,
+		redirectURL: query.redirect_uri
+			? getAuthorizationCodeURL(
+					ctx,
+					opts,
+					query.redirect_uri,
+					query.state,
+					code,
+				)
+			: undefined,
+	};
+}
+
+/**
+ * Reads `serverContext` back from JSON, as the token endpoint will, so a value
+ * that does not survive JSON as an object fails before the request uses up a
+ * client assertion or DPoP proof.
+ */
+function readServerContext(
+	value: unknown,
+): Record<string, unknown> | undefined {
+	if (value === undefined) return undefined;
+	let stored: unknown;
+	try {
+		stored = JSON.parse(JSON.stringify(value));
+	} catch {
+		stored = undefined;
+	}
+	if (!isRecord(stored)) {
+		tokenError(
+			"INTERNAL_SERVER_ERROR",
+			"server_error",
+			"issueAuthorizationCode serverContext must be a JSON object",
+		);
+	}
+	return stored;
 }
 
 function serializeAuthorizationQuery(query: OAuthInteractionQuery) {
@@ -1134,58 +1711,113 @@ function serializeAuthorizationQuery(query: OAuthInteractionQuery) {
 	return params;
 }
 
+type AuthorizationCodeApproval = {
+	query: StoredAuthorizationQuery;
+	userId: string;
+	sessionId: string;
+	authTime: number;
+	acr?: string;
+	amr?: string[];
+	referenceId?: string;
+	resource?: string[];
+	serverContext?: Record<string, unknown>;
+};
+
+/** Stores a single-use authorization code for an approved request. */
+async function storeAuthorizationCode(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	approval: AuthorizationCodeApproval,
+) {
+	const code = generateRandomString(32, "a-z", "A-Z", "0-9");
+	const iat = Math.floor(Date.now() / 1000);
+	const exp = iat + (opts.codeExpiresIn ?? DEFAULT_CODE_EXPIRES_IN);
+	const expiresAt = new Date(exp * 1000);
+
+	const stored = await ctx.context.internalAdapter.createVerificationValue({
+		identifier: await storeToken(opts.storeTokens, code, "authorization_code"),
+		createdAt: new Date(iat * 1000),
+		updatedAt: new Date(iat * 1000),
+		expiresAt,
+		value: JSON.stringify({
+			type: "authorization_code",
+			query: approval.query,
+			userId: approval.userId,
+			sessionId: approval.sessionId,
+			referenceId: approval.referenceId,
+			authTime: approval.authTime,
+			acr: approval.acr,
+			amr: approval.amr,
+			resource: approval.resource,
+			serverContext: approval.serverContext,
+		} satisfies VerificationValue),
+	});
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) return null;
+	return { code, expiresAt };
+}
+
+/** The client redirect URL that delivers `code` (RFC 6749 §4.1.2, RFC 9207). */
+function getAuthorizationCodeURL(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	redirectUri: string,
+	state: string | undefined,
+	code: string,
+) {
+	const redirectUriWithCode = new URL(redirectUri);
+	redirectUriWithCode.searchParams.set("code", code);
+	if (state) {
+		redirectUriWithCode.searchParams.set("state", state);
+	}
+	redirectUriWithCode.searchParams.set("iss", getIssuer(ctx, opts));
+	return redirectUriWithCode.toString();
+}
+
 /** Stores a single-use authorization code and returns the client redirect URL carrying it. */
 async function createAuthorizationCodeURL(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
-	verificationValue: {
-		query: OAuthAuthorizationQuery;
-		clientId: string;
-		userId: string;
-		sessionId: string;
-		authTime: number;
-		acr?: string;
-		amr?: string[];
-		referenceId?: string;
-		resource?: string[];
-	},
+	approval: AuthorizationCodeApproval & { query: OAuthAuthorizationQuery },
 ) {
-	const code = generateRandomString(32, "a-z", "A-Z", "0-9");
-	const iat = Math.floor(Date.now() / 1000);
-	const exp = iat + (opts.codeExpiresIn ?? 600);
-
-	const data: Omit<Verification, "id" | "createdAt"> = {
-		identifier: await storeToken(opts.storeTokens, code, "authorization_code"),
-		updatedAt: new Date(iat * 1000),
-		expiresAt: new Date(exp * 1000),
-		value: JSON.stringify({
-			type: "authorization_code",
-			query: verificationValue.query,
-			userId: verificationValue.userId,
-			sessionId: verificationValue?.sessionId,
-			referenceId: verificationValue.referenceId,
-			authTime: verificationValue.authTime,
-			acr: verificationValue.acr,
-			amr: verificationValue.amr,
-			resource: verificationValue.resource,
-		} satisfies VerificationValue),
-	};
-	await ctx.context.internalAdapter.createVerificationValue({
-		...data,
-		createdAt: new Date(iat * 1000),
-	});
-
-	const redirectUriWithCode = new URL(verificationValue.query.redirect_uri);
-	redirectUriWithCode.searchParams.set("code", code);
-	if (verificationValue.query.state) {
-		redirectUriWithCode.searchParams.set(
-			"state",
-			verificationValue.query.state,
+	const issued = await storeAuthorizationCode(ctx, opts, approval);
+	// RFC 6749 §4.1.2.1: a code that was not stored is never delivered.
+	if (!issued) {
+		return formatErrorURL(
+			approval.query.redirect_uri,
+			"server_error",
+			"unable to issue an authorization code",
+			approval.query.state,
+			getIssuer(ctx, opts),
 		);
 	}
-	redirectUriWithCode.searchParams.set("iss", getIssuer(ctx, opts));
-
-	return redirectUriWithCode.toString();
+	const { code } = issued;
+	// The code is stored before the request_uri is used up, so a storage
+	// failure leaves the pushed request usable. The code is never delivered
+	// when the request_uri was already used, and is deleted.
+	const requestUri = approval.query.request_uri;
+	if (
+		requestUri !== undefined &&
+		!(await consumePushedAuthorizationRequest(ctx, opts, requestUri))
+	) {
+		await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+			await storeToken(opts.storeTokens, code, "authorization_code"),
+		);
+		return formatErrorURL(
+			approval.query.redirect_uri,
+			"invalid_request_uri",
+			"request_uri is invalid or expired",
+			approval.query.state,
+			getIssuer(ctx, opts),
+		);
+	}
+	return getAuthorizationCodeURL(
+		ctx,
+		opts,
+		approval.query.redirect_uri,
+		approval.query.state,
+		code,
+	);
 }
 
 async function redirectWithPromptCode(
@@ -1228,7 +1860,7 @@ async function signParams(
 	// Add expiration to query parameters
 	const issuedAt = Date.now();
 	const iat = Math.floor(issuedAt / 1000);
-	const exp = iat + (opts.codeExpiresIn ?? 600);
+	const exp = iat + getSignedQueryExpiresIn(opts);
 	const params = serializeAuthorizationQuery(
 		ctx.query as OAuthAuthorizationQuery,
 	);

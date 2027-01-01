@@ -44,6 +44,62 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 		expect(payload.exp! - payload.iat!).toBe(120);
 	});
 
+	/**
+	 * The explicit type signals RFC 10070 compliance, which includes the
+	 * issuer-only audience. Some authorization servers switch to issuer-only
+	 * audience validation when they see it, so an assertion signed for the
+	 * token endpoint must not carry it.
+	 *
+	 * @see https://www.rfc-editor.org/rfc/rfc10070#section-4
+	 */
+	describe("JWT type", () => {
+		const issuer = "https://idp.example.com";
+
+		async function sign(options: { audience?: string; issuer?: string }) {
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			return signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk: await exportJWK(privateKey),
+				algorithm: "ES256",
+				...options,
+			});
+		}
+
+		it("sets the client authentication JWT type for the issuer audience", async () => {
+			const assertion = await sign({ audience: issuer, issuer });
+
+			expect(decodeJwt(assertion).aud).toBe(issuer);
+			expect(decodeProtectedHeader(assertion).typ).toBe(
+				"client-authentication+jwt",
+			);
+		});
+
+		it("sets JWT for the token endpoint audience when the issuer differs", async () => {
+			const assertion = await sign({ issuer });
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
+		});
+
+		it("sets JWT when the issuer is unknown", async () => {
+			const assertion = await sign({ audience: issuer });
+
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
+		});
+
+		it("sets the client authentication JWT type when the issuer is the token endpoint URL", async () => {
+			const assertion = await sign({ issuer: tokenEndpoint });
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe(
+				"client-authentication+jwt",
+			);
+		});
+	});
+
 	it("signs a valid JWT with EdDSA JWK", async () => {
 		const { privateKey, publicKey } = await generateKeyPair("EdDSA", {
 			extractable: true,
@@ -271,6 +327,7 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 			clientId,
 			tokenEndpoint,
 			grantType: "authorization_code",
+			issuer: "https://idp.example.com",
 		});
 		const jwks = createLocalJWKSet({ keys: [publicJwk] });
 		const { payload } = await jwtVerify(assertion, jwks, {
@@ -279,6 +336,124 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 
 		expect(payload.iss).toBe(clientId);
 		expect(payload.sub).toBe(clientId);
-		expect(payload.aud).toBe(tokenEndpoint);
+		expect(payload.aud).toBe("https://idp.example.com");
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc10070#section-4
+	 */
+	describe("audience", () => {
+		const issuer = "https://idp.example.com";
+
+		async function createGetter(audience?: "token_endpoint" | "issuer") {
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			return createPrivateKeyJwtClientAssertionGetter({
+				privateKeyJwk: await exportJWK(privateKey),
+				algorithm: "ES256",
+				audience,
+			});
+		}
+
+		/**
+		 * @see https://openid.net/specs/fapi-security-profile-2_0-final.html#section-5.3.2.1
+		 */
+		it("signs the issuer as a single-string audience", async () => {
+			const getClientAssertion = await createGetter("issuer");
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "refresh_token",
+				issuer,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(issuer);
+		});
+
+		it("signs for the issuer by default when the issuer is known", async () => {
+			const getClientAssertion = await createGetter();
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "client_credentials",
+				issuer,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(issuer);
+			expect(decodeProtectedHeader(assertion).typ).toBe(
+				"client-authentication+jwt",
+			);
+		});
+
+		it("signs for the token endpoint by default when no issuer is known", async () => {
+			const getClientAssertion = await createGetter();
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "client_credentials",
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
+		});
+
+		it("signs for the token endpoint when asked, even with a known issuer", async () => {
+			const getClientAssertion = await createGetter("token_endpoint");
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "client_credentials",
+				issuer,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
+		});
+
+		it("types a token endpoint assertion when the issuer is the same URL", async () => {
+			const getClientAssertion = await createGetter("token_endpoint");
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "client_credentials",
+				issuer: tokenEndpoint,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe(
+				"client-authentication+jwt",
+			);
+		});
+
+		it("refuses to sign when the issuer audience has no issuer", async () => {
+			const getClientAssertion = await createGetter("issuer");
+
+			await expect(
+				getClientAssertion({
+					clientId,
+					tokenEndpoint,
+					grantType: "authorization_code",
+				}),
+			).rejects.toThrow(
+				/audience "issuer" requires the authorization server issuer/,
+			);
+		});
+
+		it("rejects an unsupported audience at construction", async () => {
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			const privateKeyJwk = await exportJWK(privateKey);
+
+			expect(() =>
+				createPrivateKeyJwtClientAssertionGetter({
+					privateKeyJwk,
+					algorithm: "ES256",
+					// @ts-expect-error JS callers can pass an unsupported audience.
+					audience: "https://idp.example.com/token",
+				}),
+			).toThrow(/Unsupported private_key_jwt audience/);
+		});
 	});
 });

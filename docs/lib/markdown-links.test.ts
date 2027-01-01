@@ -27,6 +27,17 @@ describe("versioned Markdown links", () => {
 		);
 	});
 
+	it("scopes only the destination when the label and title repeat the URL", () => {
+		expect(
+			scopeMarkdownLinks(
+				'[/docs/plugins/scim](/docs/plugins/scim "See [setup](/docs/plugins/scim)")',
+				version16,
+			),
+		).toBe(
+			'[/docs/plugins/scim](/docs/1.6/plugins/scim "See [setup](/docs/plugins/scim)")',
+		);
+	});
+
 	it("preserves links in code examples", () => {
 		const content =
 			'Use `[SCIM](/docs/plugins/scim)` as shown below.\n\n```mdx\n<Link href="/docs/introduction" />\n```';

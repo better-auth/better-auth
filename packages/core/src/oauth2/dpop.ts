@@ -2,25 +2,48 @@ import type { JWK, JWTPayload } from "jose";
 import {
 	base64url,
 	calculateJwkThumbprint,
+	decodeJwt,
 	decodeProtectedHeader,
 	importJWK,
 	jwtVerify,
 } from "jose";
+import type { SecondaryStorage } from "../db/type";
+import type { AccessTokenAuthorization } from "./dpop-protocol";
+import {
+	DPOP_PROOF_TYPE,
+	DPOP_SIGNING_ALGORITHMS,
+	deriveDpopAth,
+	normalizeDpopHtu,
+} from "./dpop-protocol";
 
-export const DPOP_AUTHORIZATION_SCHEME = "DPoP";
-export const BEARER_AUTHORIZATION_SCHEME = "Bearer";
-export const DPOP_PROOF_TYPE = "dpop+jwt";
-
-export const DPOP_SIGNING_ALGORITHMS = [
-	"EdDSA",
-	"ES256",
-	"ES512",
-	"PS256",
-	"RS256",
-] as const;
+export type {
+	AccessTokenAuthorization,
+	AccessTokenAuthorizationScheme,
+	DpopSigningAlgorithm,
+} from "./dpop-protocol";
+export {
+	BEARER_AUTHORIZATION_SCHEME,
+	DPOP_AUTHORIZATION_SCHEME,
+	DPOP_NONCE_HEADER,
+	DPOP_PROOF_TYPE,
+	DPOP_SIGNING_ALGORITHMS,
+	deriveDpopAth,
+	normalizeDpopHtu,
+	parseAccessTokenAuthorization,
+	stripAccessTokenAuthorizationScheme,
+} from "./dpop-protocol";
 
 const DEFAULT_DPOP_PROOF_MAX_AGE_SECONDS = 300;
 const MAX_DPOP_JTI_LENGTH = 512;
+const DEFAULT_DPOP_NONCE_EXPIRES_IN_SECONDS = 300;
+// Instances that share a nonce secret can disagree about the time. Accept a
+// nonce minted this far ahead of the verifying instance's clock.
+const DPOP_NONCE_CLOCK_TOLERANCE_SECONDS = 60;
+const MAX_DPOP_NONCE_LENGTH = 128;
+const DPOP_NONCE_TIMESTAMP_BYTES = 8;
+const DPOP_NONCE_MAC_BYTES = 32;
+const DPOP_NONCE_KEY_SALT = new TextEncoder().encode("better-auth:dpop-nonce");
+const DPOP_NONCE_KEY_INFO = new TextEncoder().encode("v1");
 
 const JWK_PRIVATE_FIELDS = new Set([
 	"d",
@@ -31,18 +54,15 @@ const JWK_PRIVATE_FIELDS = new Set([
 	"qi",
 	"oth",
 	"k",
+	"priv",
 ]);
 
-export type DpopSigningAlgorithm = (typeof DPOP_SIGNING_ALGORITHMS)[number];
-
-export type AccessTokenAuthorizationScheme = "Bearer" | "DPoP" | "Unknown";
-
-export interface AccessTokenAuthorization {
-	scheme: AccessTokenAuthorizationScheme;
-	token: string;
-}
-
-export type DpopProofErrorCode = "invalid_dpop_proof";
+/**
+ * `use_dpop_nonce` means the proof was otherwise valid but lacked a current
+ * server-provided nonce (RFC 9449 §8, §9); the client retries with the nonce
+ * from the `DPoP-Nonce` response header.
+ */
+export type DpopProofErrorCode = "invalid_dpop_proof" | "use_dpop_nonce";
 
 export type DpopProofError = Error & {
 	code: DpopProofErrorCode;
@@ -58,17 +78,28 @@ export interface DpopReplayStore {
 	reserve: (reservation: DpopReplayReservation) => Promise<boolean> | boolean;
 }
 
+// Expired reservations are swept at most this often, so each request does not
+// scan every proof recorded within the replay window.
+const DPOP_REPLAY_SWEEP_INTERVAL_MS = 60_000;
+
 export function createInMemoryDpopReplayStore(): DpopReplayStore {
 	const reservations = new Map<string, number>();
+	let nextSweepMs = 0;
 	return {
 		reserve({ key, expiresAt, now }) {
 			const nowMs = now.getTime();
-			for (const [storedKey, expiresAtMs] of reservations) {
-				if (expiresAtMs <= nowMs) {
-					reservations.delete(storedKey);
+			if (nowMs >= nextSweepMs) {
+				for (const [storedKey, expiresAtMs] of reservations) {
+					if (expiresAtMs <= nowMs) {
+						reservations.delete(storedKey);
+					}
 				}
+				nextSweepMs = nowMs + DPOP_REPLAY_SWEEP_INTERVAL_MS;
 			}
-			if (reservations.has(key)) return false;
+			const storedExpiresAtMs = reservations.get(key);
+			if (storedExpiresAtMs !== undefined && storedExpiresAtMs > nowMs) {
+				return false;
+			}
 			reservations.set(key, expiresAt.getTime());
 			return true;
 		},
@@ -89,26 +120,84 @@ export interface DpopReplayReservations {
 }
 
 /**
- * Database-backed DPoP proof replay store built on the auth context's
- * verification reservation primitive (`internalAdapter.reserveVerificationValue`),
- * the same atomic single-use mechanism that guards SAML assertion ids and other
- * one-time tokens. A replayed proof collides on the deterministic reservation id
- * so `reserve` returns `false`, giving cross-instance anti-replay. Prefer this
- * over {@link createInMemoryDpopReplayStore} for any multi-instance or serverless
- * resource server. Requires database-backed verification storage; a
- * secondary-storage-only deployment rejects the proof (fails closed).
+ * The parts of the auth context (`await auth.$context`) that
+ * {@link createDpopReplayStore} reads to choose where it records proofs.
+ */
+export interface DpopReplayAuthContext {
+	internalAdapter: DpopReplayReservations;
+	secondaryStorage?: Pick<SecondaryStorage, "increment"> | undefined;
+	options: {
+		verification?: { storeInDatabase?: boolean | undefined } | undefined;
+		// Without it, options that omit `verification` share no property with
+		// this type, and TypeScript rejects them as a weak-type mismatch.
+		[option: string]: unknown;
+	};
+}
+
+/**
+ * Shared DPoP proof replay store backed by the auth instance's storage, so a
+ * proof used on one instance is rejected on every other. Prefer it over
+ * {@link createInMemoryDpopReplayStore} for any multi-instance or serverless
+ * resource server.
+ *
+ * Pass the auth context, `await auth.$context`. Proofs are then recorded in
+ * secondary storage when verification values live there, and otherwise in the
+ * database through the verification reservation that also guards SAML
+ * assertion ids. Passing only `internalAdapter` always uses the database, which
+ * throws on a deployment that keeps verification values only in secondary
+ * storage.
  */
 export function createDpopReplayStore(
-	reservations: DpopReplayReservations,
+	source: DpopReplayAuthContext | DpopReplayReservations,
 ): DpopReplayStore {
+	if ("internalAdapter" in source) {
+		const { secondaryStorage } = source;
+		if (secondaryStorage && !source.options.verification?.storeInDatabase) {
+			return {
+				// `increment` is atomic, so exactly one caller sees the first count.
+				reserve: async ({ key, expiresAt, now }) =>
+					(await secondaryStorage.increment(
+						`dpop-proof:${key}`,
+						Math.max(
+							1,
+							Math.ceil((expiresAt.getTime() - now.getTime()) / 1000),
+						),
+					)) === 1,
+			};
+		}
+		return createDpopReplayStore(source.internalAdapter);
+	}
 	return {
 		reserve: ({ key, expiresAt }) =>
-			reservations.reserveVerificationValue({
+			source.reserveVerificationValue({
 				identifier: `dpop-proof:${key}`,
 				value: key,
 				expiresAt,
 			}),
 	};
+}
+
+/**
+ * Settings for server-provided DPoP nonces (RFC 9449 §8 and §9).
+ *
+ * Nonces are stateless: each one is the issue time plus an HMAC over it, keyed
+ * from `secret`. Any instance holding the same secret accepts a nonce another
+ * instance issued, and nothing is stored per nonce.
+ */
+export interface DpopNonceOptions {
+	/**
+	 * Secret the nonces are derived from. Every instance serving the same
+	 * origin must use the same value: clients keep one nonce per origin, so
+	 * endpoints that share an origin but not a secret reject each other's nonces
+	 * and cost the client an extra round trip on every switch.
+	 */
+	secret: string;
+	/**
+	 * Seconds a nonce is accepted after it is issued.
+	 *
+	 * @default 300
+	 */
+	expiresIn?: number;
 }
 
 export interface VerifyDpopProofOptions {
@@ -122,6 +211,12 @@ export interface VerifyDpopProofOptions {
 	proofMaxAgeSeconds?: number;
 	signingAlgorithms?: readonly string[];
 	replayStore?: DpopReplayStore;
+	/**
+	 * Require a server-provided nonce issued with these settings. A proof that
+	 * is otherwise valid but has no nonce, or one that is expired or was not
+	 * issued with this secret, fails with `use_dpop_nonce`.
+	 */
+	nonce?: DpopNonceOptions;
 }
 
 export interface VerifiedDpopProof {
@@ -132,6 +227,7 @@ export interface VerifiedDpopProof {
 	htu: string;
 	iat: number;
 	ath?: string;
+	nonce?: string;
 	replayKey: string;
 	expiresAt: Date;
 }
@@ -147,52 +243,187 @@ export function isDpopProofError(error: unknown): error is DpopProofError {
 	return (
 		error instanceof Error &&
 		"code" in error &&
-		error.code === "invalid_dpop_proof"
+		(error.code === "invalid_dpop_proof" || error.code === "use_dpop_nonce")
 	);
 }
 
-export function parseAccessTokenAuthorization(
-	authorization: string | null | undefined,
-): AccessTokenAuthorization | undefined {
-	if (!authorization) return undefined;
-	const value = authorization.trim();
-	if (!value) return undefined;
-	const match = /^([A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*)\s+(.+)$/.exec(value);
-	if (!match) {
-		return { scheme: "Unknown", token: value };
+function resolveDpopNonceExpiresIn(options: DpopNonceOptions): number {
+	const expiresIn = options.expiresIn ?? DEFAULT_DPOP_NONCE_EXPIRES_IN_SECONDS;
+	if (!Number.isSafeInteger(expiresIn) || expiresIn <= 0) {
+		throw new TypeError("DPoP nonce expiresIn must be a positive integer");
 	}
-	const scheme = match[1] ?? "";
-	const token = match[2]?.trim() ?? "";
-	if (scheme.toLowerCase() === "bearer") {
-		return { scheme: "Bearer", token };
-	}
-	if (scheme.toLowerCase() === "dpop") {
-		return { scheme: "DPoP", token };
-	}
-	return { scheme: "Unknown", token: value };
+	return expiresIn;
 }
 
-export function stripAccessTokenAuthorizationScheme(token: string): string {
-	return parseAccessTokenAuthorization(token)?.token ?? token;
-}
-
-export function normalizeDpopHtu(url: string): string {
-	const parsed = new URL(url);
-	// RFC 9449 §4.2: `htu` is the target URI without query and fragment parts.
-	// Reject a fragment rather than silently strip it, so a malformed proof
-	// fails fast instead of matching a request URL it does not actually name.
-	if (parsed.hash) {
-		throw new Error("DPoP proof htu must not contain a fragment");
+async function importDpopNonceKey(secret: string): Promise<CryptoKey> {
+	if (typeof secret !== "string" || secret.length === 0) {
+		throw new TypeError("DPoP nonce secret must be a non-empty string");
 	}
-	return `${parsed.origin}${parsed.pathname}`;
-}
-
-export async function deriveDpopAth(accessToken: string): Promise<string> {
-	const digest = await crypto.subtle.digest(
-		"SHA-256",
-		new TextEncoder().encode(accessToken),
+	// A dedicated HKDF subkey keeps nonce MACs separate from every other use of
+	// the same secret, such as cookie signatures.
+	const baseKey = await crypto.subtle.importKey(
+		"raw",
+		new TextEncoder().encode(secret),
+		"HKDF",
+		false,
+		["deriveKey"],
 	);
-	return base64url.encode(new Uint8Array(digest));
+	return crypto.subtle.deriveKey(
+		{
+			name: "HKDF",
+			hash: "SHA-256",
+			salt: DPOP_NONCE_KEY_SALT,
+			info: DPOP_NONCE_KEY_INFO,
+		},
+		baseKey,
+		{ name: "HMAC", hash: "SHA-256", length: 256 },
+		false,
+		["sign", "verify"],
+	);
+}
+
+function encodeDpopNonceTimestamp(seconds: number): Uint8Array<ArrayBuffer> {
+	const bytes = new Uint8Array(DPOP_NONCE_TIMESTAMP_BYTES);
+	new DataView(bytes.buffer).setBigUint64(0, BigInt(seconds));
+	return bytes;
+}
+
+function decodeDpopNonceBytes(
+	value: string,
+	length: number,
+): Uint8Array<ArrayBuffer> | undefined {
+	try {
+		const bytes = base64url.decode(value);
+		return bytes.length === length
+			? new Uint8Array(bytes as Uint8Array<ArrayBuffer>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function mintDpopNonce(
+	secret: string,
+	nowSeconds: number,
+): Promise<string> {
+	const key = await importDpopNonceKey(secret);
+	const timestamp = encodeDpopNonceTimestamp(nowSeconds);
+	const mac = await crypto.subtle.sign("HMAC", key, timestamp);
+	return `${base64url.encode(timestamp)}.${base64url.encode(new Uint8Array(mac))}`;
+}
+
+/**
+ * Issues a server-provided DPoP nonce (RFC 9449 §8 and §9) for the
+ * `DPoP-Nonce` response header.
+ *
+ * A resource server that requires nonces through
+ * `verifyAccessTokenRequest({ dpop: { nonce } })` calls this with the same
+ * `secret` to send the next nonce on its successful responses (§8.2), or from
+ * an endpoint that only hands out nonces, such as an OpenID4VCI Nonce Endpoint.
+ * Nonces carry no per-client state, so one value serves every client until it
+ * expires. Responses that carry one should send `Cache-Control: no-store` and,
+ * for browser clients, list `DPoP-Nonce` in `Access-Control-Expose-Headers`.
+ */
+export async function createDpopNonce(options: {
+	secret: string;
+}): Promise<string> {
+	return mintDpopNonce(options.secret, Math.floor(Date.now() / 1000));
+}
+
+/**
+ * Returns whether `nonce` was issued with `options.secret` and has not expired.
+ */
+async function isValidDpopNonce(
+	nonce: string,
+	options: DpopNonceOptions,
+	nowSeconds: number,
+): Promise<boolean> {
+	const expiresIn = resolveDpopNonceExpiresIn(options);
+	if (nonce.length > MAX_DPOP_NONCE_LENGTH) return false;
+	const [encodedTimestamp, encodedMac, ...rest] = nonce.split(".");
+	if (!encodedTimestamp || !encodedMac || rest.length > 0) return false;
+	const timestamp = decodeDpopNonceBytes(
+		encodedTimestamp,
+		DPOP_NONCE_TIMESTAMP_BYTES,
+	);
+	const mac = decodeDpopNonceBytes(encodedMac, DPOP_NONCE_MAC_BYTES);
+	if (!timestamp || !mac) return false;
+	const key = await importDpopNonceKey(options.secret);
+	// WebCrypto's HMAC verify compares in constant time.
+	if (!(await crypto.subtle.verify("HMAC", key, mac, timestamp))) {
+		return false;
+	}
+	const issuedAt = Number(new DataView(timestamp.buffer).getBigUint64(0));
+	return (
+		issuedAt - nowSeconds <= DPOP_NONCE_CLOCK_TOLERANCE_SECONDS &&
+		nowSeconds - issuedAt <= expiresIn
+	);
+}
+
+async function assertDpopNonce(
+	payload: JWTPayload,
+	options: DpopNonceOptions,
+	nowSeconds: number,
+) {
+	const nonce = payload.nonce;
+	if (nonce === undefined) {
+		throw createDpopProofError(
+			"use_dpop_nonce",
+			"DPoP proof must include a server-provided nonce",
+		);
+	}
+	if (typeof nonce !== "string" || nonce.length === 0) {
+		throw createDpopProofError(
+			"invalid_dpop_proof",
+			"DPoP proof nonce must be a non-empty string",
+		);
+	}
+	if (!(await isValidDpopNonce(nonce, options, nowSeconds))) {
+		throw createDpopProofError(
+			"use_dpop_nonce",
+			"DPoP proof nonce is invalid or expired",
+		);
+	}
+	return nonce;
+}
+
+/**
+ * Checks only the `nonce` claim of a DPoP proof, without verifying the proof.
+ *
+ * Use it to issue the RFC 9449 §8 `use_dpop_nonce` challenge before a request
+ * consumes a one-time credential, such as an authorization code, so the
+ * client's retry with the nonce can still redeem it. It never accepts a proof:
+ * {@link verifyDpopProof} with the same `nonce` settings must still verify it.
+ * A proof that cannot be decoded passes, so full verification reports it as
+ * `invalid_dpop_proof`.
+ *
+ * Pass the same `nowSeconds` to this check and to the later
+ * {@link verifyDpopProof}, so a nonce that passes here cannot expire before
+ * the request finishes.
+ *
+ * Throws a {@link DpopProofError} with `use_dpop_nonce` when the nonce is
+ * missing, expired, or was not issued with `options.secret`.
+ */
+export async function assertDpopProofNonce(
+	proofJwt: string,
+	options: DpopNonceOptions,
+	nowSeconds: number = Math.floor(Date.now() / 1000),
+): Promise<void> {
+	let payload: JWTPayload;
+	try {
+		payload = decodeJwt(proofJwt);
+	} catch {
+		return;
+	}
+	// A malformed `nonce` claim is a malformed proof: leave it to full
+	// verification, which reports `invalid_dpop_proof`.
+	if (
+		payload.nonce !== undefined &&
+		(typeof payload.nonce !== "string" || payload.nonce.length === 0)
+	) {
+		return;
+	}
+	await assertDpopNonce(payload, options, nowSeconds);
 }
 
 export async function deriveDpopJkt(jwk: JWK): Promise<string> {
@@ -320,6 +551,7 @@ export async function verifyDpopProof({
 	proofMaxAgeSeconds = DEFAULT_DPOP_PROOF_MAX_AGE_SECONDS,
 	signingAlgorithms = DPOP_SIGNING_ALGORITHMS,
 	replayStore,
+	nonce: nonceOptions,
 }: VerifyDpopProofOptions): Promise<VerifiedDpopProof> {
 	if (!proofJwt || proofJwt.split(".").length !== 3) {
 		throw createDpopProofError(
@@ -436,6 +668,13 @@ export async function verifyDpopProof({
 		);
 	}
 
+	// Checked after every other claim, so `use_dpop_nonce` means only the nonce
+	// needs fixing, and before the replay reservation, so a challenged proof
+	// does not consume a reservation.
+	const nonce = nonceOptions
+		? await assertDpopNonce(payload, nonceOptions, nowSeconds)
+		: undefined;
+
 	// Key the replay record on the canonical method and normalized URL that
 	// verification actually compared against, not the raw claim values. Otherwise
 	// the same `jti` could be reused with different `htm` casing or a different
@@ -446,7 +685,9 @@ export async function verifyDpopProof({
 		htu: normalizedHtu,
 		jti,
 	});
-	const expiresAt = new Date((iat + proofMaxAgeSeconds) * 1000);
+	// `nowSeconds` is floored, so the window above accepts the proof until one
+	// second after `iat + proofMaxAgeSeconds`. The reservation must outlive it.
+	const expiresAt = new Date((iat + proofMaxAgeSeconds + 1) * 1000);
 	await reserveDpopReplay(replayStore, {
 		key: replayKey,
 		expiresAt,
@@ -461,12 +702,16 @@ export async function verifyDpopProof({
 		htu: normalizedHtu,
 		iat,
 		ath,
+		...(nonce ? { nonce } : {}),
 		replayKey,
 		expiresAt,
 	};
 }
 
-export type DpopBindingErrorCode = "invalid_token" | "invalid_dpop_proof";
+export type DpopBindingErrorCode =
+	| "invalid_token"
+	| "invalid_dpop_proof"
+	| "use_dpop_nonce";
 
 export type DpopBindingError = Error & {
 	code: DpopBindingErrorCode;
@@ -483,7 +728,9 @@ export function isDpopBindingError(error: unknown): error is DpopBindingError {
 	return (
 		error instanceof Error &&
 		"code" in error &&
-		(error.code === "invalid_token" || error.code === "invalid_dpop_proof")
+		(error.code === "invalid_token" ||
+			error.code === "invalid_dpop_proof" ||
+			error.code === "use_dpop_nonce")
 	);
 }
 
@@ -499,6 +746,8 @@ export interface EnforceDpopBindingParams {
 	replayStore?: DpopReplayStore;
 	proofMaxAgeSeconds?: number;
 	signingAlgorithms?: readonly string[];
+	/** Require a server-provided nonce on the proof (RFC 9449 §9). */
+	nonce?: DpopNonceOptions;
 }
 
 /**
@@ -509,8 +758,9 @@ export interface EnforceDpopBindingParams {
  * matching key" decision, shared by every resource-server entry point.
  *
  * Throws a {@link DpopBindingError} on any mismatch so callers map the
- * `invalid_token` / `invalid_dpop_proof` code into their own transport. Returns
- * normally for a valid bearer token (no `cnf.jkt`, no DPoP scheme).
+ * `invalid_token` / `invalid_dpop_proof` / `use_dpop_nonce` code into their own
+ * transport. Returns normally for a valid bearer token (no `cnf.jkt`, no DPoP
+ * scheme).
  */
 export async function enforceDpopBinding({
 	payload,
@@ -521,6 +771,7 @@ export async function enforceDpopBinding({
 	replayStore,
 	proofMaxAgeSeconds,
 	signingAlgorithms,
+	nonce,
 }: EnforceDpopBindingParams): Promise<void> {
 	const dpopJkt = getDpopJktFromPayload(payload);
 
@@ -558,10 +809,11 @@ export async function enforceDpopBinding({
 			proofMaxAgeSeconds,
 			signingAlgorithms,
 			replayStore,
+			nonce,
 		});
 	} catch (error) {
 		if (isDpopProofError(error)) {
-			throw createDpopBindingError("invalid_dpop_proof", error.message);
+			throw createDpopBindingError(error.code, error.message);
 		}
 		throw error;
 	}

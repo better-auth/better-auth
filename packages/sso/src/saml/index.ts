@@ -17,7 +17,7 @@ export { resolveSigningCerts, validateCertSources } from "./cert";
 export {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
-	SAML_HTTP_POST_BINDING,
+	readSAMLEmail,
 	validateSAMLResponseBinding,
 } from "./response-binding";
 export { validateAudience, validateInResponseTo } from "./response-validation";

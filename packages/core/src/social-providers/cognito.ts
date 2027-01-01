@@ -6,9 +6,11 @@ import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
 	getPrimaryClientId,
+	parseStringBoolean,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 /**
  * Profile data from a Cognito ID token or userinfo response.
@@ -74,7 +76,8 @@ export const cognito = (options: CognitoOptions) => {
 	const cleanDomain = options.domain.replace(/^https?:\/\//, "");
 	const authorizationEndpoint = `https://${cleanDomain}/oauth2/authorize`;
 	const tokenEndpoint = `https://${cleanDomain}/oauth2/token`;
-	const userInfoEndpoint = `https://${cleanDomain}/oauth2/userinfo`;
+	const userInfoEndpoint =
+		options.userInfoEndpoint ?? `https://${cleanDomain}/oauth2/userinfo`;
 
 	return {
 		id: "cognito",
@@ -144,7 +147,7 @@ export const cognito = (options: CognitoOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 
@@ -158,7 +161,7 @@ export const cognito = (options: CognitoOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 
@@ -172,6 +175,7 @@ export const cognito = (options: CognitoOptions) => {
 					options.region,
 					options.userPoolId,
 					claims.iss === updatedIssuer ? updatedIssuer : originalIssuer,
+					options.jwksEndpoint,
 				);
 			},
 			issuer: [originalIssuer, updatedIssuer],
@@ -242,9 +246,9 @@ export const cognito = (options: CognitoOptions) => {
 									"",
 								email: userInfo.email,
 								image: userInfo.picture,
+								// The user info endpoint returns `email_verified` as a string.
 								emailVerified:
-									userInfo.email_verified === true ||
-									userInfo.email_verified === "true",
+									parseStringBoolean(userInfo.email_verified) ?? false,
 								...userMap,
 							},
 							data: userInfo,
@@ -267,11 +271,12 @@ export const getCognitoPublicKey = async (
 	region: string,
 	userPoolId: string,
 	issuer = `https://cognito-idp.${region}.amazonaws.com/${userPoolId}`,
+	jwksEndpoint?: string,
 ) => {
-	const COGNITO_JWKS_URI = `${issuer}/.well-known/jwks.json`;
+	const COGNITO_JWKS_URI = jwksEndpoint ?? `${issuer}/.well-known/jwks.json`;
 
 	try {
-		const { data } = await betterFetch<{
+		const { data } = await fetchRefusingRedirects<{
 			keys: Array<{
 				kid: string;
 				alg: string;

@@ -9,6 +9,23 @@ export interface TimestampValidationOptions {
 	};
 }
 
+/**
+ * Returns the SAML clock skew in milliseconds, or the 5-minute default when it
+ * is not set.
+ * @throws {TypeError} If the clock skew is not a finite, nonnegative number
+ */
+export function resolveSAMLClockSkew(clockSkew: number | undefined): number {
+	if (clockSkew === undefined) {
+		return constants.DEFAULT_CLOCK_SKEW_MS;
+	}
+	if (!Number.isFinite(clockSkew) || clockSkew < 0) {
+		throw new TypeError(
+			"SAML clockSkew must be a finite, nonnegative number of milliseconds.",
+		);
+	}
+	return clockSkew;
+}
+
 /** Conditions extracted from SAML assertion */
 export interface SAMLConditions {
 	notBefore?: string;
@@ -18,13 +35,14 @@ export interface SAMLConditions {
 /**
  * Validates SAML assertion timestamp conditions (NotBefore/NotOnOrAfter).
  * Prevents acceptance of expired or future-dated assertions.
+ * @throws {TypeError} If `clockSkew` is not a finite, nonnegative number
  * @throws {APIError} If timestamps are invalid, expired, or not yet valid
  */
 export function validateSAMLTimestamp(
 	conditions: SAMLConditions | undefined,
 	options: TimestampValidationOptions = {},
 ): void {
-	const clockSkew = options.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
+	const clockSkew = resolveSAMLClockSkew(options.clockSkew);
 	const hasTimestamps = conditions?.notBefore || conditions?.notOnOrAfter;
 
 	if (!hasTimestamps) {
@@ -62,13 +80,15 @@ export function validateSAMLTimestamp(
 
 	if (conditions?.notOnOrAfter) {
 		const notOnOrAfterTime = new Date(conditions.notOnOrAfter).getTime();
-		if (Number.isNaN(notOnOrAfterTime)) {
+		// Replay protection stores the end of the acceptance window as a Date.
+		const expiresAt = notOnOrAfterTime + clockSkew;
+		if (Number.isNaN(new Date(expiresAt).getTime())) {
 			throw new APIError("BAD_REQUEST", {
 				message: "SAML assertion has invalid NotOnOrAfter timestamp",
-				details: `Unable to parse NotOnOrAfter value: ${conditions.notOnOrAfter}`,
+				details: "NotOnOrAfter plus clock skew must be a valid date.",
 			});
 		}
-		if (now > notOnOrAfterTime + clockSkew) {
+		if (now > expiresAt) {
 			throw new APIError("BAD_REQUEST", {
 				message: "SAML assertion has expired",
 				details: `Current time is after NotOnOrAfter (with ${clockSkew}ms clock skew tolerance)`,

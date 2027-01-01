@@ -1,5 +1,39 @@
 # @better-auth/passkey
 
+## 1.8.0-beta.13
+
+### Minor Changes
+
+- [#13125](https://github.com/better-auth/better-auth/pull/13125) [`a6f5fd7`](https://github.com/better-auth/better-auth/commit/a6f5fd72f14530f1d31cf9f7ef37e9423d0c3c57) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The passkey plugin now uses SimpleWebAuthn 14, which requires Node.js 22 or newer (Deno 2.4 or newer) and offers ML-DSA-44 first when the runtime supports it. Configuring an ML-DSA algorithm on an unsupported runtime throws when you create the plugin.
+
+  New registrations using ES384, ES512, PS256, PS384, PS512, RS384, RS512, or RS1 now require an explicit `registration.supportedAlgorithmIDs` list that includes the credential's algorithm. Existing passkeys can still sign in.
+
+  For credential transports, replace `AuthenticatorTransportFuture` imports from `@better-auth/passkey/client` with `AuthenticatorTransport` or use `string[]` for transport lists.
+
+## 1.8.0-beta.12
+
+## 1.8.0-beta.11
+
+## 1.8.0-beta.10
+
+## 1.8.0-beta.9
+
+## 1.8.0-beta.8
+
+## 1.8.0-beta.7
+
+## 1.8.0-beta.6
+
+## 1.8.0-beta.5
+
+### Minor Changes
+
+- [#12202](https://github.com/better-auth/better-auth/pull/12202) [`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda) Thanks [@bytaesu](https://github.com/bytaesu)! - The passkey plugin now applies `authenticatorSelection.userVerification` to both ceremonies. The configured policy is requested during authentication as well as registration, and when it is `required`, responses without the user verification flag are rejected.
+
+- [#12202](https://github.com/better-auth/better-auth/pull/12202) [`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda) Thanks [@bytaesu](https://github.com/bytaesu)! - With a server-side session store, passkey registration, device-code approval, two-factor enrollment, phone number changes, social account linking, and organization invitations now require a session that is still active in the store, even with cookie caching, so sessions created from API keys with `enableSessionForAPIKeys` are refused there. Social link callbacks also require the session that started the link, so direct `linkOAuthAccount` callers must pass it in OAuth state.
+
+## 1.8.0-beta.4
+
 ## 1.8.0-beta.3
 
 ## 1.8.0-beta.2
@@ -13,6 +47,70 @@
 - Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
   - better-auth@1.8.0-beta.0
   - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+### Patch Changes
+
+- [#13123](https://github.com/better-auth/better-auth/pull/13123) [`cbade91`](https://github.com/better-auth/better-auth/commit/cbade91dd47176b22a071147249b82e8ce465dfa) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Set `registration.supportedAlgorithmIDs` to choose which algorithms to offer for new passkeys, in preference order. Registration rejects credentials that use an algorithm outside your list.
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey registration and authentication options are no longer returned when a `verification.create.before` database hook returns `false` for the challenge record. Both endpoints now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500) instead of returning a challenge that verification would reject.
+
+## 1.7.28
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Official packages now accept any `better-call` 1.4 patch release from 1.4.5 as a peer.
+
+- [#12503](https://github.com/better-auth/better-auth/pull/12503) [`87ede79`](https://github.com/better-auth/better-auth/commit/87ede7984d4df152ae3c0f5a58a2d08299b24281) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fixed errors from hooks and endpoints turning into generic 500 responses or skipping their error handling in the OAuth provider, Client ID Metadata Document, passkey, SSO, SCIM, and Stripe plugins when the app installs more than one copy of `better-call`.
+
+## 1.7.23
+
+## 1.7.22
+
+## 1.7.21
+
+### Patch Changes
+
+- [#12388](https://github.com/better-auth/better-auth/pull/12388) [`070d101`](https://github.com/better-auth/better-auth/commit/070d10139692e1af858e4eba003d465621d56411) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - If a wildcard in `baseURL.allowedHosts` covers your passkey `rpID`, such as `rpID: "example.com"` with `allowedHosts: ["*.example.com"]`, your server now starts without a passkey `origin`. Since 1.7.16 it threw at startup unless `origin` was set, and passkeys then worked only on the origins listed there, so tenants added at runtime needed a redeploy.
+
+  In that setup, without `origin`, a passkey is accepted only from an exact `allowedHosts` entry, the `fallback` origin, or an origin listed exactly in `trustedOrigins`. The host the request names and wildcard entries do not count. To allow tenants added at runtime, return their origins from a `trustedOrigins` function that checks your tenant records. If you set `origin`, or no wildcard covers your `rpID`, nothing changes.
+
+## 1.7.20
+
+## 1.7.19
+
+## 1.7.18
+
+## 1.7.17
+
+### Patch Changes
+
+- [#12225](https://github.com/better-auth/better-auth/pull/12225) [`3ab3dbf`](https://github.com/better-auth/better-auth/commit/3ab3dbf6d4c50f6421f4129f860d1ce1b6894f65) Thanks [@bytaesu](https://github.com/bytaesu)! - Passkey registration and sign-in now work when one `passkey()` plugin is shared between auth instances where some set `baseURL` and others do not. Previously one of the instances could fail with `ORIGIN_NOT_CONFIGURED` or verify against the other instance's origin settings.
+
+## 1.7.16
+
+### Patch Changes
+
+- [#12198](https://github.com/better-auth/better-auth/pull/12198) [`f25081a`](https://github.com/better-auth/better-auth/commit/f25081ac0476a9a4295f7a9736ae7239974c7b1e) Thanks [@bytaesu](https://github.com/bytaesu)! - Passkey registration, device authorization, two-factor enrollment and verification, social account linking, and phone number changes now reject a session revoked in the database or secondary storage, even when cookie caching is enabled. Sessions created from API keys are refused on these routes, except two-factor enrollment and phone number changes.
+
+- [#12198](https://github.com/better-auth/better-auth/pull/12198) [`f25081a`](https://github.com/better-auth/better-auth/commit/f25081ac0476a9a4295f7a9736ae7239974c7b1e) Thanks [@bytaesu](https://github.com/bytaesu)! - The expected WebAuthn origin now comes from server configuration instead of the request: the `origin` option, or the `baseURL` origin plus a frontend origin listed exactly in `trustedOrigins`. Set `origin` when `rpID` is set and a wildcard in `baseURL.allowedHosts` covers it.
+
+- [#12198](https://github.com/better-auth/better-auth/pull/12198) [`f25081a`](https://github.com/better-auth/better-auth/commit/f25081ac0476a9a4295f7a9736ae7239974c7b1e) Thanks [@bytaesu](https://github.com/bytaesu)! - `authenticatorSelection.userVerification` now applies to authentication as well as registration: it is requested in authentication options, and with `required` passkey registration and sign-in reject responses without user verification.
+
+## 1.7.15
 
 ## 1.7.14
 

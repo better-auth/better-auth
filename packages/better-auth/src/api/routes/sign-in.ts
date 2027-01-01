@@ -12,6 +12,7 @@ import * as z from "zod";
 import { getAwaitableValue } from "../../context/helpers";
 import { setSessionCookie } from "../../cookies";
 import { parseUserOutput } from "../../db/schema";
+import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import {
 	resolveOAuthAccountKeyForAPI,
 	toOAuthProfileRecord,
@@ -27,6 +28,7 @@ import { assertPasswordNotTooLong } from "../../utils/password";
 import { safeCloneRequest } from "../../utils/request";
 import { formCsrfMiddleware } from "../middlewares/origin-check";
 import { createEmailVerificationToken } from "./email-verification";
+import { consumeIssuedIdTokenNonce } from "./id-token-nonce";
 
 const socialSignInBodySchema = z.object({
 	/**
@@ -286,6 +288,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					);
 				}
 				const { token, nonce } = c.body.idToken;
+				await consumeIssuedIdTokenNonce(c, provider, nonce);
 				const valid = await verifyProviderIdToken(provider, token, nonce, c);
 				if (!valid) {
 					c.context.logger.warn("Invalid id token", {
@@ -299,7 +302,9 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					refreshToken: c.body.idToken.refreshToken,
 					user: c.body.idToken.user,
 				};
-				const userInfo = await provider.getUserInfo(oauthTokens);
+				const userInfo = provider.getUserInfoFromIdToken
+					? await provider.getUserInfoFromIdToken(token)
+					: await provider.getUserInfo(oauthTokens);
 				if (!userInfo || !userInfo?.user) {
 					c.context.logger.error("Failed to get user info", {
 						provider: c.body.provider,
@@ -325,6 +330,12 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					userInfo.data,
 				);
 				const providerProfile = toOAuthProfileRecord(userInfo.data);
+				const accountFields = await resolveOAuthAccountFields(
+					c,
+					provider,
+					oauthTokens,
+					userInfo.user,
+				);
 				const data = await handleOAuthUserInfo(c, {
 					userInfo: {
 						...userInfo.user,
@@ -339,6 +350,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 						accessToken: c.body.idToken.accessToken,
 						idToken: token,
 					},
+					accountFields,
 					callbackURL: c.body.callbackURL,
 					disableSignUp:
 						(provider.disableImplicitSignUp && !c.body.requestSignUp) ||
@@ -583,6 +595,7 @@ export const signInEmail = <O extends BetterAuthOptions>() =>
 						user.email,
 						undefined,
 						ctx.context.options.emailVerification?.expiresIn,
+						{ userId: user.id },
 					);
 					const callbackURL = ctx.body.callbackURL
 						? encodeURIComponent(ctx.body.callbackURL)

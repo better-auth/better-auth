@@ -517,6 +517,7 @@ export const pageIcons = {
 		</svg>
 	),
 	guidesDynamicBaseURL: () => <Route className="w-4 h-4 text-current" />,
+	guidesCloudflare: brandIcons.cloudflare,
 	guidesSAMLSSOWithOkta: () => (
 		<svg
 			xmlns="http://www.w3.org/2000/svg"
@@ -529,6 +530,7 @@ export const pageIcons = {
 		</svg>
 	),
 	guidesOptimizingForPerformance: () => <Gauge className="size-4" />,
+	guidesV18UpgradeGuide: () => <ScrollTextIcon className="size-4" />,
 	guidesV17UpgradeGuide: () => <ScrollTextIcon className="size-4" />,
 	guidesNextAuthMigrationGuide: () => (
 		<svg

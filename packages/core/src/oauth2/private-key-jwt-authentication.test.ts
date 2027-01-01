@@ -7,6 +7,7 @@ vi.mock("@better-fetch/fetch", () => ({
 }));
 
 import { betterFetch } from "@better-fetch/fetch";
+import type { ClientAssertionContext } from "./client-assertion";
 import {
 	CLIENT_ASSERTION_TYPE,
 	createPrivateKeyJwtClientAssertionGetter,
@@ -23,6 +24,7 @@ const mockedBetterFetch = vi.mocked(betterFetch);
 describe("private_key_jwt OAuth2 helpers", () => {
 	const clientId = "test-client-id";
 	const tokenEndpoint = "https://idp.example.com/token";
+	const overriddenTokenEndpoint = "https://emulator.example.com/token";
 	let privateJwk: JsonWebKey;
 
 	beforeAll(async () => {
@@ -47,9 +49,9 @@ describe("private_key_jwt OAuth2 helpers", () => {
 		};
 	}
 
-	function expectAssertionRequest() {
+	function expectAssertionRequest(requestEndpoint = tokenEndpoint) {
 		const [url, init] = mockedBetterFetch.mock.calls[0] ?? [];
-		expect(url).toBe(tokenEndpoint);
+		expect(url).toBe(requestEndpoint);
 		expect(init?.method).toBe("POST");
 		expect(init?.headers).not.toHaveProperty("authorization");
 
@@ -67,7 +69,7 @@ describe("private_key_jwt OAuth2 helpers", () => {
 		const payload = decodeJwt(assertion!);
 		expect(payload.iss).toBe(clientId);
 		expect(payload.sub).toBe(clientId);
-		expect(payload.aud).toBe(tokenEndpoint);
+		expect(payload.aud).toBe(requestEndpoint);
 
 		return body;
 	}
@@ -100,6 +102,23 @@ describe("private_key_jwt OAuth2 helpers", () => {
 		expect(body.get("redirect_uri")).toBe("https://rp.example.com/callback");
 	});
 
+	it("signs authorization-code assertions for the tokenEndpoint override", async () => {
+		mockedBetterFetch.mockResolvedValueOnce({
+			data: { access_token: "access-token", token_type: "Bearer" },
+			error: null,
+		});
+
+		await validateAuthorizationCode({
+			code: "auth-code",
+			redirectURI: "https://rp.example.com/callback",
+			options: { clientId, tokenEndpoint: overriddenTokenEndpoint },
+			tokenEndpoint,
+			tokenEndpointAuth: privateKeyJwtAuth("override-key"),
+		});
+
+		expectAssertionRequest(overriddenTokenEndpoint);
+	});
+
 	it("passes request context to custom assertion getters", async () => {
 		const getClientAssertion = vi.fn(async () => "custom-client-assertion");
 
@@ -128,6 +147,66 @@ describe("private_key_jwt OAuth2 helpers", () => {
 		expect(headers.authorization).toBeUndefined();
 	});
 
+	it("passes the issuer to assertion getters on every token request", async () => {
+		const issuer = "https://idp.example.com";
+		const getClientAssertion = vi.fn(
+			async (_context: ClientAssertionContext) => "custom-client-assertion",
+		);
+		const tokenEndpointAuth = {
+			method: "private_key_jwt" as const,
+			getClientAssertion,
+		};
+		mockedBetterFetch.mockResolvedValue({
+			data: { access_token: "access-token", token_type: "Bearer" },
+			error: null,
+		});
+
+		await validateAuthorizationCode({
+			code: "auth-code",
+			redirectURI: "https://rp.example.com/callback",
+			options: { clientId },
+			tokenEndpoint,
+			tokenEndpointAuth,
+			issuer,
+		});
+		await refreshAccessToken({
+			refreshToken: "refresh-token",
+			options: { clientId },
+			tokenEndpoint,
+			tokenEndpointAuth,
+			issuer,
+		});
+		await clientCredentialsToken({
+			options: { clientId },
+			tokenEndpoint,
+			scope: "api",
+			tokenEndpointAuth,
+			issuer,
+		});
+
+		expect(getClientAssertion.mock.calls.map(([context]) => context)).toEqual([
+			{ clientId, tokenEndpoint, grantType: "authorization_code", issuer },
+			{ clientId, tokenEndpoint, grantType: "refresh_token", issuer },
+			{ clientId, tokenEndpoint, grantType: "client_credentials", issuer },
+		]);
+	});
+
+	it("tells a custom authentication hook that it is customizing a token request", async () => {
+		const customizeRequest = vi.fn();
+
+		await authorizationCodeRequest({
+			code: "auth-code",
+			redirectURI: "https://rp.example.com/callback",
+			options: { clientId },
+			tokenEndpoint,
+			tokenEndpointAuth: { method: "custom", customizeRequest },
+		});
+
+		expect(customizeRequest).toHaveBeenCalledWith(
+			expect.objectContaining({ endpointType: "token" }),
+		);
+	});
+
 	it("signs refresh-token assertions with the request tokenEndpoint", async () => {
 		mockedBetterFetch.mockResolvedValueOnce({
 			data: {
@@ -152,6 +231,22 @@ describe("private_key_jwt OAuth2 helpers", () => {
 		const body = expectAssertionRequest();
 		expect(body.get("grant_type")).toBe("refresh_token");
 		expect(body.get("refresh_token")).toBe("old-refresh-token");
+	});
+
+	it("signs refresh-token assertions for the tokenEndpoint override", async () => {
+		mockedBetterFetch.mockResolvedValueOnce({
+			data: { access_token: "new-access-token", token_type: "Bearer" },
+			error: null,
+		});
+
+		await refreshAccessToken({
+			refreshToken: "old-refresh-token",
+			options: { clientId, tokenEndpoint: overriddenTokenEndpoint },
+			tokenEndpoint,
+			tokenEndpointAuth: privateKeyJwtAuth("override-refresh-key"),
+		});
+
+		expectAssertionRequest(overriddenTokenEndpoint);
 	});
 
 	it("signs client-credentials assertions with the request tokenEndpoint", async () => {

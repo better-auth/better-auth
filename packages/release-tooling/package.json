@@ -8,13 +8,17 @@
   },
   "scripts": {
     "auto-changeset": "node src/commands/auto-changeset.ts",
+    "changeset-bump": "node src/commands/changeset-bump.ts",
     "release-notes": "node src/commands/release-notes.ts",
     "release-notes:comment": "node src/commands/release-notes-comment.ts",
     "test": "vitest run",
-    "typecheck": "tsc --project tsconfig.json"
+    "typecheck": "tsc --project tsconfig.json",
+    "verify-changesets": "node src/commands/verify-changesets.ts"
   },
   "dependencies": {
     "@actions/core": "3.0.1",
+    "@changesets/cli": "2.31.0",
+    "@changesets/parse": "0.4.3",
     "@octokit/request-error": "7.1.1",
     "@octokit/rest": "22.0.1",
     "ai": "7.0.143",
@@ -28,6 +32,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@changesets/types": "6.1.0",
     "@types/mdast": "^4.0.4",
     "@types/node": "^24.10.15",
     "@types/semver": "^7.7.1",

@@ -1,5 +1,5 @@
 import { defineErrorCodes } from "@better-auth/core/utils/error-codes";
-import { APIError } from "better-auth/api";
+import { tokenError } from "@better-auth/oauth-provider/internal";
 
 /**
  * Error descriptions for the backchannel authentication endpoint (CIBA §13),
@@ -29,6 +29,11 @@ export const CIBA_ERROR_CODES = defineErrorCodes({
 	UNKNOWN_REQUEST:
 		"This sign-in request is invalid, has expired, or was sent to another account",
 	SCOPE_NOT_REQUESTED: "The approved scopes must be among the requested scopes",
+	INVALID_AUTHORIZATION_DETAILS:
+		"The authorization_details are malformed, of an unsupported type, or invalid for their type",
+	AUTHORIZATION_DETAILS_ON_POLL:
+		"authorization_details is not accepted when polling the token endpoint",
+	INVALID_ACTOR: "The actor for this request is not a valid RFC 8693 act claim",
 	UNSUPPORTED_ACR:
 		'The acr, or "0" when none is stated, is not in the provider\'s acrValuesSupported',
 });
@@ -39,5 +44,5 @@ export function oauthError(
 	description: string,
 	status: "BAD_REQUEST" | "INTERNAL_SERVER_ERROR" = "BAD_REQUEST",
 ): never {
-	throw new APIError(status, { error, error_description: description });
+	return tokenError(status, error, description);
 }

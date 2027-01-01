@@ -1,19 +1,13 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
-import {
-	createDpopReplayStore,
-	enforceDpopBinding,
-	getDpopJktFromPayload,
-	isDpopBindingError,
-	parseAccessTokenAuthorization,
-} from "better-auth/oauth2";
+import { parseAccessTokenAuthorization } from "better-auth/oauth2";
 import type { User } from "better-auth/types";
-import { getDpopProofJwt, getEndpointUrl } from "./dpop";
+import { pickClaims } from "./claims";
 import {
 	collectExtensionUserInfoClaims,
 	hasUserInfoClaimExtension,
 } from "./extensions";
-import { requireActiveAccessTokenWithClaims } from "./introspect";
+import { verifyResourceRequest } from "./resource-request";
 import { STANDARD_CLAIMS } from "./standard-claims";
 import type { OAuthOptions, Scope } from "./types";
 import { getClient, resolveSubjectIdentifier } from "./utils";
@@ -43,38 +37,14 @@ function userNormalClaims(
 	return claims;
 }
 
-/**
- * Returns the defined-valued entries of `claims`, dropping any key already
- * present in `base` when given.
- *
- * This is the two-tier claim authority shared by the /userinfo response and the
- * ID token:
- * - Called WITH `base` (the provider's own claims): the additive rule for
- *   third-party extension claims. A contributor may add new keys but never
- *   replace a claim the provider already owns.
- * - Called WITHOUT `base`: the deliberate first-party override path for the
- *   operator's own `customUserInfoClaims` / `customIdTokenClaims`, which is
- *   trusted to override identity claims (for example a formatted `name`). The
- *   caller re-pins `sub` afterwards, so subject integrity holds either way
- *   (OIDC Core §5.3.2: UserInfo `sub` MUST match the ID Token `sub`).
- */
-export function pickClaims(
-	claims?: Record<string, unknown>,
-	base?: Record<string, unknown>,
-) {
-	const next: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(claims ?? {})) {
-		if (value === undefined) continue;
-		if (base && key in base) continue;
-		next[key] = value;
-	}
-	return next;
-}
-
 function getUserInfoAccessToken(ctx: GenericEndpointContext) {
-	const authorization = ctx.headers?.get("authorization");
+	// RFC 6750 §3.1: a header without the `Bearer` or `DPoP` scheme carries no
+	// usable credentials, so it is answered like a request without a token.
+	const parsedAuthorization = parseAccessTokenAuthorization(
+		ctx.headers?.get("authorization"),
+	);
 	const headerAccessTokenAuthorization =
-		parseAccessTokenAuthorization(authorization);
+		parsedAuthorization?.scheme === "Unknown" ? undefined : parsedAuthorization;
 	const bodyToken =
 		ctx.request?.method === "POST"
 			? ((ctx.body as { access_token?: string } | undefined)?.access_token ??
@@ -102,69 +72,32 @@ function getUserInfoAccessToken(ctx: GenericEndpointContext) {
 }
 
 /**
- * Handles the /oauth2/userinfo endpoint
+ * Handles the /oauth2/userinfo endpoint.
+ *
+ * Every 401 and 403 carries a challenge (RFC 7235 §3.1): `DPoP` with the accepted
+ * proof algorithms (RFC 9449 §7.1) when the token is DPoP-bound or the request
+ * used the DPoP scheme, otherwise `Bearer` (RFC 6750 §3). A request without a
+ * token is offered both schemes.
  */
 export async function userInfoEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	// TODO: converge on parseBearerToken (utils) once we decide whether userinfo
-	// should keep accepting a non-Bearer Authorization value as a bare token; the
-	// shared parser is strict and would reject that fallback.
-	const { authorization: accessTokenAuthorization } =
-		getUserInfoAccessToken(ctx);
-	if (!accessTokenAuthorization?.token) {
-		throw new APIError("UNAUTHORIZED", {
-			error_description: "access token not found",
-			error: "invalid_request",
-		});
-	}
-	const { payload: jwt, requestedUserInfoClaims: requestedClaims } =
-		await requireActiveAccessTokenWithClaims(
-			ctx,
-			opts,
-			accessTokenAuthorization.token,
-		);
-
-	// The DPoP `htm` check needs the real request method. Without a `ctx.request`
-	// (a programmatic `auth.api` call) the sender-constraint cannot be verified,
-	// so fail closed for a DPoP-bound token rather than assume "GET".
-	if (getDpopJktFromPayload(jwt) && !ctx.request) {
-		throw new APIError("UNAUTHORIZED", {
-			error_description:
-				"DPoP-bound access token requires an HTTP request context",
-			error: "invalid_token",
-		});
-	}
-
-	try {
-		await enforceDpopBinding({
-			payload: jwt,
-			authorization: accessTokenAuthorization,
-			proofJwt: getDpopProofJwt(ctx),
-			method: ctx.request?.method ?? "GET",
-			url: getEndpointUrl(ctx, "/oauth2/userinfo"),
-			proofMaxAgeSeconds: opts.dpop?.proofMaxAgeSeconds,
-			signingAlgorithms: opts.dpop?.signingAlgorithms,
-			replayStore: createDpopReplayStore(ctx.context.internalAdapter),
-		});
-	} catch (error) {
-		if (isDpopBindingError(error)) {
-			throw new APIError("UNAUTHORIZED", {
-				error_description: error.message,
-				error: error.code,
-			});
-		}
-		throw error;
-	}
+	const { authorization } = getUserInfoAccessToken(ctx);
+	// OIDC Core §5.3.3 reports UserInfo errors as RFC 6750 §3.1 does: a token
+	// without `openid` gets 403 `insufficient_scope`.
+	const {
+		payload: jwt,
+		requestedUserInfoClaims: requestedClaims,
+		grantId,
+	} = await verifyResourceRequest(
+		ctx,
+		opts,
+		{ scopes: ["openid"] },
+		authorization ?? null,
+	);
 
 	const scopes = (jwt.scope as string | undefined)?.split(" ");
-	if (!scopes?.includes("openid")) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "Missing required scope",
-			error: "invalid_scope",
-		});
-	}
 
 	if (!jwt.sub) {
 		throw new APIError("BAD_REQUEST", {
@@ -204,6 +137,7 @@ export async function userInfoEndpoint(
 				jwt,
 				client: client ?? undefined,
 				requestedClaims,
+				grantId,
 			})
 		: {};
 	const additionalInfoUserClaims =
@@ -213,6 +147,7 @@ export async function userInfoEndpoint(
 					scopes,
 					jwt,
 					requestedClaims,
+					grantId,
 				})
 			: {};
 	return {

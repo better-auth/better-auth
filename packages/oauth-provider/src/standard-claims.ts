@@ -13,10 +13,19 @@ interface StandardClaimDefinition {
 	resolve: (user: User) => unknown;
 }
 
-function splitDisplayName(name: string): {
+/**
+ * Splits a display name into the `given_name` and `family_name` claims.
+ *
+ * `User["name"]` is typed as a string, but the stored value can be absent:
+ * providers may omit it, and rows can predate a name being required. The `name`
+ * claim below already resolves that away with `|| undefined`, so a missing name
+ * leaves these two claims unresolved rather than failing the whole response.
+ */
+function splitDisplayName(name: string | null | undefined): {
 	given?: string;
 	family?: string;
 } {
+	if (!name) return {};
 	const parts = name.split(" ").filter((part) => part !== "");
 	if (parts.length <= 1) return {};
 	return { given: parts.slice(0, -1).join(" "), family: parts.at(-1) };
@@ -39,8 +48,10 @@ function splitDisplayName(name: string): {
  * `customUserInfoClaims` and advertise them in `claims_supported`.
  */
 export const STANDARD_CLAIMS = {
-	name: { scope: "profile", resolve: (user) => user.name ?? undefined },
-	picture: { scope: "profile", resolve: (user) => user.image ?? undefined },
+	// An empty string is omitted like a missing value: OIDC Core §5.3.2 says a
+	// claim that is not returned SHOULD be omitted, not sent as null or "".
+	name: { scope: "profile", resolve: (user) => user.name || undefined },
+	picture: { scope: "profile", resolve: (user) => user.image || undefined },
 	given_name: {
 		scope: "profile",
 		resolve: (user) => splitDisplayName(user.name).given,

@@ -35,6 +35,10 @@ export const schema = {
 				type: "string",
 				required: false,
 			},
+			idTokenSignedResponseAlg: {
+				type: "string",
+				required: false,
+			},
 			sectorIdentifier: {
 				type: "string",
 				required: false,
@@ -63,6 +67,10 @@ export const schema = {
 				required: false,
 			},
 			updatedAt: {
+				type: "date",
+				required: false,
+			},
+			expiresAt: {
 				type: "date",
 				required: false,
 			},
@@ -162,6 +170,11 @@ export const schema = {
 				required: false,
 				defaultValue: false,
 			},
+			requirePushedAuthorizationRequests: {
+				type: "boolean",
+				required: false,
+				defaultValue: false,
+			},
 			// All other metadata
 			referenceId: {
 				type: "string",
@@ -205,6 +218,11 @@ export const schema = {
 			},
 			refreshTokenTtl: {
 				type: "number",
+				required: false,
+			},
+			// "jwt" or "opaque"; null inherits `resourceDefaults`, then "jwt".
+			accessTokenFormat: {
+				type: "string",
 				required: false,
 			},
 			// Signing — when set, overrides the JWT plugin's getLatestKey() default.
@@ -361,6 +379,11 @@ export const schema = {
 				required: false,
 				index: true,
 			},
+			// Shared by every rotation of one grant.
+			grantId: {
+				type: "string",
+				required: false,
+			},
 			resources: {
 				type: "string[]",
 				required: false,
@@ -492,6 +515,13 @@ export const schema = {
 				},
 				index: true,
 			},
+			// The refresh-token grant this token was issued under, so revoking any
+			// refresh token of the grant can revoke it (RFC 7009 §2.1).
+			grantId: {
+				type: "string",
+				required: false,
+				index: true,
+			},
 			expiresAt: {
 				type: "date",
 			},
@@ -505,6 +535,17 @@ export const schema = {
 			// RFC 7800 `cnf` confirmation that sender-constrains this access token
 			// (for example DPoP `{ jkt }`). Surfaced as `cnf` at introspection.
 			confirmation: {
+				type: "json",
+				required: false,
+			},
+			// RFC 8693 `act` actor chain of a delegated (token exchange) access
+			// token. Surfaced as `act` at introspection.
+			act: {
+				type: "json",
+				required: false,
+			},
+			// Per-issuance `accessTokenClaims`, returned at introspection.
+			accessTokenClaims: {
 				type: "json",
 				required: false,
 			},

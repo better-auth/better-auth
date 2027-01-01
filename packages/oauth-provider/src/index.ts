@@ -1,10 +1,10 @@
-export { getIssuer } from "./authorize";
 export {
 	DEVICE_CODE_GRANT_TYPE,
 	type OAuthDeviceAuthorizationOptions,
 	oauthDeviceAuthorization,
 } from "./device-code";
 export { extendOAuthProvider } from "./extensions";
+export { getIssuer } from "./issuer";
 export {
 	authServerMetadata,
 	metadataResponse,
@@ -30,6 +30,8 @@ export { createResourceServerChallenge } from "./resource-challenge";
 export { getOAuthProviderApi } from "./token";
 export {
 	ACCESS_TOKEN_TYPE,
+	type OAuthTokenExchangeActor,
+	type OAuthTokenExchangeDelegationOptions,
 	type OAuthTokenExchangeOptions,
 	type OAuthTokenExchangeRequest,
 	oauthTokenExchange,

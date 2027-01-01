@@ -2,12 +2,12 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { parseStringBoolean } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { User } from "better-auth";
 import { APIError } from "better-auth/api";
 import { setAccountCookie, setSessionCookie } from "better-auth/cookies";
 import { handleOAuthUserInfo } from "better-auth/oauth2";
-import { XMLParser } from "fast-xml-parser";
 import type { FlowResult } from "samlify/types/src/flow";
 
 import * as constants from "../constants";
@@ -21,7 +21,7 @@ import {
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
-	SAML_HTTP_POST_BINDING,
+	readSAMLEmail,
 	validateAudience,
 	validateInResponseTo,
 	validateSAMLAlgorithms,
@@ -46,12 +46,12 @@ import {
 	assertSSOUserResolutionNativeTransactionSupport,
 	assertSSOUserResolutionSessionStorage,
 	getFailedSSOAuthenticationResult,
+	mapSSOProfile,
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
 import {
 	isSafeSAMLRedirectPath,
-	parseProviderEmailVerified,
 	safeJsonParse,
 	validateEmailDomain,
 } from "../utils";
@@ -202,19 +202,11 @@ export function getSAMLRedirectCandidates(
 	];
 }
 
-function toArray<T>(value: T | T[] | undefined): T[] {
-	if (Array.isArray(value)) {
-		return value;
-	}
-	return value ? [value] : [];
-}
-
 function getExpectedSAMLRecipients(
 	config: SAMLConfig,
 	baseURL: string,
 	providerId: string,
 	currentCallbackPath: string,
-	assertionConsumerServiceUrl: string | string[] | undefined,
 ): string[] {
 	const configuredPostAssertionConsumerServiceUrls =
 		getSAMLPostAssertionConsumerServiceUrls(config.spMetadata?.metadata);
@@ -223,7 +215,6 @@ function getExpectedSAMLRecipients(
 		currentCallbackPath,
 		`${baseURL}/sso/saml2/sp/acs/${providerId}`,
 		...configuredPostAssertionConsumerServiceUrls,
-		...toArray(assertionConsumerServiceUrl),
 	];
 }
 
@@ -240,34 +231,6 @@ async function getSAMLResponseBindingContent(
 		samlContent,
 	);
 	return decryptedContent;
-}
-
-/**
- * Extracts the Assertion ID from a SAML response XML.
- * Used for replay protection per SAML 2.0 Core section 2.3.3.
- */
-function extractAssertionId(samlContent: string): string | null {
-	try {
-		const parser = new XMLParser({
-			ignoreAttributes: false,
-			attributeNamePrefix: "@_",
-			removeNSPrefix: true,
-		});
-		const parsed = parser.parse(samlContent);
-
-		const response = parsed.Response || parsed["samlp:Response"];
-		if (!response) return null;
-
-		const rawAssertion = response.Assertion || response["saml:Assertion"];
-		const assertion = Array.isArray(rawAssertion)
-			? rawAssertion[0]
-			: rawAssertion;
-		if (!assertion) return null;
-
-		return assertion["@_ID"] || null;
-	} catch {
-		return null;
-	}
 }
 
 export interface SAMLResponseParams {
@@ -380,6 +343,16 @@ export async function processSAMLResponse(
 			ctx.context.isTrustedOrigin(url, settings),
 	);
 	params.onErrorRedirectResolved?.(samlErrorRedirectUrl);
+	const redirectOnCodedAPIError = (e: unknown) => {
+		if (isAPIError(e) && e.body?.code) {
+			throw ctx.redirect(
+				buildSAMLRedirectUrl(samlErrorRedirectUrl, {
+					error: e.body.code,
+					...(e.body.message ? { error_description: e.body.message } : {}),
+				}),
+			);
+		}
+	};
 
 	const stateProviderReference = parseSSOProviderReference(
 		relayState?.serverContext?.[SSO_PROVIDER_STATE_KEY],
@@ -410,7 +383,7 @@ export async function processSAMLResponse(
 		});
 	}
 
-	const { extract } = parsedResponse!;
+	const { extract } = parsedResponse;
 	const samlContent = parsedResponse.samlContent;
 
 	// Destination validation (SAML Core §3.2.2) is handled by samlify's
@@ -421,9 +394,11 @@ export async function processSAMLResponse(
 	validateSAMLAlgorithms(parsedResponse, options?.saml?.algorithms);
 
 	// 11. Timestamp validation
+	const { clockSkew = constants.DEFAULT_CLOCK_SKEW_MS, requireTimestamps } =
+		options?.saml ?? {};
 	validateSAMLTimestamp((extract as SAMLAssertionExtract).conditions, {
-		clockSkew: options?.saml?.clockSkew,
-		requireTimestamps: options?.saml?.requireTimestamps,
+		clockSkew,
+		requireTimestamps,
 		logger: ctx.context.logger,
 	});
 
@@ -432,30 +407,30 @@ export async function processSAMLResponse(
 		sp.entityMeta.getEntityID(),
 		parsedSamlConfig.audience,
 	];
-	const assertionConsumerServiceUrl = sp.entityMeta.getAssertionConsumerService(
-		SAML_HTTP_POST_BINDING,
-	);
 	const expectedRecipients = getExpectedSAMLRecipients(
 		parsedSamlConfig,
 		ctx.context.baseURL,
 		providerId,
 		currentCallbackPath,
-		assertionConsumerServiceUrl,
 	);
 	const serviceProviderPolicy =
 		deriveSAMLServiceProviderPolicy(parsedSamlConfig);
-	let samlBindingContent: string;
+	let boundAssertion: ReturnType<typeof validateSAMLResponseBinding>;
 	try {
-		samlBindingContent = await getSAMLResponseBindingContent(sp, samlContent);
+		const samlBindingContent = await getSAMLResponseBindingContent(
+			sp,
+			samlContent,
+		);
 		if (serviceProviderPolicy.wantAssertionsSigned) {
 			verifySAMLAssertionSignature(samlBindingContent, {
 				metadata: idp.entityMeta,
 				signatureAlgorithm: idp.entitySetting.requestSignatureAlgorithm,
 			});
 		}
-		validateSAMLResponseBinding(samlBindingContent, {
+		boundAssertion = validateSAMLResponseBinding(samlBindingContent, {
 			expectedAudiences,
 			expectedRecipients,
+			clockSkew,
 		});
 	} catch (error) {
 		if (isAPIError(error)) {
@@ -549,19 +524,23 @@ export async function processSAMLResponse(
 	// Reserve the assertion id atomically: the first caller writes the tombstone
 	// and proceeds, every later caller (including a concurrent submission) finds
 	// the row already present and is rejected. The deterministic primary key is
-	// the gate, so no separate find/expiry check is needed.
+	// the gate, so no separate find/expiry check is needed. The tombstone must
+	// outlive the last moment this assertion could be accepted, which the bearer
+	// NotOnOrAfter always bounds (SAML Profiles §4.1.4.5).
 	const issuer = idp.entityMeta.getEntityID();
-	const assertionId = extractAssertionId(samlBindingContent);
+	const { assertionId, bearerNotOnOrAfter } = boundAssertion;
 
 	if (assertionId) {
 		const conditions = (extract as SAMLAssertionExtract).conditions as
 			| SAMLConditions
 			| undefined;
-		const clockSkew =
-			options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
-		const expiresAt = conditions?.notOnOrAfter
-			? new Date(conditions.notOnOrAfter).getTime() + clockSkew
-			: Date.now() + constants.DEFAULT_ASSERTION_TTL_MS;
+		const acceptedUntil = conditions?.notOnOrAfter
+			? Math.min(
+					bearerNotOnOrAfter,
+					new Date(conditions.notOnOrAfter).getTime(),
+				)
+			: bearerNotOnOrAfter;
+		const expiresAt = acceptedUntil + clockSkew;
 
 		const reserved = await ctx.context.internalAdapter.reserveVerificationValue(
 			{
@@ -610,6 +589,7 @@ export async function processSAMLResponse(
 		}
 	}
 	const mapping = parsedSamlConfig.mapping ?? {};
+	const { nameIDFormat } = boundAssertion;
 
 	// samlify >= 2.13 types attribute values as `string | string[]` to support
 	// multi-valued attributes. The identity fields below are single-valued.
@@ -626,11 +606,11 @@ export async function processSAMLResponse(
 			]),
 		),
 		id: extract.nameID,
-		email: (
-			attr(mapping.email || "email") ||
-			extract.nameID ||
-			""
-		).toLowerCase(),
+		email: readSAMLEmail(attr, {
+			mappedAttribute: mapping.email,
+			nameID: extract.nameID,
+			nameIDFormat,
+		}),
 		name:
 			[
 				attr(mapping.firstName || "givenName"),
@@ -638,41 +618,76 @@ export async function processSAMLResponse(
 			]
 				.filter(Boolean)
 				.join(" ") ||
+			// Never the NameID: persistent and transient NameIDs are opaque (SAML Core §8.3.7, §8.3.8).
 			attr(mapping.name || "displayName") ||
-			extract.nameID,
+			undefined,
 		emailVerified:
 			options?.trustEmailVerified && mapping.emailVerified
-				? parseProviderEmailVerified(attr(mapping.emailVerified))
+				? (parseStringBoolean(attr(mapping.emailVerified)) ?? false)
 				: false,
 	};
-	if (!userInfo.id || !userInfo.email) {
-		ctx.context.logger.error("Missing essential user info from SAML response", {
-			providerId,
-			attributeNames: Object.keys(attributes),
-			hasNameId: Boolean(userInfo.id),
-			hasEmail: Boolean(userInfo.email),
-		});
-		throw new APIError("BAD_REQUEST", {
-			message: "Unable to extract user ID or email from SAML response",
-		});
-	}
 	const providerUserAttributes = Object.fromEntries(
 		Object.entries(userInfo).filter(([key]) => key !== "id"),
 	);
+	const missingUserInfo = (hasNameId: boolean, providerSentEmail = false) => {
+		ctx.context.logger.error(
+			providerSentEmail
+				? "mapProfileToUser refused the email the SAML provider sent"
+				: hasNameId
+					? `SAML sign-in has no email. Send an email attribute, or a NameID with Format ${constants.SAML_EMAIL_NAME_ID_FORMAT}, from the IdP; set samlConfig.mapping.email; or return an email from mapProfileToUser.`
+					: "SAML response has no NameID",
+			{
+				providerId,
+				attributeNames: Object.keys(attributes),
+				nameIDFormat,
+			},
+		);
+		return new APIError("BAD_REQUEST", {
+			code: "MISSING_USER_INFO",
+			message:
+				"Unable to extract user ID or email from SAML response. Map an email attribute, or create a placeholder with `mapProfileToUser`.",
+		});
+	};
+	if (!userInfo.id) {
+		throw missingUserInfo(false);
+	}
+	const accountKey = { issuer, accountId: userInfo.id };
+	const mappedUser = await mapSSOProfile(
+		options,
+		{
+			protocol: "saml",
+			providerId,
+			accountKey,
+			providerUser: {
+				email: userInfo.email,
+				emailVerified: userInfo.emailVerified,
+				name: userInfo.name,
+				image:
+					typeof providerUserAttributes.image === "string"
+						? providerUserAttributes.image
+						: undefined,
+			},
+			providerAttributes,
+			nameID: userInfo.id,
+			nameIDFormat,
+		},
+		ctx.context.logger,
+	).catch((e) => {
+		redirectOnCodedAPIError(e);
+		throw e;
+	});
+	const email = mappedUser.email?.toLowerCase();
+	if (!email) {
+		throw missingUserInfo(true, Boolean(userInfo.email));
+	}
 	const providerUser = {
 		...providerUserAttributes,
-		email: userInfo.email as string,
-		name: (userInfo.name || userInfo.email) as string,
-		image:
-			typeof providerUserAttributes.image === "string"
-				? providerUserAttributes.image
-				: undefined,
-		emailVerified: userInfo.emailVerified,
+		email,
+		name: mappedUser.name || email,
+		image: mappedUser.image,
+		emailVerified: mappedUser.emailVerified,
 	};
-	const accountKey = {
-		issuer,
-		accountId: userInfo.id as string,
-	};
+	const mappedUserInfo = { ...providerUser, id: accountKey.accountId };
 
 	// 16. Session creation
 	// SSO provider ids are user-controlled and share the social-provider account
@@ -682,12 +697,11 @@ export async function processSAMLResponse(
 	const isTrustedProvider: boolean =
 		"domainVerified" in provider &&
 		!!(provider as { domainVerified?: boolean }).domainVerified &&
-		validateEmailDomain(userInfo.email as string, provider.domain);
+		validateEmailDomain(email, provider.domain);
 
 	const callbackUrl = redirectCandidates.some(Boolean)
 		? samlRedirectUrl
 		: ctx.context.baseURL;
-	const errorUrl = samlErrorRedirectUrl;
 
 	let result: Awaited<ReturnType<typeof handleOAuthUserInfo>>;
 	try {
@@ -742,10 +756,7 @@ export async function processSAMLResponse(
 					});
 				}
 				const authentication = await handleOAuthUserInfo(ctx, {
-					userInfo: {
-						...providerUser,
-						id: userInfo.id as string,
-					},
+					userInfo: mappedUserInfo,
 					account: {
 						providerId,
 						accountId: accountKey.accountId,
@@ -786,14 +797,8 @@ export async function processSAMLResponse(
 		const failedAuthentication = getFailedSSOAuthenticationResult(e);
 		if (failedAuthentication) {
 			result = failedAuthentication;
-		} else if (isAPIError(e) && e.body?.code) {
-			throw ctx.redirect(
-				buildSAMLRedirectUrl(errorUrl, {
-					error: e.body.code,
-					...(e.body.message ? { error_description: e.body.message } : {}),
-				}),
-			);
 		} else {
+			redirectOnCodedAPIError(e);
 			throw e;
 		}
 	}
@@ -815,7 +820,7 @@ export async function processSAMLResponse(
 	) {
 		await options.provisionUser({
 			user: user as User & Record<string, any>,
-			userInfo,
+			userInfo: mappedUserInfo,
 			provider,
 		});
 	}
@@ -826,9 +831,9 @@ export async function processSAMLResponse(
 		profile: {
 			providerType: "saml",
 			providerId,
-			accountId: userInfo.id as string,
-			email: userInfo.email as string,
-			emailVerified: userInfo.emailVerified,
+			accountId: accountKey.accountId,
+			email,
+			emailVerified: providerUser.emailVerified,
 			rawAttributes: attributes,
 		},
 		provider,

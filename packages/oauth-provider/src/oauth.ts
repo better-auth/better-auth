@@ -16,11 +16,18 @@ import { mergeSchema } from "better-auth/db";
 import type { BetterAuthPlugin } from "better-auth/types";
 import * as z from "zod";
 import type { AuthorizeEndpointSettings } from "./authorize";
-import { authorizeEndpoint, authorizeRedirectOnError } from "./authorize";
+import {
+	authorizeEndpoint,
+	authorizeRedirectOnError,
+	recordSessionCreatedInRequest,
+} from "./authorize";
 import { claimsRequestParameterSchema } from "./claims-request";
 import { consentEndpoint } from "./consent";
 import { continueEndpoint } from "./continue";
-import { validateOAuthProviderExtensions } from "./extensions";
+import {
+	validateAdvertisedAuthMethodsShape,
+	validateOAuthProviderExtensions,
+} from "./extensions";
 import { introspectEndpoint } from "./introspect";
 import type { SessionLogoutPlan } from "./logout";
 import {
@@ -39,22 +46,31 @@ import { createOAuthEndpoint } from "./oauth-endpoint";
 import * as oauthClientEndpoints from "./oauthClient";
 import * as oauthConsentEndpoints from "./oauthConsent";
 import * as oauthResourceEndpoints from "./oauthResource";
+import {
+	isPushedAuthorizationRequestEnabled,
+	MAX_PUSHED_AUTHORIZATION_REQUEST_EXPIRES_IN,
+	PUSHED_AUTHORIZATION_REQUEST_PATH,
+	pushedAuthorizationRequestEndpoint,
+} from "./par";
 import { registerEndpoint } from "./register";
 import {
+	ACCESS_TOKEN_FORMATS,
+	EMPTY_ALLOWED_SCOPES_MESSAGE,
+	isAccessTokenFormat,
 	logEnforcePerClientResourcesResolution,
 	logStartupSeedFailure,
 	seedResourcesOnce,
 } from "./resources";
 import { revokeEndpoint } from "./revoke";
 import { schema } from "./schema";
-import { readSignedOAuthQuery } from "./signed-query";
+import { DEFAULT_CODE_EXPIRES_IN, readSignedOAuthQuery } from "./signed-query";
 import { STANDARD_CLAIM_NAMES, STANDARD_CLAIMS } from "./standard-claims";
-import { tokenEndpoint } from "./token";
+import { revokeUserTokens, tokenEndpoint } from "./token";
 import type { OAuthOptions, Scope } from "./types";
 import {
 	clientRegistrationRequestSchema,
+	RedirectUriSyntaxSchema,
 	ResourceUriSchema,
-	SafeUrlSchema,
 } from "./types/zod";
 import { userInfoEndpoint } from "./userinfo";
 import {
@@ -82,7 +98,7 @@ export const DEFAULT_OAUTH_SCOPES = [
 const rpInitiatedLogoutRequestSchema = z.object({
 	id_token_hint: z.string().optional(),
 	client_id: z.string().optional(),
-	post_logout_redirect_uri: SafeUrlSchema.optional(),
+	post_logout_redirect_uri: RedirectUriSyntaxSchema.optional(),
 	state: z.string().optional(),
 });
 
@@ -129,6 +145,10 @@ function getServerContextSignedQueryIssuedAt(value: unknown) {
 	}
 	return new Date(issuedAtMs);
 }
+
+// Ten years. The retention windows derived from the bound become expiry dates,
+// which a larger value pushes beyond what a `Date` or a database column holds.
+const MAX_ACCESS_TOKEN_MAX_EXPIRES_IN = 10 * 365 * 24 * 60 * 60;
 
 /**
  * oAuth 2.1 provider plugin for Better Auth.
@@ -178,6 +198,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 			);
 		}
 	}
+	if (options.requireOpenId && !scopes.has("openid")) {
+		throw new BetterAuthError("requireOpenId requires openid in scopes");
+	}
 
 	const configuredResourceIdentifiers = new Set(
 		(options.resources ?? []).map((resource) =>
@@ -203,6 +226,15 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		}
 	}
 
+	for (const resource of options.resources ?? []) {
+		if (typeof resource === "string") continue;
+		if (resource.allowedScopes?.length === 0) {
+			throw new BetterAuthError(
+				`resources entry ${resource.identifier}: ${EMPTY_ALLOWED_SCOPES_MESSAGE}`,
+			);
+		}
+	}
+
 	// Discovery `claims_supported`: protocol claims that are always present, plus
 	// the standard identity claims whose backing scope is configured. The
 	// identity set is derived from the one claim registry so the advertisement
@@ -222,7 +254,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 	]);
 
 	const opts: O & { claims?: string[] } = {
-		codeExpiresIn: 600, // 10 min
+		codeExpiresIn: DEFAULT_CODE_EXPIRES_IN,
 		accessTokenExpiresIn: 3600, // 1 hour
 		m2mAccessTokenExpiresIn: 3600, // 1 hour
 		refreshTokenExpiresIn: 2592000, // 30 days
@@ -240,10 +272,71 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 	};
 	validateOAuthProviderExtensions(opts.extensions);
 
+	validateAdvertisedAuthMethodsShape(
+		opts.advertisedMetadata?.token_endpoint_auth_methods_supported,
+	);
+
 	// Validate pairwiseSecret minimum length
 	if (opts.pairwiseSecret && opts.pairwiseSecret.length < 32) {
 		throw new BetterAuthError(
 			"pairwiseSecret must be at least 32 characters long for adequate HMAC-SHA256 security",
+		);
+	}
+
+	if (opts.accessTokenSubject === "pairwise" && !opts.pairwiseSecret) {
+		throw new BetterAuthError(
+			'accessTokenSubject: "pairwise" requires pairwiseSecret',
+		);
+	}
+
+	const defaultAccessTokenFormat = opts.resourceDefaults?.accessTokenFormat;
+	if (
+		defaultAccessTokenFormat !== undefined &&
+		!isAccessTokenFormat(defaultAccessTokenFormat)
+	) {
+		throw new BetterAuthError(
+			`resourceDefaults.accessTokenFormat must be one of ${ACCESS_TOKEN_FORMATS.join(", ")}`,
+		);
+	}
+
+	if (
+		opts.accessTokenMaxExpiresIn !== undefined &&
+		(!Number.isSafeInteger(opts.accessTokenMaxExpiresIn) ||
+			opts.accessTokenMaxExpiresIn <= 0 ||
+			opts.accessTokenMaxExpiresIn > MAX_ACCESS_TOKEN_MAX_EXPIRES_IN)
+	) {
+		throw new BetterAuthError(
+			`accessTokenMaxExpiresIn must be a positive integer number of seconds, at most ${MAX_ACCESS_TOKEN_MAX_EXPIRES_IN}`,
+		);
+	}
+
+	const dpopNonceExpiresIn = opts.dpop?.nonce?.expiresIn;
+	if (
+		dpopNonceExpiresIn !== undefined &&
+		(!Number.isSafeInteger(dpopNonceExpiresIn) || dpopNonceExpiresIn <= 0)
+	) {
+		throw new BetterAuthError(
+			"dpop.nonce.expiresIn must be a positive integer number of seconds",
+		);
+	}
+
+	const parExpiresIn = opts.pushedAuthorizationRequests?.expiresIn;
+	if (
+		parExpiresIn !== undefined &&
+		(!Number.isSafeInteger(parExpiresIn) ||
+			parExpiresIn <= 0 ||
+			parExpiresIn >= MAX_PUSHED_AUTHORIZATION_REQUEST_EXPIRES_IN)
+	) {
+		throw new BetterAuthError(
+			`pushedAuthorizationRequests.expiresIn must be a whole number of seconds below ${MAX_PUSHED_AUTHORIZATION_REQUEST_EXPIRES_IN}`,
+		);
+	}
+	if (
+		opts.pushedAuthorizationRequests?.required &&
+		!opts.pushedAuthorizationRequests.enabled
+	) {
+		throw new BetterAuthError(
+			"pushedAuthorizationRequests.required needs pushedAuthorizationRequests.enabled",
 		);
 	}
 
@@ -364,6 +457,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		{
 			method: ["GET", "POST"],
 			body: z.object({}).passthrough(),
+			// The authorization request schema rejects a repeated standard
+			// parameter in a POST form as it does in a query string.
+			formParams: { repeatable: "all" },
 			redirectOnError: authorizeRedirectOnError(opts),
 			metadata: {
 				allowedMediaTypes: ["application/x-www-form-urlencoded"],
@@ -524,6 +620,15 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		version: PACKAGE_VERSION,
 		options: opts as NoInfer<O>,
 		onRequest: handleIssuerMetadataRequest,
+		async onPasswordReset({ userId }, ctx) {
+			if (opts.revokeGrantsOnPasswordReset === false) return;
+			if (
+				!ctx.context.options.emailAndPassword?.revokeSessionsOnPasswordReset
+			) {
+				return;
+			}
+			await revokeUserTokens(ctx, opts, userId);
+		},
 		init: async (ctx) => {
 			// OAuth provider performs adapter-level session lookups by id, so it
 			// currently requires DB-backed sessions whenever secondary storage is enabled.
@@ -586,6 +691,13 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				} catch (error) {
 					if (!isDynamicBaseURLInit || issuer !== "") throw error;
 				}
+				// Access tokens are recognized by `typ: at+jwt`, which a custom
+				// signer receives in `header` and can drop.
+				if (jwtPluginOptions?.jwt?.sign) {
+					ctx.logger.warn(
+						"oauth-provider: the JWT plugin uses a custom `jwt.sign`. It must apply `header.typ` to the signed JWT, or the access tokens it signs are rejected, because JWT access tokens must carry `typ: at+jwt` (RFC 9068).",
+					);
+				}
 			}
 
 			// The hook must register for every configuration path (including
@@ -595,6 +707,13 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				options: {
 					databaseHooks: {
 						session: {
+							// Lets `issueAuthorizationCode` tell a sign-in in this request
+							// from a session that was only refreshed.
+							create: {
+								async after(session) {
+									await recordSessionCreatedInRequest(session.id);
+								},
+							},
 							delete: {
 								async before(session, hookCtx) {
 									if (!hookCtx) return;
@@ -629,9 +748,13 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 									await recordFrontchannelLogoutUris(
 										plan.frontchannelLogoutUris,
 									);
+									// `ctx` holds the trusted origins resolved at init. The
+									// hook context holds the ones the request resolved, which
+									// the request's sender can influence.
 									const logoutTask = applySessionLogoutPlan(
 										hookCtx,
 										plan,
+										(url) => ctx.isTrustedOrigin(url),
 									).catch((error) => {
 										hookCtx.context.logger.error(
 											"Logout notification failed after session deletion",
@@ -668,11 +791,11 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						const signed = readSignedOAuthQuery(query);
 						await oAuthState.set(signed);
 
-						// On the social sign-in path the authorize query has to survive the
-						// provider redirect to be resumed after login. Carry it in the
-						// server-only OAuth state so a client cannot inject its own `query`
-						// through the request body.
-						if (ctx.path === "/sign-in/social") {
+						// On the social and SSO sign-in paths the authorize query has to
+						// survive the provider redirect to be resumed after login. Carry it
+						// in the server-only OAuth state so a client cannot inject its own
+						// `query` through the request body.
+						if (ctx.path === "/sign-in/social" || ctx.path === "/sign-in/sso") {
 							await addOAuthServerContext({
 								query: signed.query,
 								...(signed.signedQueryIssuedAt
@@ -935,7 +1058,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							client_assertion_type: z.string().optional(),
 							code: z.string().optional(),
 							code_verifier: z.string().optional(),
-							redirect_uri: SafeUrlSchema.optional(),
+							redirect_uri: RedirectUriSyntaxSchema.optional(),
 							refresh_token: z.string().optional(),
 							resource: z
 								.union([ResourceUriSchema, z.array(ResourceUriSchema).min(1)])
@@ -1094,6 +1217,106 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				},
 				async (ctx) => {
 					return tokenEndpoint(ctx, opts);
+				},
+			),
+			oauth2PushedAuthorizationRequest: createOAuthEndpoint(
+				PUSHED_AUTHORIZATION_REQUEST_PATH,
+				{
+					method: "POST",
+					// RFC 8707 §2 lets `resource` repeat.
+					formParams: { repeatable: ["resource"] },
+					// Validated as an authorization request by the handler.
+					body: z.record(z.string(), z.unknown()),
+					metadata: {
+						noStore: true,
+						allowedMediaTypes: ["application/x-www-form-urlencoded"],
+						openapi: {
+							description:
+								"Push an OAuth2 authorization request and receive a request_uri (RFC 9126)",
+							parameters: [
+								{
+									name: "DPoP",
+									in: "header",
+									required: false,
+									schema: { type: "string" },
+									description:
+										"RFC 9449 DPoP proof JWT that binds the authorization code to its key",
+								},
+							],
+							requestBody: {
+								required: true,
+								content: {
+									"application/json": {
+										schema: {
+											type: "object",
+											description:
+												"Authorization request parameters, as for /oauth2/authorize, plus client authentication. request and request_uri are rejected.",
+											properties: {
+												client_id: { type: "string" },
+												response_type: { type: "string" },
+												redirect_uri: { type: "string", format: "uri" },
+												scope: { type: "string" },
+												state: { type: "string" },
+												code_challenge: { type: "string" },
+												code_challenge_method: { type: "string" },
+												resource: {
+													type: "array",
+													items: { type: "string", format: "uri" },
+												},
+												dpop_jkt: { type: "string" },
+												client_secret: { type: "string" },
+												client_assertion: { type: "string" },
+												client_assertion_type: { type: "string" },
+											},
+											required: ["response_type"],
+										},
+									},
+								},
+							},
+							responses: {
+								"201": {
+									description: "Authorization request stored",
+									content: {
+										"application/json": {
+											schema: {
+												type: "object",
+												properties: {
+													request_uri: {
+														type: "string",
+														description:
+															"Single-use reference to pass to the authorization endpoint",
+													},
+													expires_in: {
+														type: "number",
+														description: "Lifetime of request_uri in seconds",
+													},
+												},
+												required: ["request_uri", "expires_in"],
+											},
+										},
+									},
+								},
+								"400": {
+									description: "Invalid request or error response",
+									content: {
+										"application/json": {
+											schema: {
+												type: "object",
+												properties: {
+													error: { type: "string" },
+													error_description: { type: "string" },
+												},
+												required: ["error"],
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				async (ctx) => {
+					return pushedAuthorizationRequestEndpoint(ctx, opts);
 				},
 			),
 			oauth2Introspect: createOAuthEndpoint(
@@ -1821,6 +2044,17 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 					]
 				: []),
 			// UserInfo - API endpoint
+			...(isPushedAuthorizationRequestEnabled(opts) &&
+			opts.rateLimit?.par !== false
+				? [
+						{
+							pathMatcher: (path: string) =>
+								path === PUSHED_AUTHORIZATION_REQUEST_PATH,
+							window: opts.rateLimit?.par?.window ?? 60,
+							max: opts.rateLimit?.par?.max ?? 20,
+						},
+					]
+				: []),
 			...(opts.rateLimit?.userinfo !== false
 				? [
 						{

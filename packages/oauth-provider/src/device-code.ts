@@ -12,12 +12,13 @@ import {
 	decideDeviceCode,
 	deviceAuthorization,
 	findDeviceCodeByUserCode,
-	redeemDeviceCode,
+	prepareDeviceCodeRedemption,
 } from "better-auth/plugins/device-authorization";
 import * as z from "zod";
+import { normalizeClientAuthenticationParameters } from "./client-authentication";
 import { extendOAuthProvider } from "./extensions";
 import { resolveResourcePolicy } from "./resources";
-import { getOAuthProviderApi } from "./token";
+import { checkDpopProofBeforeConsume, getOAuthProviderApi } from "./token";
 import type {
 	OAuthExtensionGrantHandlerInput,
 	OAuthInteractionRequestHandler,
@@ -27,9 +28,11 @@ import type {
 import type { Confirmation } from "./types/oauth";
 import { ResourceUriSchema } from "./types/zod";
 import {
+	assertConsentStillCovers,
+	BASIC_CHALLENGE,
+	getAuthEndpointUrl,
 	getClient,
 	getOAuthProviderPlugin,
-	normalizeClientAuthenticationParameters,
 	normalizeTimestampValue,
 	parseScopes,
 	readFormParams,
@@ -119,13 +122,17 @@ async function exchangeOAuthDeviceCode(
 	});
 	const {
 		authorizationContext: { client, scopes },
-		claimedDeviceCode,
+		deviceCode: approvedDeviceCode,
 		redemptionContext: { resources, confirmation },
 		user,
-	} = await redeemDeviceCode<
+		claim,
+	} = await prepareDeviceCodeRedemption<
 		OAuthDeviceCodeFields,
 		ClientAuthorization,
-		{ resources?: string[]; confirmation?: Confirmation }
+		{
+			resources?: string[];
+			confirmation?: Confirmation;
+		}
 	>({
 		ctx,
 		deviceCode,
@@ -171,19 +178,44 @@ async function exchangeOAuthDeviceCode(
 			const resources = requestedResources ?? boundResources;
 			// Validate before the atomic claim: an invalid target must not consume a
 			// one-time code that can still be exchanged with its authorized resources.
-			await resolveResourcePolicy(ctx, input.opts, {
+			const policy = await resolveResourcePolicy(ctx, input.opts, {
 				resource: resources,
 				clientId: authorization.client.clientId,
 				requestedScopes: authorization.scopes,
 			});
+			if (!record.userId) {
+				tokenError("BAD_REQUEST", "invalid_grant", "invalid device code");
+			}
+			// Same for a consent deleted or narrowed since approval: approving that
+			// access again for the same client and consent reference makes the code
+			// redeemable.
+			await assertConsentStillCovers(ctx, authorization.client, {
+				userId: record.userId,
+				referenceId: record.referenceId ?? undefined,
+				scopes: authorization.scopes,
+				// Every approved resource, not the narrowed poll.
+				resources: record.resources ?? [],
+				userInfoClaims: [],
+			});
 			// Same for a rejected DPoP proof: the client can retry with a valid one.
-			const confirmation = await provider.resolveConfirmation({
+			// A sender constraint the client-authentication strategy proved takes
+			// precedence over a DPoP proof, as in issuance.
+			if (authorization.confirmation) {
+				const confirmation = await provider.resolveConfirmation({
+					client: authorization.client,
+					scopes: authorization.scopes,
+					resources,
+					confirmation: authorization.confirmation,
+				});
+				return { resources, confirmation };
+			}
+			const dpop = await checkDpopProofBeforeConsume(ctx, input.opts, {
 				client: authorization.client,
 				scopes: authorization.scopes,
 				resources,
-				confirmation: authorization.confirmation,
+				policy,
 			});
-			return { resources, confirmation };
+			return { resources, ...dpop };
 		},
 	});
 
@@ -192,14 +224,19 @@ async function exchangeOAuthDeviceCode(
 		scopes,
 		user,
 		resources,
-		referenceId: claimedDeviceCode.referenceId ?? undefined,
-		authTime: normalizeTimestampValue(claimedDeviceCode.authTime),
-		acr: claimedDeviceCode.acr ?? undefined,
-		amr: claimedDeviceCode.amr ?? undefined,
+		referenceId: approvedDeviceCode.referenceId ?? undefined,
+		authTime: normalizeTimestampValue(approvedDeviceCode.authTime),
+		acr: approvedDeviceCode.acr ?? undefined,
+		amr: approvedDeviceCode.amr ?? undefined,
 		// Seed refresh tokens with every approved resource, not the narrowed poll.
-		originalResources: claimedDeviceCode.resources ?? undefined,
+		originalResources: approvedDeviceCode.resources ?? undefined,
 		// Resolved before the claim: client-auth proof or the poll's DPoP proof.
 		confirmation,
+		grantRequest: approvedDeviceCode,
+		// The claim waits for `beforeTokenIssuance`, so a refusal keeps the code.
+		consumeCredential: async () => {
+			await claim();
+		},
 	});
 }
 
@@ -269,7 +306,7 @@ function deviceApprovalRequest(
 							referenceId: approval.referenceId ?? null,
 							authTime: new Date(approval.authTime),
 							acr: approval.acr ?? null,
-							amr: approval.amr ?? null,
+							amr: approval.amr,
 						},
 					});
 					return completionURL(ctx, deviceCode.userCode, "approved");
@@ -291,6 +328,7 @@ function deviceApprovalRequest(
 
 function buildOAuthDeviceGrant(verificationUri: string | undefined) {
 	return {
+		name: "device-authorization",
 		requestSchemaFields: oauthDeviceRequestFields,
 		requestErrorCodes: ["invalid_target"] as const,
 		requestOpenAPIResponses: {
@@ -299,7 +337,7 @@ function buildOAuthDeviceGrant(verificationUri: string | undefined) {
 				headers: {
 					"WWW-Authenticate": {
 						description: "Basic client authentication challenge",
-						schema: { type: "string", example: "Basic" },
+						schema: { type: "string", example: BASIC_CHALLENGE },
 					},
 				},
 				content: {
@@ -361,7 +399,10 @@ function buildOAuthDeviceGrant(verificationUri: string | undefined) {
 			[DEVICE_CODE_GRANT_TYPE]: exchangeOAuthDeviceCode,
 		},
 		metadata: (metadataInput) => ({
-			device_authorization_endpoint: `${metadataInput.ctx.context.baseURL}${DEVICE_AUTHORIZATION_PATH}`,
+			device_authorization_endpoint: getAuthEndpointUrl(
+				metadataInput.ctx,
+				DEVICE_AUTHORIZATION_PATH,
+			),
 		}),
 		authorizeRequest: async ({ ctx, request }) => {
 			const { detected: hasClientAuthentication } =
@@ -424,7 +465,7 @@ function buildOAuthDeviceGrant(verificationUri: string | undefined) {
 				clientId: authenticated.clientId,
 				deviceCodeFields: {
 					oauthClientId: authenticated.clientId,
-					resources: toResourceList(resource) ?? null,
+					resources: toResourceList(resource),
 				},
 			};
 		},

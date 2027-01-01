@@ -1,10 +1,22 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
-import { stripAccessTokenAuthorizationScheme } from "better-auth/oauth2";
-import type { Session, User } from "better-auth/types";
+import { isAPIError } from "better-auth/api";
+import {
+	getDpopJktFromPayload,
+	stripAccessTokenAuthorizationScheme,
+} from "better-auth/oauth2";
+import type { User } from "better-auth/types";
 import { APIError } from "better-call";
 import type { JWTPayload } from "jose";
 import { resolveAccessTokenClaims } from "./claims";
+import {
+	destructureCredentials,
+	extractClientCredentials,
+	validateClientCredentials,
+} from "./client-authentication";
+import { exposeChallengeHeader } from "./dpop";
+import { getIssuer } from "./issuer";
+import { buildResourceServerChallenge } from "./resource-challenge";
 import {
 	getResourceCustomClaims,
 	isAudienceClaimAllowed,
@@ -18,23 +30,31 @@ import type {
 	OpaqueAccessTokenRecord,
 	RefreshTokenRecord,
 } from "./token-lookup";
-import { findAccessToken, findToken } from "./token-lookup";
+import {
+	authorizationCodeGrantId,
+	findAccessToken,
+	findToken,
+} from "./token-lookup";
 import type {
 	ActiveAccessTokenPayload,
 	Confirmation,
+	OAuthActorClaim,
 	OAuthOptions,
 	SchemaClient,
 	Scope,
 } from "./types";
 import {
-	destructureCredentials,
-	extractClientCredentials,
+	BASIC_CHALLENGE,
+	challengeHeaders,
+	findActiveSessionId,
+	getAuthEndpointUrl,
 	getClient,
-	getJwtPlugin,
+	getOAuthProviderPlugin,
 	parseClientMetadata,
-	resolveSubjectIdentifier,
+	resolvePresentedSubjects,
+	resolveRefreshTokenSession,
+	restoreAccessTokenUserIds,
 	toAudienceClaim,
-	validateClientCredentials,
 } from "./utils";
 
 const INVALID_ACCESS_TOKEN_ERROR_DESCRIPTION = "Invalid access token";
@@ -51,6 +71,11 @@ interface ValidatedAccessToken {
 	payload: JWTPayload;
 	/** Empty for JWT access tokens, which resolve UserInfo claims by scope. */
 	requestedUserInfoClaims: string[];
+	/**
+	 * The token's grant ID. A JWT access token carries it only with
+	 * `revocableJwtAccessTokens`, which makes `grant_id` an AS-owned claim.
+	 */
+	grantId?: string;
 }
 
 function inactiveAccessToken(): ValidatedAccessToken {
@@ -140,8 +165,8 @@ async function validateJwtAccessToken(
 		return { active: false };
 	}
 
-	// `findToken` only returns JWTs carrying `azp`; require that client to
-	// exist and be enabled before considering the token active.
+	// `findToken` only returns JWTs with `typ: at+jwt` and `azp`; require that
+	// client to exist and be enabled before considering the token active.
 	const client = await getClient(ctx, opts, jwtPayload.azp);
 	if (!client || client?.disabled) {
 		return {
@@ -166,14 +191,14 @@ async function validateJwtAccessToken(
 	// token is revoked per OIDC Back-Channel Logout §2.7 even though the JWT
 	// itself is still within its TTL.
 	const sessionId = jwtPayload.sid;
-	if (sessionId) {
-		const session = await ctx.context.adapter.findOne<Session>({
-			model: "session",
-			where: [{ field: "id", value: sessionId }],
-		});
-		if (!session || session.expiresAt < new Date()) {
-			return { active: false };
-		}
+	if (sessionId && !(await findActiveSessionId(ctx, sessionId))) {
+		return { active: false };
+	}
+
+	// Internal callers read user IDs from `sub` and `act`; presentation
+	// re-derives the pairwise values in `resolveIntrospectionSubjects`.
+	if (!(await restoreAccessTokenUserIds(ctx, jwtPayload))) {
+		return { active: false };
 	}
 
 	// Return the JWT payload in introspection format
@@ -228,28 +253,21 @@ async function validateOpaqueAccessToken(
 	}
 
 	// An opaque access token bound to a session (every authorization-code token;
-	// client-credentials tokens have no sessionId) dies with that session. This
-	// mirrors the JWT path so revocation is a function of session state and does
-	// not depend solely on the `revoked` flag written by the session-delete hook.
+	// client-credentials tokens have no sessionId) dies with that session. A
+	// database that enforces the foreign key clears `sessionId` when the session
+	// row is deleted, so such a token relies on the `revoked` flag written by the
+	// session-delete hook instead.
 	const sessionId = accessToken.sessionId ?? undefined;
-	if (sessionId) {
-		const session = await ctx.context.adapter.findOne<Session>({
-			model: "session",
-			where: [
-				{
-					field: "id",
-					value: sessionId,
-				},
-			],
-		});
-		if (!session || session.expiresAt < new Date()) {
-			return inactiveAccessToken();
-		}
+	if (sessionId && !(await findActiveSessionId(ctx, sessionId))) {
+		return inactiveAccessToken();
 	}
 
 	let user: User | null | undefined;
 	if (accessToken.userId) {
 		user = await ctx.context.internalAdapter.findUserById(accessToken?.userId);
+		// A token for a deleted user represents no one. Reporting it active
+		// without `sub` would read as a client_credentials token.
+		if (!user) return inactiveAccessToken();
 	}
 	const userInfoEndpoint = `${ctx.context.baseURL}/oauth2/userinfo`;
 
@@ -281,9 +299,10 @@ async function validateOpaqueAccessToken(
 	const resourcePolicyClaims = resources?.length
 		? await getResourceCustomClaims(ctx, opts, resources)
 		: {};
-	// `grantType` and per-issuance extras are not persisted on the opaque row,
-	// so extension claims are re-derived grant-type-stable and per-request
-	// extras are JWT-only (see `resolveAccessTokenClaims`).
+	// `grantType` is not persisted on the opaque row, so extension claims are
+	// re-derived grant-type-stable. Per-issuance claims come from the row, so
+	// they keep the precedence they have in a JWT.
+	const grantId = await opaqueAccessTokenGrantId(accessToken);
 	const accessTokenClaims = client
 		? await resolveAccessTokenClaims({
 				ctx,
@@ -296,22 +315,19 @@ async function validateOpaqueAccessToken(
 				resources,
 				referenceId: accessToken.referenceId,
 				metadata: parseClientMetadata(client.metadata),
-				perRequestClaims: undefined,
+				perRequestClaims: accessToken.accessTokenClaims ?? undefined,
 				resourcePolicyClaims,
+				grantId,
 			})
 		: {};
 
 	// Return the access token in introspection format
 	// https://datatracker.ietf.org/doc/html/rfc7662#section-2.2
-	const jwtPlugin = opts.disableJwtPlugin
-		? undefined
-		: getJwtPlugin(ctx.context);
-	const jwtPluginOptions = jwtPlugin?.options;
 	return {
 		payload: {
 			...accessTokenClaims,
 			active: true,
-			iss: jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL,
+			iss: getIssuer(ctx, opts),
 			aud: toAudienceClaim(audienceClaim),
 			client_id: accessToken.clientId,
 			azp: accessToken.clientId,
@@ -322,10 +338,26 @@ async function validateOpaqueAccessToken(
 			iat: Math.floor(new Date(accessToken.createdAt).getTime() / 1000),
 			scope: accessToken.scopes?.join(" "),
 			token_type: confirmationTokenType(accessToken.confirmation),
+			...(accessToken.act ? { act: accessToken.act } : {}),
 			...(accessToken.confirmation ? { cnf: accessToken.confirmation } : {}),
 		} as JWTPayload,
 		requestedUserInfoClaims: accessToken.requestedUserInfoClaims ?? [],
+		grantId,
 	};
+}
+
+/**
+ * The grant ID the opaque token was issued under. A row stores it only with a
+ * refresh token; a token redeemed from an authorization code without one has
+ * the ID derived from its code, the same as at issuance.
+ */
+async function opaqueAccessTokenGrantId(
+	accessToken: OpaqueAccessTokenRecord,
+): Promise<string | undefined> {
+	if (accessToken.grantId) return accessToken.grantId;
+	return accessToken.authorizationCodeId
+		? authorizationCodeGrantId(accessToken.authorizationCodeId)
+		: undefined;
 }
 
 /**
@@ -355,20 +387,14 @@ async function validateRefreshToken(
 		};
 	}
 
-	let sessionId = refreshToken.sessionId ?? undefined;
-	if (sessionId) {
-		const session = await ctx.context.adapter.findOne<Session>({
-			model: "session",
-			where: [
-				{
-					field: "id",
-					value: sessionId,
-				},
-			],
-		});
-		if (!session || session.expiresAt < new Date()) {
-			sessionId = undefined;
-		}
+	const { sessionId, ended } = await resolveRefreshTokenSession(
+		ctx,
+		refreshToken,
+	);
+	if (ended) {
+		return {
+			active: false,
+		};
 	}
 
 	let user: User | undefined = undefined;
@@ -380,15 +406,10 @@ async function validateRefreshToken(
 
 	// Return the access token in introspection format
 	// https://datatracker.ietf.org/doc/html/rfc7662#section-2.2
-	const jwtPlugin = opts.disableJwtPlugin
-		? undefined
-		: getJwtPlugin(ctx.context);
-	const jwtPluginOptions = jwtPlugin?.options;
-
 	return {
 		active: true,
 		client_id: clientId,
-		iss: jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL,
+		iss: getIssuer(ctx, opts),
 		sub: user?.id,
 		sid: sessionId,
 		reference_id: refreshToken.referenceId ?? undefined,
@@ -407,9 +428,7 @@ function createInvalidAccessTokenError() {
 			error_description: INVALID_ACCESS_TOKEN_ERROR_DESCRIPTION,
 			error: "invalid_token",
 		},
-		{
-			"WWW-Authenticate": INVALID_ACCESS_TOKEN_WWW_AUTHENTICATE,
-		},
+		challengeHeaders(INVALID_ACCESS_TOKEN_WWW_AUTHENTICATE),
 	);
 }
 
@@ -422,9 +441,21 @@ async function validateFoundAccessToken(
 	if (found.type === "opaque") {
 		return validateOpaqueAccessToken(ctx, opts, found.record, clientId);
 	}
+	const payload = await validateJwtAccessToken(
+		ctx,
+		opts,
+		found.payload,
+		clientId,
+	);
 	return {
-		payload: await validateJwtAccessToken(ctx, opts, found.payload, clientId),
+		payload,
 		requestedUserInfoClaims: [],
+		grantId:
+			opts.revocableJwtAccessTokens &&
+			"grant_id" in payload &&
+			typeof payload.grant_id === "string"
+				? payload.grant_id
+				: undefined,
 	};
 }
 
@@ -461,6 +492,10 @@ export async function validateAccessToken(
 		.payload;
 }
 
+/**
+ * Requires an active bearer access token. A DPoP-bound token is refused,
+ * because a raw token string carries no proof to check its binding against.
+ */
 export async function requireActiveAccessToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -468,8 +503,94 @@ export async function requireActiveAccessToken(
 	clientId?: string,
 ): Promise<ActiveAccessTokenPayload> {
 	const payload = await validateAccessToken(ctx, opts, token, clientId);
-	if (payload.active) return payload as ActiveAccessTokenPayload;
-	throw createInvalidAccessTokenError();
+	if (!payload.active) throw createInvalidAccessTokenError();
+	if (getDpopJktFromPayload(payload)) {
+		const error = new APIError("UNAUTHORIZED", {
+			error: "invalid_token",
+			error_description:
+				"DPoP-bound access token requires verifyResourceRequest",
+		});
+		const challenge = buildResourceServerChallenge(error, undefined, {
+			dpopSigningAlgorithms: opts.dpop?.signingAlgorithms,
+		});
+		if (!challenge) throw error;
+		const headers = new Headers(challenge.headers);
+		headers.set(
+			"Access-Control-Expose-Headers",
+			exposeChallengeHeader(ctx, headers.get("access-control-expose-headers")),
+		);
+		throw new APIError(challenge.status, challenge.body, headers);
+	}
+	return payload as ActiveAccessTokenPayload;
+}
+
+/**
+ * Introspects access tokens against this server's records, for a verifier in
+ * the same process such as `requireMcpAuth`. Accepts JWT and opaque access
+ * tokens, and reports a revoked token, one whose session ended, and one whose
+ * client is disabled as inactive. `undefined` without an OAuth provider.
+ *
+ * With `subject: "user"`, the default, user subjects in `sub`, `act`, and
+ * `may_act` are restored to user IDs when the token's subjects are pairwise;
+ * client and service subjects keep their client IDs. With
+ * `subject: "token"`, a JWT returns the subjects it carries, and an opaque
+ * token, which stores user IDs, returns the subjects its client sees, as
+ * `/oauth2/introspect` does.
+ *
+ * @internal
+ */
+export function getLocalIntrospection(
+	context: AuthContext,
+	request?: Request,
+	options?: { subject?: "user" | "token" },
+) {
+	const provider = getOAuthProviderPlugin(context);
+	if (!provider) return undefined;
+	const opts = provider.options;
+	const ctx = {
+		context,
+		request,
+		headers: request?.headers,
+	} as GenericEndpointContext;
+	return async (token: string): Promise<JWTPayload> => {
+		const found = await findAccessToken(ctx, opts, token);
+		if (!found) return inactiveAccessToken().payload;
+		// Validation restores user IDs in the payload it is given, so keep the
+		// subjects the JWT carries first.
+		const carried: Record<string, unknown> | undefined =
+			options?.subject === "token" && found.type === "jwt"
+				? structuredClone(found.payload)
+				: undefined;
+		const { payload } = await validateFoundAccessToken(ctx, opts, found);
+		if (options?.subject !== "token" || !payload.active) return payload;
+		// A verified JWT's subjects are the ones it carries, whether they name a
+		// user, a pairwise subject, or a client. A custom opaque token can also
+		// have three segments, so branch on the lookup, not on the token's shape.
+		if (carried) {
+			const subjects: Record<string, unknown> = { ...payload };
+			for (const claim of ["sub", "act", "may_act"]) {
+				if (claim in carried) subjects[claim] = carried[claim];
+				else delete subjects[claim];
+			}
+			return subjects as JWTPayload;
+		}
+		// An opaque token stores the user ID, which a pairwise client must not
+		// see.
+		if (typeof payload.sub !== "string") return payload;
+		const client = await getClient(ctx, opts, payload.client_id as string);
+		// Validation already requires the client; never fall back to user IDs.
+		if (!client) return { active: false };
+		const subjects = await resolvePresentedSubjects(
+			opts,
+			{
+				sub: payload.sub,
+				...(payload.act ? { act: payload.act as OAuthActorClaim } : {}),
+				...(payload.may_act !== undefined ? { may_act: payload.may_act } : {}),
+			},
+			client,
+		);
+		return { ...payload, ...subjects };
+	};
 }
 
 /**
@@ -486,24 +607,27 @@ export async function requireActiveAccessTokenWithClaims(
 ): Promise<{
 	payload: ActiveAccessTokenPayload;
 	requestedUserInfoClaims: string[];
+	grantId?: string;
 }> {
-	const { payload, requestedUserInfoClaims } =
+	const { payload, requestedUserInfoClaims, grantId } =
 		await resolveAccessTokenValidation(ctx, opts, token, clientId);
 	if (payload.active) {
 		return {
 			payload: payload as ActiveAccessTokenPayload,
 			requestedUserInfoClaims,
+			grantId,
 		};
 	}
 	throw createInvalidAccessTokenError();
 }
 
 /**
- * Resolves pairwise sub on an introspection payload.
+ * Resolves pairwise `sub`, and users in `act` and `may_act`, on an
+ * introspection payload.
  * Applied at the presentation layer so internal validation functions
  * keep real user.id (needed for user lookup in /userinfo).
  */
-async function resolveIntrospectionSub(
+async function resolveIntrospectionSubjects(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	payload: JWTPayload,
@@ -525,12 +649,17 @@ async function resolveIntrospectionSub(
 			? introspectingClient
 			: await getClient(ctx, opts, issuerClientId);
 	if (!issuingClient) return payload;
-	const resolvedSub = await resolveSubjectIdentifier(
-		payload.sub as string,
-		issuingClient,
+	const subjects = await resolvePresentedSubjects(
 		opts,
+		{
+			sub: payload.sub as string,
+			...(payload.act ? { act: payload.act as OAuthActorClaim } : {}),
+			...(payload.may_act !== undefined ? { may_act: payload.may_act } : {}),
+		},
+		issuingClient,
+		payload.sub === issuerClientId ? "service" : "user",
 	);
-	return { ...payload, sub: resolvedSub };
+	return { ...payload, ...subjects };
 }
 
 export async function introspectEndpoint(
@@ -545,7 +674,7 @@ export async function introspectEndpoint(
 	const credentials = await extractClientCredentials(
 		ctx,
 		opts,
-		`${ctx.context.baseURL}/oauth2/introspect`,
+		getAuthEndpointUrl(ctx, "/oauth2/introspect"),
 	);
 	const {
 		clientId: client_id,
@@ -555,10 +684,14 @@ export async function introspectEndpoint(
 	} = destructureCredentials(credentials);
 
 	if (!client_id || (!client_secret && !preVerified)) {
-		throw new APIError("UNAUTHORIZED", {
-			error_description: "missing required credentials",
-			error: "invalid_client",
-		});
+		throw new APIError(
+			"UNAUTHORIZED",
+			{
+				error_description: "missing required credentials",
+				error: "invalid_client",
+			},
+			challengeHeaders(BASIC_CHALLENGE),
+		);
 	}
 
 	// Check token
@@ -594,7 +727,7 @@ export async function introspectEndpoint(
 				found.record,
 				client.clientId,
 			);
-			return resolveIntrospectionSub(ctx, opts, payload, client);
+			return resolveIntrospectionSubjects(ctx, opts, payload, client);
 		}
 		const { payload } = await validateFoundAccessToken(
 			ctx,
@@ -602,9 +735,9 @@ export async function introspectEndpoint(
 			found,
 			client.clientId,
 		);
-		return resolveIntrospectionSub(ctx, opts, payload, client);
+		return resolveIntrospectionSubjects(ctx, opts, payload, client);
 	} catch (error) {
-		if (error instanceof APIError) throw error;
+		if (isAPIError(error)) throw error;
 		logger.error("Introspection error:", error);
 		throw new APIError("INTERNAL_SERVER_ERROR");
 	}

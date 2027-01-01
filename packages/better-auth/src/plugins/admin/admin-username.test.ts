@@ -160,3 +160,129 @@ describe("admin + username plugin interaction", async () => {
 		expect(res.error?.code).toBe(USERNAME_ERROR_CODES.USERNAME_TOO_SHORT.code);
 	});
 });
+
+async function createAdminAndTarget() {
+	const { auth, signInWithUser } = await getTestInstance(
+		{
+			plugins: [username(), admin()],
+		},
+		{
+			disableTestUser: true,
+		},
+	);
+	const { user: adminUser } = await auth.api.createUser({
+		body: {
+			email: "admin@example.com",
+			password: "password1234",
+			name: "Admin",
+			role: "admin",
+			data: {
+				username: "admin_user",
+			},
+		},
+	});
+	const { user: targetUser } = await auth.api.signUpEmail({
+		body: {
+			email: "target@example.com",
+			password: "password1234",
+			name: "Target",
+			username: "target_user",
+		},
+	});
+	const { headers } = await signInWithUser("admin@example.com", "password1234");
+	return { auth, adminUser, targetUser, headers };
+}
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11958
+ */
+describe("admin update-user with the username plugin", () => {
+	it("should keep another user's unchanged username", async () => {
+		const { auth, targetUser, headers } = await createAdminAndTarget();
+
+		const response = await auth.api.adminUpdateUser({
+			headers,
+			body: {
+				userId: targetUser.id,
+				data: {
+					username: "target_user",
+					name: "Renamed",
+				},
+			},
+			asResponse: true,
+		});
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			id: targetUser.id,
+			name: "Renamed",
+			username: "target_user",
+		});
+	});
+
+	it("should reject giving another user the admin's username", async () => {
+		const { auth, targetUser, headers } = await createAdminAndTarget();
+
+		await expect(
+			auth.api.adminUpdateUser({
+				headers,
+				body: {
+					userId: targetUser.id,
+					data: {
+						username: "admin_user",
+					},
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: USERNAME_ERROR_CODES.USERNAME_IS_ALREADY_TAKEN.code,
+			},
+		});
+	});
+
+	it("should keep the admin's own unchanged username", async () => {
+		const { auth, adminUser, headers } = await createAdminAndTarget();
+
+		const response = await auth.api.adminUpdateUser({
+			headers,
+			body: {
+				userId: adminUser.id,
+				data: {
+					username: "admin_user",
+					name: "Renamed Admin",
+				},
+			},
+			asResponse: true,
+		});
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			id: adminUser.id,
+			name: "Renamed Admin",
+			username: "admin_user",
+		});
+	});
+
+	it("should update another user without a username in the data", async () => {
+		const { auth, targetUser, headers } = await createAdminAndTarget();
+
+		const response = await auth.api.adminUpdateUser({
+			headers,
+			body: {
+				userId: targetUser.id,
+				data: {
+					name: "Renamed",
+				},
+			},
+			asResponse: true,
+		});
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			id: targetUser.id,
+			name: "Renamed",
+			username: "target_user",
+		});
+	});
+});

@@ -12,9 +12,11 @@ import type {
 import {
 	createAuthorizationURL,
 	getPrimaryClientId,
+	parseStringBoolean,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 
 /**
  * Microsoft's fixed tenant id for personal (consumer) Microsoft accounts. Every
@@ -222,12 +224,18 @@ export const microsoft = (options: MicrosoftOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 				tokenEndpointAuth,
 			});
 		},
 		idToken: {
-			jwks: (header) => getMicrosoftPublicKey(header.kid!, tenant, authority),
+			jwks: (header) =>
+				getMicrosoftPublicKey(
+					header.kid!,
+					tenant,
+					authority,
+					options.jwksEndpoint,
+				),
 			algorithms: ["RS256"],
 			audience: options.clientId,
 			maxTokenAge: "1h",
@@ -321,7 +329,7 @@ export const microsoft = (options: MicrosoftOptions) => {
 			// We can also check verified_primary_email/verified_secondary_email arrays as fallback.
 			const emailVerified =
 				user.email_verified !== undefined
-					? user.email_verified
+					? (parseStringBoolean(user.email_verified) ?? false)
 					: user.email &&
 							(user.verified_primary_email?.includes(user.email) ||
 								user.verified_secondary_email?.includes(user.email))
@@ -355,7 +363,7 @@ export const microsoft = (options: MicrosoftOptions) => {
 						extraParams: {
 							scope: scopes.join(" "), // Include the scopes in request to microsoft
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 						tokenEndpointAuth,
 					});
 				},
@@ -367,8 +375,9 @@ export const getMicrosoftPublicKey = async (
 	kid: string,
 	tenant: string,
 	authority: string,
+	jwksEndpoint?: string,
 ) => {
-	const { data } = await betterFetch<{
+	const { data } = await fetchRefusingRedirects<{
 		keys: Array<{
 			kid: string;
 			alg?: string;
@@ -379,7 +388,7 @@ export const getMicrosoftPublicKey = async (
 			x5c?: string[];
 			x5t?: string;
 		}>;
-	}>(`${authority}/${tenant}/discovery/v2.0/keys`);
+	}>(jwksEndpoint ?? `${authority}/${tenant}/discovery/v2.0/keys`);
 
 	if (!data?.keys) {
 		throw new APIError("BAD_REQUEST", {

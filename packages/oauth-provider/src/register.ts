@@ -3,14 +3,24 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import { isLoopbackIP } from "@better-auth/core/utils/host";
-import { isNativePrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
-import { APIError, getSessionFromCtx, NO_STORE_HEADERS } from "better-auth/api";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
+import { isLoopbackHost, isLoopbackIP } from "@better-auth/core/utils/host";
+import {
+	INSECURE_REDIRECT_URI_MESSAGE,
+	isNativePrivateUseRedirectUri,
+} from "@better-auth/core/utils/redirect-uri";
+import {
+	APIError,
+	getSessionFromCtx,
+	isAPIError,
+	NO_STORE_HEADERS,
+} from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import { toExpJWT } from "better-auth/plugins";
 import { assertValidClientJwks } from "./client-jwks";
 import { stripReservedOAuthClientMetadataExtensions } from "./client-metadata";
 import {
+	getClientDiscoveries,
 	getExtensionClientMetadataFields,
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
@@ -18,13 +28,16 @@ import {
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
+import { getIdTokenSigningAlgorithms } from "./metadata";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
 } from "./oauthClient/client-credentials";
 import { assertClientPrivileges } from "./oauthClient/privileges";
 import { assertResourcePrivileges } from "./oauthResource/privileges";
+import { isPushedAuthorizationRequestEnabled } from "./par";
 import { getResource } from "./resources";
+import { schema as oauthProviderSchema } from "./schema";
 import type {
 	ClientRegistrationRequest,
 	OAuthClientAdministrativeResponse,
@@ -37,11 +50,18 @@ import type {
 import type { GrantType, OAuthClient } from "./types/oauth";
 import { clientRegistrationRequestSchema } from "./types/zod";
 import {
+	challengeHeaders,
 	deriveSectorIdentifier,
+	getJwtPlugin,
+	isInsecureRedirectUriAllowed,
+	isRedirectUriTransportAllowed,
 	parseClientMetadata,
 	storeClientSecret,
 } from "./utils";
-import { isPrivateHostname } from "./utils/client-assertion";
+import {
+	isCrossOriginJwksUriAllowedByDiscovery,
+	isPrivateHostname,
+} from "./utils/client-assertion";
 import { authorizeInitialAccessToken } from "./utils/initial-access-token";
 
 const DEFAULT_REGISTRATION_GRANT_TYPES = [
@@ -126,6 +146,76 @@ function applyOAuthClientRegistrationDefaults(
 			(defaultApplicationType === null ? undefined : defaultApplicationType),
 		grant_types: grantTypes,
 		response_types: resolveRegistrationResponseTypes(client, grantTypes),
+	};
+}
+
+/**
+ * Client fields that a metadata document sets and a refresh clears when it
+ * omits them. `subjectType` is not listed: changing it changes every user's
+ * `sub` for the client (OIDC Core §8), so an omitted value keeps the stored
+ * one. A document that states another value still changes it.
+ */
+const METADATA_DOCUMENT_CLIENT_FIELDS = [
+	"name",
+	"uri",
+	"icon",
+	"tos",
+	"policy",
+	"contacts",
+	"jwks",
+	"jwksUri",
+	"softwareId",
+	"softwareVersion",
+	"softwareStatement",
+	"postLogoutRedirectUris",
+	"frontchannelLogoutUri",
+	"frontchannelLogoutSessionRequired",
+	"requirePushedAuthorizationRequests",
+	"responseTypes",
+	"dpopBoundAccessTokens",
+	"idTokenSignedResponseAlg",
+] as const satisfies readonly (keyof SchemaClient<Scope[]>)[];
+
+/**
+ * The value a refresh stores for a document field the document omits. Some
+ * adapters store a list field in a non-nullable array column, so a list is
+ * cleared to an empty list instead of `null`.
+ */
+function clearedDocumentFieldValue(
+	field: (typeof METADATA_DOCUMENT_CLIENT_FIELDS)[number],
+): [] | null {
+	return oauthProviderSchema.oauthClient.fields[field].type === "string[]"
+		? []
+		: null;
+}
+
+/**
+ * The grant types, response types, and scopes a client saved from a Client ID
+ * Metadata Document carries. A list the document omits takes the registration
+ * default, and the scopes are the ones this server registers every discovered
+ * client with, whatever the document says.
+ *
+ * @internal
+ */
+export function resolveMetadataDocumentClientLists(
+	opts: OAuthOptions<Scope[]>,
+	metadata: Pick<
+		OAuthClientRegistrationMetadata,
+		"grant_types" | "response_types"
+	>,
+): {
+	grantTypes: GrantType[];
+	responseTypes: OAuthClient["response_types"];
+	scopes: Scope[];
+} {
+	const { grant_types, response_types } = applyOAuthClientRegistrationDefaults(
+		metadata,
+		null,
+	);
+	return {
+		grantTypes: grant_types ?? [],
+		responseTypes: response_types,
+		scopes: resolveClientRegistrationScopes(opts),
 	};
 }
 
@@ -239,6 +329,7 @@ async function resolveClientRegistrationResources(
 function validateClientRedirectUri(
 	redirectUri: string,
 	applicationType: "web" | "native",
+	opts: OAuthOptions<Scope[]>,
 ) {
 	let url: URL;
 	try {
@@ -267,6 +358,7 @@ function validateClientRedirectUri(
 		isLoopbackIP(url.hostname) || url.hostname === "localhost";
 
 	if (applicationType === "web") {
+		if (isHttp && isInsecureRedirectUriAllowed(opts, url)) return;
 		if (!isHttps || isRedirectLoopback) {
 			invalidRedirectUri(
 				`web clients require https redirect URIs on non-loopback hosts: ${redirectUri}`,
@@ -284,12 +376,14 @@ function validateClientRedirectUri(
 		return;
 	}
 	if (isHttp) {
-		if (!isExactLoopbackHttpRedirectUri(redirectUri)) {
-			invalidRedirectUri(
-				`native clients may use http only on the exact loopback hosts localhost, 127.0.0.1, or [::1]: ${redirectUri}`,
-			);
+		if (isExactLoopbackHttpRedirectUri(redirectUri)) return;
+		// Loopback hosts keep the exact-host rule; the callback covers other hosts.
+		if (!isLoopbackHost(url.host) && isInsecureRedirectUriAllowed(opts, url)) {
+			return;
 		}
-		return;
+		invalidRedirectUri(
+			`native clients may use http only on the exact loopback hosts localhost, 127.0.0.1, or [::1]: ${redirectUri}`,
+		);
 	}
 
 	if (!isNativePrivateUseRedirectUri(url)) {
@@ -417,7 +511,7 @@ export async function registerEndpoint(
 				error_description: "Authentication required for client registration",
 			},
 			{
-				"WWW-Authenticate": "Bearer",
+				...challengeHeaders("Bearer"),
 				...NO_STORE_HEADERS,
 			},
 		);
@@ -490,11 +584,89 @@ export async function registerEndpoint(
 	return ctx.json(response);
 }
 
+export async function assertClientRegistrationJwksUri(
+	jwksUri: string,
+	opts: OAuthOptions<Scope[]>,
+	settings: {
+		ctx?: GenericEndpointContext;
+		clientId?: string;
+		isClientMetadataDocument: boolean;
+		clientDiscoveryId?: string;
+	},
+) {
+	try {
+		const uri = new URL(jwksUri);
+		if (uri.protocol !== "https:") {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: "jwks_uri must use HTTPS",
+			});
+		}
+		if (uri.username || uri.password) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: "jwks_uri must not contain credentials",
+			});
+		}
+		// URL.hash is empty for a bare trailing `#`, so inspect the source value.
+		if (jwksUri.includes("#")) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: "jwks_uri must not include a fragment component",
+			});
+		}
+		if (isPrivateHostname(uri.hostname)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description:
+					"jwks_uri must not point to a private or reserved address",
+			});
+		}
+		if (settings.ctx && !settings.ctx.context.isTrustedOrigin(uri.href)) {
+			const { clientId, isClientMetadataDocument } = settings;
+			const isSameOriginClientMetadataDocumentKey =
+				isClientMetadataDocument &&
+				clientId !== undefined &&
+				URL.canParse(clientId) &&
+				new URL(clientId).origin === uri.origin;
+			const isAllowedCrossOriginClientMetadataDocumentKey =
+				!isSameOriginClientMetadataDocumentKey &&
+				isClientMetadataDocument &&
+				clientId !== undefined &&
+				(await isCrossOriginJwksUriAllowedByDiscovery(
+					settings.ctx,
+					getClientDiscoveries(opts).find(
+						(discovery) => discovery.id === settings.clientDiscoveryId,
+					),
+					{ clientId, jwksUri },
+				));
+			if (
+				!isSameOriginClientMetadataDocumentKey &&
+				!isAllowedCrossOriginClientMetadataDocumentKey
+			) {
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_client_metadata",
+					error_description:
+						"jwks_uri must belong to a trusted origin or the Client ID Metadata Document origin",
+				});
+			}
+		}
+	} catch (e) {
+		if (isAPIError(e)) throw e;
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description: "jwks_uri must be a valid URL",
+		});
+	}
+}
+
 export async function checkOAuthClient(
 	client: OAuthClientRegistrationMetadata,
 	opts: OAuthOptions<Scope[]>,
 	settings?: {
 		registrationSource?: "dynamic" | "managed" | "clientMetadataDocument";
+		/** Discovery that owns a `clientMetadataDocument` registration. */
+		clientDiscoveryId?: string;
 		ctx?: GenericEndpointContext;
 		/**
 		 * Skip extension validators because the caller runs them on the
@@ -531,6 +703,28 @@ export async function checkOAuthClient(
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_client_metadata",
 			error_description: "dpop_bound_access_tokens must be a boolean",
+		});
+	}
+	if (
+		clientWithDefaults.require_pushed_authorization_requests !== undefined &&
+		typeof clientWithDefaults.require_pushed_authorization_requests !==
+			"boolean"
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description:
+				"require_pushed_authorization_requests must be a boolean",
+		});
+	}
+	if (
+		clientWithDefaults.require_pushed_authorization_requests === true &&
+		!isPushedAuthorizationRequestEnabled(opts) &&
+		!opts.requestUriResolver
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description:
+				"require_pushed_authorization_requests needs pushed authorization requests to be enabled",
 		});
 	}
 
@@ -571,7 +765,22 @@ export async function checkOAuthClient(
 			uri,
 			(applicationType as "web" | "native" | undefined) ??
 				(isClientMetadataDocument ? "native" : "web"),
+			opts,
 		);
+	}
+	for (const uri of clientWithDefaults.post_logout_redirect_uris ?? []) {
+		let url: URL | undefined;
+		try {
+			url = new URL(uri);
+		} catch {}
+		if (!url || url.username || url.password) {
+			invalidRedirectUri(
+				`post-logout redirect URI must be an absolute URI without credentials: ${uri}`,
+			);
+		}
+		if (!isRedirectUriTransportAllowed(opts, uri)) {
+			invalidRedirectUri(`${INSECURE_REDIRECT_URI_MESSAGE}: ${uri}`);
+		}
 	}
 
 	// Validate correlation between grant_types and response_types
@@ -673,6 +882,22 @@ export async function checkOAuthClient(
 		}
 	}
 
+	const idTokenSigningAlg = clientWithDefaults.id_token_signed_response_alg;
+	if (idTokenSigningAlg !== undefined) {
+		const supported: string[] = getIdTokenSigningAlgorithms(
+			opts,
+			opts.disableJwtPlugin || !settings?.ctx
+				? undefined
+				: getJwtPlugin(settings.ctx.context).options,
+		);
+		if (!supported.includes(idTokenSigningAlg)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: `id_token_signed_response_alg must be one of ${supported.join(", ")}`,
+			});
+		}
+	}
+
 	// Check requested application scopes
 	const requestedScopes = (clientWithDefaults?.scope as string | undefined)
 		?.split(" ")
@@ -717,59 +942,12 @@ export async function checkOAuthClient(
 			});
 		}
 		if (clientWithDefaults.jwks_uri) {
-			try {
-				const uri = new URL(clientWithDefaults.jwks_uri);
-				if (uri.protocol !== "https:") {
-					throw new APIError("BAD_REQUEST", {
-						error: "invalid_client_metadata",
-						error_description: "jwks_uri must use HTTPS",
-					});
-				}
-				if (uri.username || uri.password) {
-					throw new APIError("BAD_REQUEST", {
-						error: "invalid_client_metadata",
-						error_description: "jwks_uri must not contain credentials",
-					});
-				}
-				// URL.hash is empty for a bare trailing `#`, so inspect the source value.
-				if (clientWithDefaults.jwks_uri.includes("#")) {
-					throw new APIError("BAD_REQUEST", {
-						error: "invalid_client_metadata",
-						error_description: "jwks_uri must not include a fragment component",
-					});
-				}
-				if (isPrivateHostname(uri.hostname)) {
-					throw new APIError("BAD_REQUEST", {
-						error: "invalid_client_metadata",
-						error_description:
-							"jwks_uri must not point to a private or reserved address",
-					});
-				}
-				if (settings?.ctx && !settings.ctx.context.isTrustedOrigin(uri.href)) {
-					const clientId =
-						typeof clientWithDefaults.client_id === "string"
-							? clientWithDefaults.client_id
-							: undefined;
-					const isSameOriginClientMetadataDocumentKey =
-						isClientMetadataDocument &&
-						clientId !== undefined &&
-						URL.canParse(clientId) &&
-						new URL(clientId).origin === uri.origin;
-					if (!isSameOriginClientMetadataDocumentKey) {
-						throw new APIError("BAD_REQUEST", {
-							error: "invalid_client_metadata",
-							error_description:
-								"jwks_uri must belong to a trusted origin or the Client ID Metadata Document origin",
-						});
-					}
-				}
-			} catch (e) {
-				if (e instanceof APIError) throw e;
-				throw new APIError("BAD_REQUEST", {
-					error: "invalid_client_metadata",
-					error_description: "jwks_uri must be a valid URL",
-				});
-			}
+			await assertClientRegistrationJwksUri(clientWithDefaults.jwks_uri, opts, {
+				ctx: settings?.ctx,
+				clientId: clientWithDefaults.client_id,
+				isClientMetadataDocument,
+				clientDiscoveryId: settings?.clientDiscoveryId,
+			});
 		}
 		if (clientWithDefaults.jwks) {
 			assertValidClientJwks(clientWithDefaults.jwks);
@@ -861,6 +1039,69 @@ export async function checkOAuthClient(
 	}
 }
 
+/**
+ * Origin of a redirect URI for comparing a post-logout redirect with the
+ * client's redirect URIs. Loopback redirects match on any port, as authorization
+ * does (RFC 8252 §7.3), and a private-use URI matches on its scheme and
+ * authority.
+ */
+function redirectOriginKey(uri: string): string | undefined {
+	let url: URL;
+	try {
+		url = new URL(uri);
+	} catch {
+		return undefined;
+	}
+	const isHttp = url.protocol === "http:" || url.protocol === "https:";
+	const isLoopback = isLoopbackIP(url.hostname) || url.hostname === "localhost";
+	return isHttp && isLoopback
+		? `${url.protocol}//${url.hostname}`
+		: `${url.protocol}//${url.host}`;
+}
+
+export function assertPostLogoutRedirectOrigins(
+	postLogoutRedirectUris: string[] | undefined,
+	allowedOriginUris: string[],
+	allowedDescription: string,
+) {
+	if (!postLogoutRedirectUris?.length) return;
+	const allowedOrigins = new Set(
+		allowedOriginUris.map(redirectOriginKey).filter((key) => key),
+	);
+	for (const uri of postLogoutRedirectUris) {
+		const key = redirectOriginKey(uri);
+		if (!key || !allowedOrigins.has(key)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: `post_logout_redirect_uri ${uri} must share an origin with ${allowedDescription}`,
+			});
+		}
+	}
+}
+
+/**
+ * Holds the post-logout URIs of a client allowed to log out to the origins of
+ * its redirect URIs. A metadata document's own URL is also an origin its
+ * owner controls.
+ */
+export function assertEndSessionClientOrigins(client: {
+	clientId: string;
+	redirectUris: string[] | undefined;
+	postLogoutRedirectUris: string[] | undefined;
+	isMetadataDocument: boolean;
+}) {
+	const redirectUris = client.redirectUris ?? [];
+	assertPostLogoutRedirectOrigins(
+		client.postLogoutRedirectUris,
+		client.isMetadataDocument
+			? [...redirectUris, client.clientId]
+			: redirectUris,
+		client.isMetadataDocument
+			? "its redirect_uris or client_id"
+			: "its redirect_uris",
+	);
+}
+
 interface CreateOAuthClientRegistrationBaseInput {
 	/** Validated endpoint metadata or trusted internal metadata. */
 	metadata: OAuthClientRegistrationMetadata;
@@ -881,6 +1122,11 @@ export type CreateOAuthClientRegistrationInput =
 	  })
 	| (CreateOAuthClientRegistrationBaseInput & {
 			registrationSource: "managed";
+			/**
+			 * Created through `createOAuthClient` rather than an admin method, so
+			 * `clientRegistrationEnableEndSession` decides whether it may log out.
+			 */
+			selfService?: boolean;
 			/**
 			 * Resources to link to the new client. The caller must authorize the
 			 * `link` resource privilege for each one before persisting.
@@ -988,6 +1234,10 @@ async function persistOAuthClientRegistration(
 	// Check if client parameters are valid combination
 	await checkOAuthClient(body, opts, {
 		registrationSource: input.registrationSource,
+		clientDiscoveryId:
+			input.registrationSource === "clientMetadataDocument"
+				? input.clientDiscoveryId
+				: undefined,
 		ctx,
 		// A refresh validates the merge with the current row before saving.
 		skipExtensionValidation:
@@ -1040,10 +1290,11 @@ async function persistOAuthClientRegistration(
 		disabled: undefined,
 		// Required if client secret is issued
 		client_secret_expires_at: storedClientSecret
-			? input.registrationSource === "dynamic" &&
-				opts.clientRegistrationClientSecretExpiration
-				? toExpJWT(opts.clientRegistrationClientSecretExpiration, iat)
-				: 0
+			? input.registrationSource === "dynamic"
+				? opts.clientRegistrationClientSecretExpiration
+					? toExpJWT(opts.clientRegistrationClientSecretExpiration, iat)
+					: 0
+				: (body.client_secret_expires_at ?? 0)
 			: undefined,
 		// Override
 		client_id: clientId,
@@ -1066,6 +1317,50 @@ async function persistOAuthClientRegistration(
 		clientId,
 		body.redirect_uris,
 	);
+	const existingClient =
+		input.registrationSource === "clientMetadataDocument"
+			? input.existingClient
+			: undefined;
+	const endSessionPolicySource =
+		input.registrationSource !== "managed"
+			? input.registrationSource
+			: input.selfService
+				? "createOAuthClient"
+				: undefined;
+	const assertEndSessionOrigins = () =>
+		assertEndSessionClientOrigins({
+			clientId,
+			redirectUris: body.redirect_uris,
+			postLogoutRedirectUris: body.post_logout_redirect_uris,
+			isMetadataDocument: endSessionPolicySource === "clientMetadataDocument",
+		});
+	// A refresh checks the stored decision inside its transaction below.
+	if (endSessionPolicySource && !existingClient) {
+		const policy = opts.clientRegistrationEnableEndSession;
+		let enableEndSession = policy === true;
+		if (typeof policy === "function") {
+			const {
+				metadata: _metadata,
+				client_secret: _clientSecret,
+				client_secret_expires_at: _clientSecretExpiresAt,
+				client_id_issued_at: _clientIdIssuedAt,
+				user_id: _userId,
+				reference_id: _referenceId,
+				disabled: _disabled,
+				skip_consent: _skipConsent,
+				enable_end_session: _enableEndSession,
+				require_pkce: _requirePKCE,
+				...clientMetadata
+			} = body;
+			enableEndSession =
+				(await policy({
+					client: { ...clientMetadata, client_id: clientId },
+					registrationSource: endSessionPolicySource,
+				})) === true;
+		}
+		if (enableEndSession) assertEndSessionOrigins();
+		schema.enableEndSession = enableEndSession || undefined;
+	}
 	if (
 		input.registrationSource === "clientMetadataDocument" &&
 		body.application_type === undefined
@@ -1087,10 +1382,6 @@ async function persistOAuthClientRegistration(
 	const clientModel = opts.schema?.oauthClient?.modelName ?? "oauthClient";
 	const clientResourceModel =
 		opts.schema?.oauthClientResource?.modelName ?? "oauthClientResource";
-	const existingClient =
-		input.registrationSource === "clientMetadataDocument"
-			? input.existingClient
-			: undefined;
 	const clientDiscoveryId =
 		input.registrationSource === "clientMetadataDocument"
 			? input.clientDiscoveryId
@@ -1102,17 +1393,19 @@ async function persistOAuthClientRegistration(
 			let storedClient: SchemaClient<Scope[]>;
 			let created = false;
 			if (existingClient) {
-				// Merge with the row as it is now, inside the transaction, rather
-				// than as read before the document fetch, so admin changes made
-				// meanwhile are kept, and validate the result before saving it.
-				// Without extensions, a refresh leaves metadata alone.
-				let metadata: string | null | undefined;
+				// Read the row as it is now, inside the transaction, rather than
+				// as read before the document fetch, so a logout grant or admin
+				// metadata change made meanwhile is honored, and validate the
+				// result before saving it. Without extensions, a refresh leaves
+				// metadata alone.
+				const currentClient = await adapter.findOne<SchemaClient<Scope[]>>({
+					model: clientModel,
+					where: [{ field: "clientId", value: clientId }],
+				});
+				if (currentClient?.enableEndSession) assertEndSessionOrigins();
+				let metadata: Record<string, unknown> | null | undefined;
 				if (hasExtensionClientMetadata(opts)) {
 					const extensionFields = getExtensionClientMetadataFields(opts);
-					const currentClient = await adapter.findOne<SchemaClient<Scope[]>>({
-						model: clientModel,
-						where: [{ field: "clientId", value: clientId }],
-					});
 					const merged = stripReservedOAuthClientMetadataExtensions(
 						mergeDocumentExtensionMetadata(
 							extensionFields,
@@ -1122,10 +1415,7 @@ async function persistOAuthClientRegistration(
 					);
 					await validateExtensionClientMetadata(opts, body, merged);
 					if (extensionFields.size > 0) {
-						metadata =
-							merged && Object.keys(merged).length > 0
-								? JSON.stringify(merged)
-								: null;
+						metadata = merged && Object.keys(merged).length > 0 ? merged : null;
 					}
 				}
 				// Server-owned fields (disabled, consent and logout settings, the
@@ -1138,6 +1428,14 @@ async function persistOAuthClientRegistration(
 					enableEndSession: _enableEndSession,
 					...refreshed
 				} = schema;
+				// An update skips undefined values, so a field the document no longer
+				// lists is cleared explicitly.
+				const omittedDocumentFields = Object.fromEntries(
+					METADATA_DOCUMENT_CLIENT_FIELDS.map((field) => [
+						field,
+						refreshed[field] ?? clearedDocumentFieldValue(field),
+					]),
+				);
 				const updatedClient = await adapter.update<SchemaClient<Scope[]>>({
 					model: clientModel,
 					where: [
@@ -1149,6 +1447,7 @@ async function persistOAuthClientRegistration(
 					],
 					update: {
 						...refreshed,
+						...omittedDocumentFields,
 						metadata,
 						// A client stored without a sector keeps the host-derived one.
 						sectorIdentifier: existingClient.sectorIdentifier
@@ -1178,7 +1477,7 @@ async function persistOAuthClientRegistration(
 				} catch (error) {
 					if (
 						input.registrationSource === "clientMetadataDocument" &&
-						isUniqueConstraintError(error)
+						isUniqueViolation(error)
 					) {
 						throw {
 							[CLIENT_REGISTRATION_COLLISION]: true,
@@ -1217,7 +1516,7 @@ async function persistOAuthClientRegistration(
 				} catch (error) {
 					if (
 						input.registrationSource === "clientMetadataDocument" &&
-						isUniqueConstraintError(error)
+						isUniqueViolation(error)
 					) {
 						throw {
 							[CLIENT_REGISTRATION_COLLISION]: true,
@@ -1426,36 +1725,6 @@ export async function registerClientMetadataDocument(
 	}
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
-	if (!error || typeof error !== "object") return false;
-	const candidate = error as {
-		code?: unknown;
-		errno?: unknown;
-		name?: unknown;
-		message?: unknown;
-	};
-	const code = String(candidate.code ?? candidate.errno ?? "");
-	if (
-		[
-			"1062",
-			"11000",
-			"23505",
-			"ER_DUP_ENTRY",
-			"P2002",
-			"SQLITE_CONSTRAINT_UNIQUE",
-		].includes(code)
-	) {
-		return true;
-	}
-	if (candidate.name === "MongoServerError" && candidate.code === 11000) {
-		return true;
-	}
-	return (
-		typeof candidate.message === "string" &&
-		/(?:duplicate|unique constraint|unique key)/i.test(candidate.message)
-	);
-}
-
 export function createOAuthClientEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -1511,6 +1780,7 @@ export async function createOAuthClientEndpoint(
 	const registrationInput: CreateOAuthClientRegistrationInput = {
 		metadata,
 		registrationSource: "managed",
+		selfService: !settings?.admin,
 		userId: referenceId ? undefined : session.session.userId,
 		referenceId,
 		clientCredentialsScopes,
@@ -1536,7 +1806,6 @@ export async function createOAuthClientEndpoint(
 export function oauthToSchema(
 	input: OAuthClientRegistrationMetadata & {
 		client_id: string;
-		client_secret_expires_at?: number;
 	},
 ): SchemaClient<Scope[]>;
 export function oauthToSchema(
@@ -1585,24 +1854,38 @@ export function oauthToSchema(
 		enable_end_session: enableEndSession,
 		require_pkce: requirePKCE,
 		dpop_bound_access_tokens: dpopBoundAccessTokens,
+		require_pushed_authorization_requests: requirePushedAuthorizationRequests,
 		subject_type: subjectType,
+		id_token_signed_response_alg: idTokenSignedResponseAlg,
 		reference_id: referenceId,
 		metadata: inputMetadata,
 	} = input;
 
 	// Type conversions
-	const expiresAt = _expiresAt
-		? new Date(Number(_expiresAt) * 1000)
-		: undefined;
+	let expiresAt: Date | undefined;
+	if (_expiresAt !== undefined && _expiresAt !== 0) {
+		try {
+			// A number is seconds since the epoch; a string is a span from now ("30d").
+			expiresAt = new Date(
+				toExpJWT(_expiresAt, Math.floor(Date.now() / 1000)) * 1000,
+			);
+			// A number too large for a Date yields an invalid date instead of throwing
+			if (Number.isNaN(expiresAt.getTime())) throw new RangeError();
+		} catch {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description:
+					'client_secret_expires_at must be seconds since the epoch or a time span such as "30d"',
+			});
+		}
+	}
 	const createdAt = _createdAt ? new Date(_createdAt * 1000) : undefined;
 	const scopes = _scope?.split(" ");
 	const metadataObj = stripReservedOAuthClientMetadataExtensions(
 		inputMetadata ?? {},
 	);
 	const metadata =
-		metadataObj && Object.keys(metadataObj).length
-			? JSON.stringify(metadataObj)
-			: undefined;
+		metadataObj && Object.keys(metadataObj).length ? metadataObj : undefined;
 
 	return {
 		// Important Fields
@@ -1644,7 +1927,11 @@ export function oauthToSchema(
 		enableEndSession,
 		requirePKCE,
 		dpopBoundAccessTokens,
+		requirePushedAuthorizationRequests,
 		subjectType,
+		idTokenSignedResponseAlg: idTokenSignedResponseAlg as
+			| SchemaClient<Scope[]>["idTokenSignedResponseAlg"]
+			| undefined,
 		referenceId,
 		metadata,
 	};
@@ -1698,7 +1985,9 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		enableEndSession,
 		requirePKCE,
 		dpopBoundAccessTokens,
+		requirePushedAuthorizationRequests,
 		subjectType,
+		idTokenSignedResponseAlg,
 		referenceId,
 		metadata, // in JSON format
 	} = input;
@@ -1761,7 +2050,10 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		enable_end_session: enableEndSession ?? undefined,
 		require_pkce: requirePKCE ?? undefined,
 		dpop_bound_access_tokens: dpopBoundAccessTokens ?? undefined,
+		require_pushed_authorization_requests:
+			requirePushedAuthorizationRequests ?? undefined,
 		subject_type: subjectType ?? undefined,
+		id_token_signed_response_alg: idTokenSignedResponseAlg ?? undefined,
 		reference_id: referenceId ?? undefined,
 	};
 }
