@@ -97,9 +97,6 @@ describe("createAdapterFactory model identity", () => {
 	});
 });
 
-/**
- * @see https://github.com/better-auth/better-auth/pull/13301
- */
 describe("select with custom field names", () => {
 	const row = { identifier_text: "ada", attempt_count: 2, value: "omitted" };
 	const model = "verification";
