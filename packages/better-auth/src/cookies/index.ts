@@ -16,7 +16,10 @@ import { createHMAC } from "@better-auth/utils/hmac";
 import type { CookieOptions } from "better-call";
 import type { JSONWebKeySet, JWTPayload } from "jose";
 import { isSessionOutsideStore } from "../api/state/session-source";
-import { shouldBindAccountCookieToSessionUser } from "../context/store-capabilities";
+import {
+	hasServerSessionStore,
+	shouldBindAccountCookieToSessionUser,
+} from "../context/store-capabilities";
 import {
 	signJWT as signSecretJWT,
 	symmetricDecodeJWT,
@@ -30,8 +33,10 @@ import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
 import { isDynamicBaseURLConfig } from "../utils/url";
 import { parseCompactCookieCache, parseCookieCachePayload } from "./cache";
+import type { CookieAttributes } from "./cookie-utils";
 import {
 	parseCookies,
+	parseSetCookieHeader,
 	SECURE_COOKIE_PREFIX,
 	splitSetCookieHeader,
 } from "./cookie-utils";
@@ -281,6 +286,72 @@ export async function setCookieCache(
 	}
 }
 
+/**
+ * Rebuilds the signed session cookie cache from the current session row.
+ *
+ * Use this after updating a session row outside the standard session
+ * endpoints, for example from a plugin that changes a session field. When a
+ * server-side session store is configured, the row is read again so the cache
+ * reflects the latest stored values. If the row no longer exists, the cache is
+ * invalidated instead. Does nothing when cookie caching is disabled or there is
+ * no active session in the request context.
+ */
+export async function refreshSessionCookieCache(ctx: GenericEndpointContext) {
+	if (!ctx.context.options.session?.cookieCache?.enabled) {
+		return;
+	}
+	const currentSession = ctx.context.session;
+	if (!currentSession?.session.token) {
+		return;
+	}
+
+	let session = currentSession;
+	if (hasServerSessionStore(ctx.context.options)) {
+		const storedSession = await ctx.context.internalAdapter.findSession(
+			currentSession.session.token,
+		);
+		if (!storedSession) {
+			invalidateSessionCookieCache(ctx);
+			return;
+		}
+		session = storedSession;
+	}
+
+	const dontRememberMeCookieName =
+		ctx.context.authCookies.dontRememberToken.name;
+	const pendingDontRememberMe = getPendingSetCookie(
+		ctx,
+		dontRememberMeCookieName,
+	);
+	const dontRememberMe = pendingDontRememberMe
+		? pendingDontRememberMe.value !== "" &&
+			pendingDontRememberMe["max-age"] !== 0
+		: !!(await ctx.getSignedCookie(
+				dontRememberMeCookieName,
+				ctx.context.secret,
+			));
+
+	// Replace any cache cookie written earlier in this response so an older
+	// single cookie cannot shadow the refreshed cache on the next request.
+	removeSetCookieEntries(ctx, ctx.context.authCookies.sessionData.name);
+	await setCookieCache(ctx, session, dontRememberMe);
+}
+
+/**
+ * Expires the signed session cookie cache so the next session read uses the
+ * session store.
+ *
+ * Use this after changing or revoking a session row when the next read should
+ * not use cached values. This only expires the cache cookie; it does not sign
+ * out the browser or change the primary session token.
+ */
+export function invalidateSessionCookieCache(ctx: GenericEndpointContext) {
+	if (!ctx.context.options.session?.cookieCache?.enabled) {
+		return;
+	}
+	expireSessionDataCookie(ctx);
+}
+
 async function verifyCompactCookieCache(value: string, secret: string) {
 	const text = binary.decode(base64Url.decode(value));
 	const parsed = parseCompactCookieCache(safeJSONParse(text));
@@ -486,6 +557,35 @@ function removeSetCookieEntries(
 }
 
 /**
+ * Returns the latest pending `Set-Cookie` for `cookieName` on the current
+ * response, if any.
+ */
+function getPendingSetCookie(
+	ctx: GenericEndpointContext,
+	cookieName: string,
+): CookieAttributes | undefined {
+	const scoped = ctx as CookieScrubView;
+	const targets = new Set<Headers>();
+	if (scoped.responseHeaders) targets.add(scoped.responseHeaders);
+	if (scoped.context?.responseHeaders)
+		targets.add(scoped.context.responseHeaders);
+
+	let pending: CookieAttributes | undefined;
+	const prefix = `${cookieName}=`;
+	for (const headers of targets) {
+		const existing =
+			typeof headers.getSetCookie === "function"
+				? headers.getSetCookie()
+				: splitSetCookieHeader(headers.get("set-cookie") || "");
+		for (const entry of existing) {
+			if (!entry.startsWith(prefix)) continue;
+			pending = parseSetCookieHeader(entry).get(cookieName) ?? pending;
+		}
+	}
+	return pending;
+}
+
+/**
  * Whether the response already has a pending `Set-Cookie` for `cookieName`
  * or a chunked variant.
  */
@@ -532,12 +632,25 @@ export function expireCookie(
 	});
 }
 
+function expireSessionDataCookie(ctx: GenericEndpointContext) {
+	expireCookie(ctx, ctx.context.authCookies.sessionData);
+
+	// Clean up all session data chunks.
+	const sessionStore = createSessionStore(
+		ctx.context.authCookies.sessionData.name,
+		ctx.context.authCookies.sessionData.attributes,
+		ctx,
+	);
+	const cleanCookies = sessionStore.clean();
+	sessionStore.setCookies(cleanCookies);
+}
+
 export function deleteSessionCookie(
 	ctx: GenericEndpointContext,
 	skipDontRememberMe?: boolean | undefined,
 ) {
 	expireCookie(ctx, ctx.context.authCookies.sessionToken);
-	expireCookie(ctx, ctx.context.authCookies.sessionData);
+	expireSessionDataCookie(ctx);
 
 	if (ctx.context.options.account?.storeAccountCookie) {
 		expireCookie(ctx, ctx.context.authCookies.accountData);
@@ -555,15 +668,6 @@ export function deleteSessionCookie(
 	if (ctx.context.oauthConfig.storeStateStrategy === "cookie") {
 		expireCookie(ctx, ctx.context.createAuthCookie("oauth_state"));
 	}
-
-	// Use createSessionStore to clean up all session data chunks
-	const sessionStore = createSessionStore(
-		ctx.context.authCookies.sessionData.name,
-		ctx.context.authCookies.sessionData.attributes,
-		ctx,
-	);
-	const cleanCookies = sessionStore.clean();
-	sessionStore.setCookies(cleanCookies);
 
 	if (!skipDontRememberMe) {
 		expireCookie(ctx, ctx.context.authCookies.dontRememberToken);
