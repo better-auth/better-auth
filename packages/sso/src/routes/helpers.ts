@@ -1,5 +1,11 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
-import { APIError } from "better-auth/api";
+import {
+	APIError,
+	createAuthMiddleware,
+	getAuthoritativeSessionFromCtx,
+	isSessionOutsideStore,
+} from "better-auth/api";
 import { DEFAULT_CLOCK_SKEW_MS } from "../constants";
 import { resolveSigningCerts } from "../saml";
 import { parseSAMLServiceProviderMetadata } from "../saml/response-binding";
@@ -298,3 +304,50 @@ export function createSAMLPostForm(
 	const html = `<!DOCTYPE html><html><body onload="document.forms[0].submit();"><form method="POST" action="${safeAction}"><input type="hidden" name="${safeSamlParam}" value="${safeSamlValue}" />${safeRelayState ? `<input type="hidden" name="RelayState" value="${safeRelayState}" />` : ""}<noscript><input type="submit" value="Continue" /></noscript></form></body></html>`;
 	return new Response(html, { headers: { "Content-Type": "text/html" } });
 }
+
+const authoritativeSSOSessions = new WeakSet<object>();
+
+/**
+ * Resolves the authoritative session for SSO management and session-gated
+ * routes.
+ *
+ * Sessions explicitly marked outside the session store (such as API-key
+ * sessions created by `apiKey({ enableSessionForAPIKeys: true })`) were
+ * already verified on this request and have no session-store row to re-read.
+ * All other sessions are re-read from the authoritative session source so
+ * revoked cookie-cached sessions are rejected immediately.
+ */
+export async function getAuthoritativeSSOSession(ctx: GenericEndpointContext) {
+	const requestSession = ctx.context.session;
+	if (requestSession) {
+		if (authoritativeSSOSessions.has(requestSession)) {
+			return requestSession;
+		}
+		if (
+			requestSession.session?.token &&
+			(await isSessionOutsideStore(requestSession.session.token))
+		) {
+			return requestSession;
+		}
+	}
+	const session = await getAuthoritativeSessionFromCtx(ctx);
+	if (session) {
+		authoritativeSSOSessions.add(session);
+	}
+	return session;
+}
+
+export const authoritativeSSOSessionMiddleware = createAuthMiddleware(
+	async (ctx) => {
+		const session = await getAuthoritativeSSOSession(ctx);
+		if (!session?.session) {
+			throw APIError.from("UNAUTHORIZED", {
+				message: "Unauthorized",
+				code: "UNAUTHORIZED",
+			});
+		}
+		return {
+			session,
+		};
+	},
+);

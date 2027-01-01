@@ -1,4 +1,8 @@
-import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
+import {
+	createAuthMiddleware,
+	getSessionFromCtx,
+	markSessionOutsideStore,
+} from "better-auth/api";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { sso } from ".";
@@ -275,5 +279,79 @@ describe("SSO authoritative session reads", () => {
 		expect(revokedAcsRes.headers.get("location")).toContain(
 			"error=invalid_request",
 		);
+	});
+
+	it("preserves explicitly marked outside-store request sessions on SSO management routes", async () => {
+		const syntheticToken = "synthetic-sso-api-key-token";
+		let syntheticUserId = "";
+		const instance = await getTestInstance({
+			baseURL: "http://localhost:3000",
+			trustedOrigins: ["http://localhost:3000"],
+			session: {
+				cookieCache: {
+					enabled: true,
+					maxAge: 300,
+				},
+			},
+			hooks: {
+				before: createAuthMiddleware(async (ctx) => {
+					if (ctx.headers?.get("x-api-key") === "valid-sso-key") {
+						const now = new Date();
+						await markSessionOutsideStore(syntheticToken);
+						ctx.context.session = {
+							session: {
+								id: "synthetic-session-id",
+								token: syntheticToken,
+								userId: syntheticUserId,
+								expiresAt: new Date(now.getTime() + 60_000),
+								createdAt: now,
+								updatedAt: now,
+							},
+							user: {
+								id: syntheticUserId,
+								email: "synthetic@example.com",
+								name: "Synthetic User",
+								emailVerified: true,
+								createdAt: now,
+								updatedAt: now,
+							},
+						};
+					}
+				}),
+			},
+			plugins: [
+				sso({
+					domainVerification: {
+						enabled: true,
+					},
+				}),
+			],
+		});
+
+		const { user } = await instance.signInWithTestUser();
+		syntheticUserId = user.id;
+
+		const keyHeaders = new Headers({ "x-api-key": "valid-sso-key" });
+		const registered = await instance.auth.api.registerSSOProvider({
+			body: testSAMLProvider,
+			headers: keyHeaders,
+		});
+		expect(registered.providerId).toBe(testSAMLProvider.providerId);
+
+		const listed = await instance.auth.api.listSSOProviders({
+			headers: keyHeaders,
+		});
+		expect(listed.providers).toHaveLength(1);
+
+		const verification = await instance.auth.api.requestDomainVerification({
+			body: { providerId: testSAMLProvider.providerId },
+			headers: keyHeaders,
+		});
+		expect(verification.domainVerificationToken).toBeDefined();
+
+		await instance.auth.api.deleteSSOProvider({
+			body: { providerId: testSAMLProvider.providerId },
+			headers: keyHeaders,
+		});
 	});
 });

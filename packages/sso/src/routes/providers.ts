@@ -5,11 +5,7 @@ import {
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import type { AuthContext } from "better-auth";
-import {
-	APIError,
-	createAuthEndpoint,
-	sensitiveSessionMiddleware,
-} from "better-auth/api";
+import { APIError, createAuthEndpoint } from "better-auth/api";
 import * as z from "zod";
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "../constants";
 import {
@@ -46,6 +42,7 @@ import {
 	assertSAMLIdentityProviderAuthority,
 	assertSAMLMetadataSize,
 	assertSAMLServiceProviderMetadataPolicy,
+	authoritativeSSOSessionMiddleware,
 	createIdP,
 } from "./helpers";
 import {
@@ -554,7 +551,7 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		"/sso/providers",
 		{
 			method: "GET",
-			use: [sensitiveSessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 			metadata: {
 				openapi: {
 					operationId: "listSSOProviders",
@@ -680,7 +677,7 @@ export const getSSOProvider = (options?: SSOOptions) => {
 		"/sso/get-provider",
 		{
 			method: "GET",
-			use: [sensitiveSessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 			query: getSSOProviderQuerySchema,
 			metadata: {
 				openapi: {
@@ -824,7 +821,7 @@ export const updateSSOProvider = (options: SSOOptions) => {
 		"/sso/update-provider",
 		{
 			method: "POST",
-			use: [sensitiveSessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 			body: updateBodySchema,
 			metadata: {
 				openapi: {
@@ -1084,7 +1081,7 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 		"/sso/delete-provider",
 		{
 			method: "POST",
-			use: [sensitiveSessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 			body: z.object({
 				providerId: z.string(),
 			}),
