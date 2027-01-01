@@ -618,7 +618,8 @@ describe("session", async () => {
 				headers,
 			},
 		});
-		expect(response.data);
+		expect(response.error).toBeNull();
+		expect(response.data).toBeNull();
 	});
 
 	it("should list sessions", async () => {
