@@ -108,6 +108,7 @@ export function jsonStringFilters(
 	}
 
 	if (storage !== "native") {
+		/** @see https://dev.mysql.com/doc/refman/8.4/en/json.html */
 		it.each([
 			...(storage === "serialized"
 				? [{ value: null, match: "f", other: "g" }]
@@ -129,6 +130,7 @@ export function jsonStringFilters(
 		);
 	}
 
+	/** @see https://orm.drizzle.team/docs/operators#notinarray */
 	it("keeps the adapter's scalar not_in behavior", async () => {
 		const result = ids([
 			{

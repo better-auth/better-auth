@@ -92,6 +92,7 @@ describe("drizzle relations-v2 adapter: case-insensitive where on the joins path
 		sqliteDb.close();
 	});
 
+	/** @see https://orm.drizzle.team/docs/joins#aliases--selfjoins */
 	it("matches a JSON string on the aliased table and keeps joined sessions", async () => {
 		sqliteDb.exec(`UPDATE user SET metadata = '"Ada"' WHERE id = 'u1'`);
 		const result = await adapter.findMany<{

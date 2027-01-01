@@ -601,7 +601,7 @@ mapKeysTransformOutput: {
 
 ### `customTransformInput`
 
-If you need to transform the input data before it is saved to the database, you can use this option to transform the data.
+Use `customTransformInput` to transform a field value before the adapter writes it or uses it in a filter.
 
 <Callout type="warn">
   If you're using `supportsJSON`, `supportsDates`, or `supportsBooleans`, then
@@ -611,15 +611,16 @@ If you need to transform the input data before it is saved to the database, you 
 
 The `customTransformInput` function receives the following arguments:
 
-* `data`: The data to transform.
+* `data`: The value after the factory applies its built-in transformations.
+* `where`: The original filter before serialization, including its operator, mode and value. This argument is absent for write data.
 * `field`: The field that is being transformed.
 * `fieldAttributes`: The field attributes of the field that is being transformed.
-* `action`: The action which was called from the adapter (`create` or `update`).
+* `action`: The action that triggered the transform, such as `findMany` or `update`.
 * `model`: The model that is being transformed.
 * `schema`: The schema that is being transformed.
 * `options`: Better Auth options.
 
-The `customTransformInput` function runs at every key in the data object of a given action.
+The factory calls this function separately for each filter and each field being written. For example, when `supportsJSON` is false, `data` may contain a serialized array. Use `where?.value` to access the original array for an `in` filter.
 
 ```ts title="Example"
 customTransformInput: ({ field, data }) => {

@@ -352,6 +352,7 @@ describe("createAdapterFactory atomic primitives", () => {
 	});
 });
 
+/** @see https://www.better-auth.com/docs/guides/create-a-db-adapter#customtransforminput */
 it("passes the original filter to input transforms alongside its serialized JSON value", async () => {
 	const input = vi.fn(({ data }: { data: unknown }) => data);
 	const adapter = createAdapterFactory({
