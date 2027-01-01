@@ -299,6 +299,34 @@ If the new password is rejected, the user can try again with the same OTP. If th
 
 With a custom [`verifyOTP`](#verifyotp), your provider usually spends the code when it checks it. If the reset fails after that for any reason, the user needs a new code.
 
+## Sending OTP with Faraz SMS
+
+[Faraz SMS](https://farazsms.com) is a leading SMS and OTP API in Iran and the Middle East. Faraz SMS holds operator authorization to send OTP and login-code SMS without the «لغو۱۱» opt-out suffix, which keeps SMS autofill (WebOTP, iOS, and Android) working.
+
+The `farazSMS` helper sends verification codes and password reset codes to Iranian mobile numbers:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { farazSMS, phoneNumber } from "better-auth/plugins";
+
+const sendFarazSMS = farazSMS({
+    apiKey: process.env.FARAZSMS_API_KEY!,
+    lineNumber: "3000505",
+    domain: "example.com",
+});
+
+export const auth = betterAuth({
+    plugins: [
+        phoneNumber({
+            sendOTP: sendFarazSMS,
+            sendPasswordResetOTP: sendFarazSMS,
+        }),
+    ],
+});
+```
+
+Set `patternCode` to use an approved Faraz SMS pattern with a `code` attribute instead of the default text message. The optional `domain` adds a domain-bound last line for WebOTP and only applies to the default text message. See the [Faraz SMS API documentation](https://docs.farazsms.com).
+
 ## Options
 
 ### `otpLength`

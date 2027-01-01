@@ -154,3 +154,6 @@ export const phoneNumber = (options?: PhoneNumberOptions | undefined) => {
 		$ERROR_CODES: PHONE_NUMBER_ERROR_CODES,
 	} satisfies BetterAuthPlugin;
 };
+
+export { farazSMS } from "./farazsms";
+export type { FarazSMSOptions } from "./farazsms";
