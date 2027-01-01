@@ -572,9 +572,87 @@ describe("validateSAMLXmlSignatureAlgorithms", () => {
 		);
 	});
 
+	it("validates a deprecated Response SignatureMethod even when Assertion is valid", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA1,
+				[alg.DigestAlgorithm.SHA256],
+				true,
+			),
+			assertionSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA256,
+				[alg.DigestAlgorithm.SHA256],
+				false,
+			),
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+		).toThrow(/deprecated signature algorithm/i);
+	});
+
+	it("validates a deprecated Response DigestMethod even when Assertion is valid", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA256,
+				[alg.DigestAlgorithm.SHA1],
+				true,
+			),
+			assertionSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA256,
+				[alg.DigestAlgorithm.SHA256],
+				false,
+			),
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+		).toThrow(/deprecated digest algorithm/i);
+	});
+
 	it("rejects malformed XML with SAML_INVALID_XML", () => {
 		expect(() =>
 			alg.validateSAMLXmlSignatureAlgorithms("<not-valid-xml"),
 		).toThrow(/Failed to parse SAML response XML/i);
+	});
+});
+
+describe("validateSAMLEncryptionAlgorithms", () => {
+	it("decodes XML character references in EncryptionMethod/@Algorithm", () => {
+		const xmlWithEscapedKeyAlg = `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+			<saml:EncryptedAssertion>
+				<xenc:EncryptedData>
+					<xenc:EncryptionMethod Algorithm="${alg.DataEncryptionAlgorithm.AES_256_GCM}"/>
+					<xenc:KeyInfo>
+						<xenc:EncryptedKey>
+							<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-&#x31;_5"/>
+						</xenc:EncryptedKey>
+					</xenc:KeyInfo>
+				</xenc:EncryptedData>
+			</saml:EncryptedAssertion>
+		</samlp:Response>`;
+
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms(xmlWithEscapedKeyAlg, {
+				onDeprecated: "reject",
+			}),
+		).toThrow(/deprecated key encryption algorithm/i);
+
+		const xmlWithEscapedDataAlg = `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+			<saml:EncryptedAssertion>
+				<xenc:EncryptedData>
+					<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-&#99;bc"/>
+					<xenc:KeyInfo>
+						<xenc:EncryptedKey>
+							<xenc:EncryptionMethod Algorithm="${alg.KeyEncryptionAlgorithm.RSA_OAEP}"/>
+						</xenc:EncryptedKey>
+					</xenc:KeyInfo>
+				</xenc:EncryptedData>
+			</saml:EncryptedAssertion>
+		</samlp:Response>`;
+
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms(xmlWithEscapedDataAlg, {
+				onDeprecated: "reject",
+			}),
+		).toThrow(/deprecated data encryption algorithm/i);
 	});
 });

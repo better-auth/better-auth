@@ -2,7 +2,6 @@ import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { Element as XMLElement } from "@xmldom/xmldom";
 import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
-import { findNode, xmlParser } from "./parser";
 
 export const SignatureAlgorithm = {
 	RSA_SHA1: "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
@@ -109,36 +108,68 @@ export interface AlgorithmValidationOptions {
 	allowedDataEncryptionAlgorithms?: string[];
 }
 
+function parseXmlDocument(xml: string) {
+	return new DOMParser({
+		onError: (level, message) => {
+			if (level !== "warning") {
+				throw new Error(message);
+			}
+		},
+	}).parseFromString(xml, "text/xml");
+}
+
+function findFirstElementByLocalName(
+	root: XMLElement | null,
+	localName: string,
+): XMLElement | null {
+	if (!root) {
+		return null;
+	}
+	if (root.localName === localName) {
+		return root;
+	}
+	for (const node of Array.from(root.childNodes)) {
+		if (node.nodeType === 1) {
+			const match = findFirstElementByLocalName(node as XMLElement, localName);
+			if (match) {
+				return match;
+			}
+		}
+	}
+	return null;
+}
+
+function getDirectChildAlgorithm(
+	parent: XMLElement | null,
+	childLocalName: string,
+): string | null {
+	if (!parent) {
+		return null;
+	}
+	for (const child of directChildElements(parent, childLocalName)) {
+		const algorithm = child.getAttribute("Algorithm")?.trim();
+		if (algorithm) {
+			return algorithm;
+		}
+	}
+	return null;
+}
+
 function extractEncryptionAlgorithms(xml: string): {
 	keyEncryption: string | null;
 	dataEncryption: string | null;
 } {
 	try {
-		const parsed = xmlParser.parse(xml);
-
-		const encryptedKey = findNode(parsed, "EncryptedKey") as Record<
-			string,
-			unknown
-		> | null;
-		const keyEncMethod = encryptedKey?.EncryptionMethod as Record<
-			string,
-			unknown
-		> | null;
-		const keyAlg = keyEncMethod?.["@_Algorithm"] as string | undefined;
-
-		const encryptedData = findNode(parsed, "EncryptedData") as Record<
-			string,
-			unknown
-		> | null;
-		const dataEncMethod = encryptedData?.EncryptionMethod as Record<
-			string,
-			unknown
-		> | null;
-		const dataAlg = dataEncMethod?.["@_Algorithm"] as string | undefined;
+		const root = parseXmlDocument(xml).documentElement;
+		const encryptedKey = findFirstElementByLocalName(root, "EncryptedKey");
+		const encryptedData = findFirstElementByLocalName(root, "EncryptedData");
 
 		return {
-			keyEncryption: keyAlg || null,
-			dataEncryption: dataAlg || null,
+			keyEncryption: getDirectChildAlgorithm(encryptedKey, "EncryptionMethod"),
+			dataEncryption: getDirectChildAlgorithm(
+				encryptedData,
+				"EncryptionMethod",
+			),
 		};
 	} catch {
 		return {
@@ -150,8 +181,8 @@ function extractEncryptionAlgorithms(xml: string): {
 
 function hasEncryptedAssertion(xml: string): boolean {
 	try {
-		const parsed = xmlParser.parse(xml);
-		return findNode(parsed, "EncryptedAssertion") !== null;
+		const root = parseXmlDocument(xml).documentElement;
+		return findFirstElementByLocalName(root, "EncryptedAssertion") !== null;
 	} catch {
 		return false;
 	}
