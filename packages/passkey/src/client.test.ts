@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
-import { getPasskeyActions } from "./client";
+import { createAuthClient } from "better-auth/client";
+import { adminClient, multiSessionClient } from "better-auth/client/plugins";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getPasskeyActions, passkeyClient } from "./client";
 
 const mocks = vi.hoisted(() => ({
 	startRegistration: vi.fn(),
@@ -301,5 +303,59 @@ describe("passkey client", () => {
 
 		expect(listPasskeys.set).toHaveBeenCalled();
 		expect(store.notify).not.toHaveBeenCalledWith("$sessionSignal");
+	});
+});
+
+describe("passkey list after an account switch", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13761
+	 */
+	it.each([
+		"/multi-session/set-active",
+		"/admin/impersonate-user",
+		"/admin/stop-impersonating",
+	])("refetches the list after %s", async (switchPath) => {
+		vi.stubGlobal("window", globalThis);
+		let activeUser = "personal";
+		const client = createAuthClient({
+			baseURL: "http://localhost:3000",
+			plugins: [passkeyClient(), multiSessionClient(), adminClient()],
+			fetchOptions: {
+				customFetchImpl: async (input) => {
+					const { pathname } = new URL(input.toString());
+					if (pathname.endsWith(switchPath)) {
+						activeUser = "business";
+						return Response.json({});
+					}
+					if (pathname.endsWith("/passkey/list-user-passkeys")) {
+						return Response.json([{ id: `${activeUser}-passkey` }]);
+					}
+					return Response.json(null);
+				},
+			},
+		});
+		const unsubscribe = client.useListPasskeys.subscribe(() => {});
+		const listedIds = () =>
+			client.useListPasskeys.get().data?.map((passkey) => passkey.id);
+
+		try {
+			await vi.waitFor(() => expect(listedIds()).toEqual(["personal-passkey"]));
+
+			if (switchPath === "/multi-session/set-active") {
+				await client.multiSession.setActive({ sessionToken: "business-token" });
+			} else if (switchPath === "/admin/impersonate-user") {
+				await client.admin.impersonateUser({ userId: "business" });
+			} else {
+				await client.admin.stopImpersonating();
+			}
+
+			await vi.waitFor(() => expect(listedIds()).toEqual(["business-passkey"]));
+		} finally {
+			unsubscribe();
+		}
 	});
 });
