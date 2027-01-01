@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { isUniqueViolation } from "@better-auth/core/db/internal";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { APIError } from "better-auth/api";
+import { getAuthoritativeOAuthSession } from "../middleware";
 import { assertIdentifierValid, invalidateResourceCache } from "../resources";
 import type {
 	OAuthOptions,
@@ -79,7 +80,7 @@ export async function createResourceEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "create");
 
 	const input = ctx.body as OAuthResourceInput;
@@ -124,7 +125,7 @@ export async function listResourcesEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "list");
 	// TODO(#11725): include configured resources that have no row yet.
 	const rows = await ctx.context.adapter.findMany<OAuthResource>({
@@ -138,7 +139,7 @@ export async function getResourceByIdentifierEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const identifier = decodePathParam(ctx.params.identifier);
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "read", identifier);
 	const row = await ctx.context.adapter.findOne<OAuthResource>({
 		model: resourceModel(opts),
@@ -161,7 +162,7 @@ export async function updateResourceEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const identifier = decodePathParam(ctx.params.identifier);
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "update", identifier);
 
 	const existing = await ctx.context.adapter.findOne<OAuthResource>({
@@ -225,7 +226,7 @@ export async function deleteResourceEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const identifier = decodePathParam(ctx.params.identifier);
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "delete", identifier);
 
 	// Verify the row exists so we can return a clean 404 (vs. an opaque
@@ -265,7 +266,7 @@ export async function linkClientResourceEndpoint(
 	},
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	const resourceId = decodePathParam(ctx.params.identifier);
 	const clientId = decodePathParam(ctx.params.client_id);
 	await assertResourcePrivileges(ctx, session, opts, "link", resourceId);
@@ -324,7 +325,7 @@ export async function unlinkClientResourceEndpoint(
 	},
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	const resourceId = decodePathParam(ctx.params.identifier);
 	const clientId = decodePathParam(ctx.params.client_id);
 	await assertResourcePrivileges(ctx, session, opts, "unlink", resourceId);

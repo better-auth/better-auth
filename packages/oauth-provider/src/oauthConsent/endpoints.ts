@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { APIError } from "better-auth/api";
+import { getAuthoritativeOAuthSession } from "../middleware";
 import type { OAuthConsent, OAuthOptions, Scope } from "../types";
 import { getClient } from "../utils";
 
@@ -23,7 +24,7 @@ export async function getConsentEndpoint(
 	ctx: GenericEndpointContext & { query: { id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
 	const { id } = ctx.query;
@@ -51,7 +52,7 @@ export async function getConsentsEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
 	return await ctx.context.adapter.findMany<OAuthConsent<Scope[]>>({
@@ -69,7 +70,7 @@ export async function deleteConsentEndpoint(
 	ctx: GenericEndpointContext & { body: { id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
 	const { id } = ctx.body;
@@ -104,7 +105,7 @@ export async function updateConsentEndpoint(
 	ctx: GenericEndpointContext & { body: { id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
 	const { id } = ctx.body;

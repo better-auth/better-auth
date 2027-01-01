@@ -9,12 +9,7 @@ import {
 	INSECURE_REDIRECT_URI_MESSAGE,
 	isNativePrivateUseRedirectUri,
 } from "@better-auth/core/utils/redirect-uri";
-import {
-	APIError,
-	getSessionFromCtx,
-	isAPIError,
-	NO_STORE_HEADERS,
-} from "better-auth/api";
+import { APIError, isAPIError, NO_STORE_HEADERS } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import { toExpJWT } from "better-auth/plugins";
 import { assertValidClientJwks } from "./client-jwks";
@@ -25,6 +20,7 @@ import {
 	getSupportedGrantTypes,
 	isExtensionTokenEndpointAuthMethod,
 } from "./extensions";
+import { getAuthoritativeOAuthSession } from "./middleware";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
@@ -368,7 +364,7 @@ export async function registerEndpoint(
 	// Authorization header (a valid bearer becomes the session); only when no
 	// session is resolved do we treat an Authorization: Bearer value as an
 	// RFC 7591 initial access token.
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	const tokenAuthorization = session
 		? undefined
 		: await authorizeInitialAccessToken(
@@ -1350,7 +1346,7 @@ export async function createOAuthClientEndpoint(
 ): Promise<
 	OAuthClientAdministrativeResponse | OAuthClientRegistrationResponse
 > {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertClientPrivileges(ctx, session, opts, "create");
 	if (!session) throw new APIError("UNAUTHORIZED");
 	const referenceId = opts.clientReference

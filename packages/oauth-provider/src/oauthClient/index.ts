@@ -1,6 +1,9 @@
-import { createAuthEndpoint, sessionMiddleware } from "better-auth/api";
+import { createAuthEndpoint } from "better-auth/api";
 import * as z from "zod";
-import { publicSessionMiddleware } from "../middleware";
+import {
+	authoritativeOAuthSessionMiddleware,
+	publicSessionMiddleware,
+} from "../middleware";
 import { createOAuthEndpoint } from "../oauth-endpoint";
 import { createOAuthClientEndpoint } from "../register";
 import type { OAuthOptions, Scope } from "../types";
@@ -236,7 +239,7 @@ export const createOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/create-client",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			body: z.object({
 				redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 				scope: z.string().optional(),
@@ -421,7 +424,7 @@ export const getOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/get-client",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			query: z.object({
 				client_id: z.string(),
 			}),
@@ -441,7 +444,7 @@ export const getOAuthClientPublic = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/public-client",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			query: z.object({
 				client_id: z.string(),
 			}),
@@ -484,7 +487,7 @@ export const getOAuthClients = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/get-clients",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			metadata: {
 				openapi: {
 					description:
@@ -559,7 +562,7 @@ export const updateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/update-client",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			body: z.object({
 				client_id: z.string(),
 				update: z.object({
@@ -603,7 +606,7 @@ export const rotateClientSecret = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/client/rotate-secret",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			body: z.object({
 				client_id: z.string(),
 			}),
@@ -656,7 +659,7 @@ export const deleteOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/delete-client",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			body: z.object({
 				client_id: z.string(),
 			}),
