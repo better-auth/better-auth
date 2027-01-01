@@ -166,6 +166,9 @@ export interface OpenAPIOptions {
 	/**
 	 * OpenAPI documents of your own endpoints to include alongside the Better Auth
 	 * ones. Pass a document, a function that returns one, or an array of either.
+	 *
+	 * Better Auth paths then include the base path, such as
+	 * `/api/auth/sign-in/email`, to tell them apart from your own.
 	 */
 	documents?: OpenAPIDocumentSource | OpenAPIDocumentSource[] | undefined;
 }

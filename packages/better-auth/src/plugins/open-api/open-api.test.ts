@@ -1316,7 +1316,7 @@ describe("open-api options", async () => {
 
 	it("should include the endpoints of a document", async () => {
 		const { paths, tags } = await getSchema({ documents: document });
-		expect(paths["/sign-in/email"]).toBeDefined();
+		expect(paths["/api/auth/sign-in/email"]).toBeDefined();
 		expect(paths["/api/orders/{id}"]).toMatchObject({
 			servers: [{ url: baseURL }],
 			get: {
@@ -1367,16 +1367,52 @@ describe("open-api options", async () => {
 		});
 	});
 
-	it("should keep the Better Auth endpoint when a document defines the same path", async () => {
+	it("should keep the Better Auth endpoint when a document defines the same URL", async () => {
 		const { paths } = await getSchema({
 			documents: {
 				...document,
-				paths: { "/sign-in/email": { post: { operationId: "custom" } } },
+				paths: {
+					"/api/auth/sign-in/email": { post: { operationId: "custom" } },
+				},
 			},
 		});
-		expect(paths["/sign-in/email"]?.post).toMatchObject({
+		expect(paths["/api/auth/sign-in/email"]?.post).toMatchObject({
 			operationId: "signInEmail",
 		});
+	});
+
+	it("should include a document path that only matches a Better Auth path without its base path", async () => {
+		const { paths, servers } = await getSchema({
+			documents: {
+				...document,
+				paths: { "/ok": { get: { operationId: "health" } } },
+			},
+		});
+		expect(servers).toEqual([{ url: baseURL }]);
+		expect(paths["/ok"]).toMatchObject({
+			servers: [{ url: baseURL }],
+			get: { operationId: "health", tags: ["Store API"] },
+		});
+		expect(paths["/api/auth/ok"]?.get).toMatchObject({ tags: ["Default"] });
+		expect(paths["/api/auth/ok"]).not.toHaveProperty("servers");
+	});
+
+	it("should use the configured base path for Better Auth paths", async () => {
+		const { auth } = await getTestInstance({
+			basePath: "/custom/auth",
+			plugins: [openAPI({ documents: document })],
+		});
+		const schema = await auth.api.generateOpenAPISchema();
+		expect(schema.servers).toEqual([{ url: baseURL }]);
+		expect(schema.paths).toHaveProperty(["/custom/auth/sign-in/email"]);
+		expect(schema.paths).not.toHaveProperty(["/sign-in/email"]);
+	});
+
+	it("should keep Better Auth paths relative to the base URL without documents", async () => {
+		const { paths, servers } = await getSchema({});
+		expect(servers).toEqual([{ url: `${baseURL}/api/auth` }]);
+		expect(paths["/sign-in/email"]).toBeDefined();
+		expect(paths["/api/auth/sign-in/email"]).toBeUndefined();
 	});
 
 	it("should give every renamed component its own name", async () => {

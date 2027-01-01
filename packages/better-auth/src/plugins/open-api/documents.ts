@@ -31,6 +31,7 @@ export type OpenAPIDocumentSource = AwaitableFunction<OpenAPIDocument>;
 type JSONObject = Record<string, unknown>;
 
 type MergeTarget = {
+	servers: { url: string }[];
 	paths: object;
 	webhooks?: object;
 	components: object;
@@ -296,6 +297,27 @@ function getComponentPathItems(components: Record<string, JSONObject>) {
 }
 
 /**
+ * Better Auth paths are relative to the base URL, while document paths are
+ * usually relative to the origin. Moving the base path from the server to the
+ * paths keeps different URLs, such as `/api/auth/ok` and `/ok`, apart.
+ */
+function useFullPaths(ctx: AuthContext, target: MergeTarget) {
+	const origin = getOrigin(ctx.baseURL);
+	const basePath = origin
+		? new URL(ctx.baseURL).pathname
+		: (ctx.options.basePath ?? "/api/auth");
+	const trimmedPath = basePath.replace(/^\/+|\/+$/g, "");
+	const prefix = trimmedPath ? `/${trimmedPath}` : "";
+	target.servers = [{ url: origin ?? "/" }];
+	target.paths = Object.fromEntries(
+		Object.entries(target.paths).map(([path, pathItem]) => [
+			`${prefix}${path}`,
+			pathItem,
+		]),
+	);
+}
+
+/**
  * Merge documents describing endpoints outside of Better Auth into the
  * generated one.
  */
@@ -309,6 +331,7 @@ export async function mergeDocuments(
 	) => string | undefined,
 ) {
 	const targetComponents = target.components as Record<string, JSONObject>;
+	useFullPaths(ctx, target);
 
 	for (const source of [sources].flat()) {
 		const document = toObject(
@@ -358,11 +381,11 @@ export async function mergeDocuments(
 			});
 		}
 
-		// The top-level server and security of the generated document only apply to
-		// Better Auth endpoints, so they need to be overridden for each document.
+		// The top-level server and security describe Better Auth endpoints, so they
+		// need to be set for the endpoints of each document.
 		const servers = toArray(document.servers).length
 			? document.servers
-			: [{ url: getOrigin(ctx.baseURL) ?? "/" }];
+			: target.servers;
 		const security = renameSecuritySchemes(toArray(document.security), renames);
 		const assignedIds = new Set<string>();
 		const setOperationDefaults = (pathItem: JSONObject) =>

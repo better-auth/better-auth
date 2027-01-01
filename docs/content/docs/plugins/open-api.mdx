@@ -108,9 +108,10 @@ openAPI({
 ```
 
 * Paths are relative to the `servers` of their document. Without `servers`, they are relative to the origin of your auth server, so use full paths such as `/api/orders`.
+* Better Auth paths include the base path when `documents` is set, such as `/api/auth/ok` instead of `/ok`, so they don't conflict with your own. If you generate a client from the schema, its paths change accordingly.
 * Endpoints without `tags` are grouped under the title of their document.
 * Components with a name that is already used, such as `User`, are renamed along with their references.
-* Paths that are already defined by Better Auth or an earlier document are skipped with a warning.
+* Paths that are already defined by Better Auth or an earlier document are skipped with a warning, even if the documents use different `servers`.
 
 <Callout>
   Documents are included in an OpenAPI 3.1 schema without being converted. OpenAPI 3.0 documents work, but keywords that were removed in 3.1, such as `nullable`, may be ignored.
