@@ -68,24 +68,27 @@ export function jsonStringFilters(
 
 	/** @see https://orm.drizzle.team/docs/operators#isnull */
 	if (storage !== "serialized" && kind === "drizzle") {
-		it("matches SQL NULL for native columns regardless of case mode", async () => {
-			const filter = {
-				field: "metadata",
-				value: null,
-				mode: "insensitive",
-			} as const;
-			expect(await ids([filter])).toEqual(["e"]);
-			expect(await ids([{ ...filter, operator: "ne" }])).toEqual([
-				"a",
-				"b",
-				"c",
-				"d",
-				"f",
-				"g",
-				"h",
-				"i",
-			]);
-		});
+		it.each(["sensitive", "insensitive"] as const)(
+			"matches SQL NULL for native columns in %s mode",
+			async (mode) => {
+				const filter = {
+					field: "metadata",
+					value: null,
+					mode,
+				} as const;
+				expect(await ids([filter])).toEqual(["e"]);
+				expect(await ids([{ ...filter, operator: "ne" }])).toEqual([
+					"a",
+					"b",
+					"c",
+					"d",
+					"f",
+					"g",
+					"h",
+					"i",
+				]);
+			},
+		);
 	}
 
 	/** @see https://dev.mysql.com/doc/refman/8.4/en/json.html */
