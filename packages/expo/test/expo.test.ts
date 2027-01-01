@@ -2130,3 +2130,393 @@ describe("expo authorization proxy", async () => {
 		expect(res.headers.get("set-cookie")).toBeNull();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12887
+ */
+describe("expo in-memory cookie jar cache", () => {
+	function createTrackedStorage(initial?: Record<string, string>) {
+		const map = new Map<string, string>(Object.entries(initial ?? {}));
+		const getItem = vi.fn((key: string) => map.get(key) ?? null);
+		const setItem = vi.fn((key: string, value: string) => {
+			map.set(key, value);
+		});
+		const getItemAsync = vi.fn(async (key: string) => map.get(key) ?? null);
+		const setItemAsync = vi.fn(async (key: string, value: string) => {
+			map.set(key, value);
+		});
+		const storage = { getItem, setItem, getItemAsync, setItemAsync };
+		const cookieReads = () =>
+			getItemAsync.mock.calls.filter(([key]) =>
+				key.startsWith("better-auth_cookie"),
+			).length;
+		return {
+			map,
+			storage,
+			getItem,
+			setItem,
+			getItemAsync,
+			setItemAsync,
+			cookieReads,
+		};
+	}
+
+	it("reads SecureStore once across repeated getCookie() calls and native requests", async () => {
+		const initialJar = JSON.stringify({
+			"better-auth.session_token": {
+				value: "persisted-token",
+				expires: new Date(Date.now() + 60_000).toISOString(),
+			},
+		});
+		const tracked = createTrackedStorage({
+			"better-auth_cookie": initialJar,
+		});
+		const receivedCookies: (string | null)[] = [];
+		const { client } = await getTestInstance(
+			{
+				plugins: [expo()],
+				trustedOrigins: ["better-auth://"],
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						receivedCookies.push(ctx.request?.headers.get("cookie") ?? null);
+					}),
+				},
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [expoClient({ storage: tracked.storage })],
+				},
+			},
+		);
+
+		expect(await client.getCookie()).toBe(
+			"better-auth.session_token=persisted-token",
+		);
+		expect(await client.getCookie()).toBe(
+			"better-auth.session_token=persisted-token",
+		);
+		await client.getSession();
+		await client.getSession();
+
+		expect(tracked.cookieReads()).toBe(1);
+		expect(receivedCookies).toEqual([
+			"better-auth.session_token=persisted-token",
+			"better-auth.session_token=persisted-token",
+		]);
+	});
+
+	it("shares the initial load across concurrent callers on the same storage instance", async () => {
+		let resolveRead: ((value: string | null) => void) | null = null;
+		const map = new Map<string, string>([
+			[
+				"better-auth_cookie",
+				JSON.stringify({
+					"better-auth.session_token": {
+						value: "shared-token",
+						expires: null,
+					},
+				}),
+			],
+		]);
+		const getItemAsync = vi.fn(
+			(key: string) =>
+				new Promise<string | null>((resolve) => {
+					if (key === "better-auth_cookie" && !resolveRead) {
+						resolveRead = resolve;
+						return;
+					}
+					resolve(map.get(key) ?? null);
+				}),
+		);
+		const backingStorage = {
+			getItem: (key: string) => map.get(key) ?? null,
+			setItem: (key: string, value: string) => {
+				map.set(key, value);
+			},
+			getItemAsync,
+			setItemAsync: async (key: string, value: string) => {
+				map.set(key, value);
+			},
+		};
+
+		const first = expoClient({
+			scheme: "better-auth",
+			storage: backingStorage,
+		});
+		const second = expoClient({
+			scheme: "better-auth",
+			storage: backingStorage,
+		});
+		const firstActions = first.getActions(undefined, null as never);
+		const secondActions = second.getActions(undefined, null as never);
+
+		const pending = Promise.all([
+			firstActions.getCookie(),
+			firstActions.getCookie(),
+			secondActions.getCookie(),
+		]);
+		await vi.waitFor(() => {
+			expect(resolveRead).not.toBeNull();
+		});
+		resolveRead!(map.get("better-auth_cookie") ?? null);
+
+		const results = await pending;
+		expect(results).toEqual([
+			"better-auth.session_token=shared-token",
+			"better-auth.session_token=shared-token",
+			"better-auth.session_token=shared-token",
+		]);
+		expect(getItemAsync).toHaveBeenCalledTimes(1);
+	});
+
+	it("caches chunked cookie jars in memory after the first load", async () => {
+		const tracked = createTrackedStorage();
+		const largeValue = "a".repeat(4_000);
+		const largeJar = JSON.stringify({
+			"better-auth.session_token": {
+				value: largeValue,
+				expires: null,
+			},
+		});
+		await storageAdapter(tracked.storage).setItemAsync(
+			"better-auth_cookie",
+			largeJar,
+		);
+
+		// Simulate a cold restart with a fresh storage object over the same persisted map.
+		const coldTracked = createTrackedStorage(Object.fromEntries(tracked.map));
+		const plugin = expoClient({
+			scheme: "better-auth",
+			storage: coldTracked.storage,
+		});
+		const actions = plugin.getActions(undefined, null as never);
+
+		expect(await actions.getCookie()).toBe(
+			`better-auth.session_token=${largeValue}`,
+		);
+		const readsAfterFirstLoad = coldTracked.cookieReads();
+		expect(readsAfterFirstLoad).toBeGreaterThan(1);
+
+		expect(await actions.getCookie()).toBe(
+			`better-auth.session_token=${largeValue}`,
+		);
+		expect(await actions.getCookie()).toBe(
+			`better-auth.session_token=${largeValue}`,
+		);
+		expect(coldTracked.cookieReads()).toBe(readsAfterFirstLoad);
+	});
+
+	it("continues filtering expired cookies from the in-memory jar", async () => {
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+		const tracked = createTrackedStorage({
+			"better-auth_cookie": JSON.stringify({
+				"better-auth.short": {
+					value: "expires-soon",
+					expires: new Date("2026-01-01T00:01:00.000Z").toISOString(),
+				},
+				"better-auth.long": {
+					value: "stays-valid",
+					expires: new Date("2026-01-01T01:00:00.000Z").toISOString(),
+				},
+			}),
+		});
+		const plugin = expoClient({
+			scheme: "better-auth",
+			storage: tracked.storage,
+		});
+		const actions = plugin.getActions(undefined, null as never);
+
+		expect(await actions.getCookie()).toBe(
+			"better-auth.short=expires-soon; better-auth.long=stays-valid",
+		);
+		vi.advanceTimersByTime(120_000);
+		expect(await actions.getCookie()).toBe("better-auth.long=stays-valid");
+		expect(tracked.cookieReads()).toBe(1);
+	});
+
+	it("updates the in-memory jar on sign-in, OAuth callback, and sign-out without extra reads", async () => {
+		const tracked = createTrackedStorage();
+		const { client, testUser } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: { clientId: "test", clientSecret: "test" },
+				},
+				plugins: [expo()],
+				trustedOrigins: ["better-auth://"],
+			},
+			{
+				clientOptions: {
+					plugins: [expoClient({ storage: tracked.storage })],
+				},
+			},
+		);
+
+		await client.signIn.email({
+			email: testUser.email,
+			password: testUser.password,
+		});
+		tracked.getItemAsync.mockClear();
+
+		const signedInCookie = await client.getCookie();
+		expect(signedInCookie).toContain("better-auth.session_token=");
+		const { data: sessionData } = await client.getSession();
+		expect(sessionData?.user.email).toBe(testUser.email);
+		expect(tracked.cookieReads()).toBe(0);
+
+		const expoWebBrowser = await import("expo-web-browser");
+		vi.mocked(expoWebBrowser.openAuthSessionAsync).mockResolvedValueOnce({
+			type: "success",
+			url: "better-auth://?cookie=better-auth.oauth_extra=from-oauth",
+		});
+		await client.linkSocial({ provider: "google" });
+		tracked.getItemAsync.mockClear();
+
+		expect(await client.getCookie()).toContain(
+			"better-auth.oauth_extra=from-oauth",
+		);
+		expect(tracked.cookieReads()).toBe(0);
+
+		await client.signOut();
+		tracked.getItemAsync.mockClear();
+
+		expect(await client.getCookie()).toBe("");
+		expect(tracked.map.get("better-auth_cookie")).toBe("{}");
+		expect(tracked.cookieReads()).toBe(0);
+	});
+
+	it("does not let an earlier in-flight load restore an old jar over a write or sign-out", async () => {
+		let resolveInitialRead: ((value: string | null) => void) | null = null;
+		const oldJar = JSON.stringify({
+			"better-auth.session_token": { value: "old-token", expires: null },
+		});
+		const map = new Map<string, string>([["better-auth_cookie", oldJar]]);
+		let readCount = 0;
+		const backingStorage = {
+			getItem: (key: string) => map.get(key) ?? null,
+			setItem: (key: string, value: string) => {
+				map.set(key, value);
+			},
+			getItemAsync: vi.fn((key: string) => {
+				if (key === "better-auth_cookie" && readCount === 0) {
+					readCount++;
+					return new Promise<string | null>((resolve) => {
+						resolveInitialRead = resolve;
+					});
+				}
+				return Promise.resolve(map.get(key) ?? null);
+			}),
+			setItemAsync: vi.fn(async (key: string, value: string) => {
+				map.set(key, value);
+			}),
+		};
+
+		const plugin = expoClient({
+			scheme: "better-auth",
+			storage: backingStorage,
+		});
+		const actions = plugin.getActions(undefined, null as never);
+		const onSuccess = plugin.fetchPlugins[0]!.hooks!.onSuccess!;
+
+		const earlyRead = actions.getCookie();
+		await vi.waitFor(() => {
+			expect(resolveInitialRead).not.toBeNull();
+		});
+
+		// Queue a sign-out clear while the initial cold-start read is still in flight.
+		const signOut = onSuccess({
+			request: { url: "https://example.com/api/auth/sign-out" },
+			response: new Response(null),
+		} as Parameters<typeof onSuccess>[0]);
+
+		// Queue a subsequent read after sign-out.
+		const afterSignOutRead = actions.getCookie();
+
+		// Finish the initial read with the stale pre-sign-out jar.
+		resolveInitialRead!(oldJar);
+
+		expect(await earlyRead).toBe("better-auth.session_token=old-token");
+		await signOut;
+		expect(await afterSignOutRead).toBe("");
+		const readsAfterSignOut = backingStorage.getItemAsync.mock.calls.filter(
+			([key]) => key === "better-auth_cookie",
+		).length;
+		expect(await actions.getCookie()).toBe("");
+		expect(
+			backingStorage.getItemAsync.mock.calls.filter(
+				([key]) => key === "better-auth_cookie",
+			).length,
+		).toBe(readsAfterSignOut);
+	});
+
+	it("retries SecureStore after a transient read error and does not cache failed writes", async () => {
+		const map = new Map<string, string>([
+			[
+				"better-auth_cookie",
+				JSON.stringify({
+					"better-auth.session_token": { value: "persisted", expires: null },
+				}),
+			],
+		]);
+		let failRead = true;
+		let failWrite = false;
+		const getItemAsync = vi.fn(async (key: string) => {
+			if (failRead) {
+				throw new Error("SecureStore locked");
+			}
+			return map.get(key) ?? null;
+		});
+		const setItemAsync = vi.fn(async (key: string, value: string) => {
+			if (failWrite) {
+				throw new Error("keychain write rejected");
+			}
+			map.set(key, value);
+		});
+		const plugin = expoClient({
+			scheme: "better-auth",
+			storage: {
+				getItem: (key) => map.get(key) ?? null,
+				setItem: (key, value) => {
+					map.set(key, value);
+				},
+				getItemAsync,
+				setItemAsync,
+			},
+		});
+		const actions = plugin.getActions(undefined, null as never);
+		const onSuccess = plugin.fetchPlugins[0]!.hooks!.onSuccess!;
+		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
+		onTestFinished(() => {
+			errorSpy.mockRestore();
+		});
+
+		await expect(actions.getCookie()).rejects.toThrow("SecureStore locked");
+
+		failRead = false;
+		expect(await actions.getCookie()).toBe(
+			"better-auth.session_token=persisted",
+		);
+		expect(getItemAsync).toHaveBeenCalledTimes(2);
+
+		// A failed cookie write must not leak the uncommitted value into memory.
+		failWrite = true;
+		await onSuccess({
+			request: { url: "https://example.com/api/auth/test" },
+			response: new Response(null, {
+				headers: {
+					"set-cookie": "better-auth.session_token=uncommitted; Path=/",
+				},
+			}),
+		} as Parameters<typeof onSuccess>[0]);
+
+		expect(await actions.getCookie()).toBe(
+			"better-auth.session_token=persisted",
+		);
+	});
+});

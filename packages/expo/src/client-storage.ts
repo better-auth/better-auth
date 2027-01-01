@@ -293,6 +293,10 @@ interface StorageKeyState {
 	pendingWrites: number;
 	activeRead: StorageRead | null;
 	cleanupComplete: boolean;
+	hasCachedValue: boolean;
+	cachedValue: string | null;
+	inflightCacheLoad: Promise<string | null> | null;
+	cacheVersion: number;
 }
 
 const storageStates = new WeakMap<
@@ -313,6 +317,10 @@ function getStorageState(storage: ExpoClientStorage, key: string) {
 			pendingWrites: 0,
 			activeRead: null,
 			cleanupComplete: false,
+			hasCachedValue: false,
+			cachedValue: null,
+			inflightCacheLoad: null,
+			cacheVersion: 0,
 		};
 		states.set(key, state);
 	}
@@ -392,6 +400,45 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 				state.activeRead = null;
 			}
 		});
+	};
+	const getCachedItemAsync = (name: string): Promise<string | null> => {
+		const key = normalizeCookieName(name);
+		const state = getStorageState(storage, key);
+		if (state.hasCachedValue && state.pendingWrites === 0) {
+			return Promise.resolve(state.cachedValue);
+		}
+		if (state.inflightCacheLoad) {
+			return state.inflightCacheLoad;
+		}
+		let load: Promise<string | null> | null = null;
+		const loadVersion = state.cacheVersion;
+		load = enqueueStorageOperation(state, async () => {
+			try {
+				if (state.hasCachedValue) {
+					return state.cachedValue;
+				}
+				const read: StorageRead = { snapshot: null };
+				state.activeRead = read;
+				try {
+					const baseValue = await storage.getItemAsync(key);
+					const value = await readStoredValueAsync(storage, key, baseValue);
+					const resolved = read.snapshot ? read.snapshot.value : value;
+					if (state.cacheVersion === loadVersion) {
+						state.cachedValue = resolved;
+						state.hasCachedValue = true;
+					}
+					return resolved;
+				} finally {
+					state.activeRead = null;
+				}
+			} finally {
+				if (state.inflightCacheLoad === load) {
+					state.inflightCacheLoad = null;
+				}
+			}
+		});
+		state.inflightCacheLoad = load;
+		return load;
 	};
 	const writeItem = (
 		key: string,
@@ -479,12 +526,17 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 			return;
 		}
 
+		state.cacheVersion++;
+		state.inflightCacheLoad = null;
+
 		let currentBaseValue: string | null = null;
 		try {
 			currentBaseValue = storage.getItem(key);
 		} catch (error) {
 			state.cleanupComplete = false;
 			if (splitStorageValue(value).length > 1) {
+				state.hasCachedValue = false;
+				state.cachedValue = null;
 				logWriteError(key, error);
 				return;
 			}
@@ -505,10 +557,14 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 		try {
 			writeItem(key, value, currentBaseValue);
 		} catch (error) {
+			state.hasCachedValue = false;
+			state.cachedValue = null;
 			state.cleanupComplete = false;
 			logWriteError(key, error);
 			return;
 		}
+		state.cachedValue = value;
+		state.hasCachedValue = true;
 		if (read) {
 			read.snapshot = { value };
 		}
@@ -516,6 +572,8 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 	const setItemAsync = (name: string, value: string): Promise<void> => {
 		const key = normalizeCookieName(name);
 		const state = getStorageState(storage, key);
+		state.cacheVersion++;
+		state.inflightCacheLoad = null;
 		return enqueueStorageWrite(state, async () => {
 			let currentBaseValue: string | null = null;
 			try {
@@ -523,6 +581,8 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 			} catch (error) {
 				state.cleanupComplete = false;
 				if (splitStorageValue(value).length > 1) {
+					state.hasCachedValue = false;
+					state.cachedValue = null;
 					logWriteError(key, error);
 					return;
 				}
@@ -530,7 +590,11 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 
 			try {
 				await writeItemAsync(key, value, currentBaseValue);
+				state.cachedValue = value;
+				state.hasCachedValue = true;
 			} catch (error) {
+				state.hasCachedValue = false;
+				state.cachedValue = null;
 				state.cleanupComplete = false;
 				logWriteError(key, error);
 			}
@@ -542,6 +606,8 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 	): Promise<StoredUpdate | null> => {
 		const key = normalizeCookieName(name);
 		const state = getStorageState(storage, key);
+		state.cacheVersion++;
+		state.inflightCacheLoad = null;
 		return enqueueStorageWrite(state, async () => {
 			try {
 				const currentBaseValue = await storage.getItemAsync(key);
@@ -552,8 +618,12 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 				);
 				const value = update(previousValue);
 				await writeItemAsync(key, value, currentBaseValue);
+				state.cachedValue = value;
+				state.hasCachedValue = true;
 				return { previousValue, value };
 			} catch (error) {
+				state.hasCachedValue = false;
+				state.cachedValue = null;
 				state.cleanupComplete = false;
 				logWriteError(key, error);
 				return null;
@@ -561,7 +631,14 @@ export function createManagedStorage(storage: ExpoClientStorage) {
 		});
 	};
 
-	return { getItem, getItemAsync, setItem, setItemAsync, updateItemAsync };
+	return {
+		getItem,
+		getItemAsync,
+		getCachedItemAsync,
+		setItem,
+		setItemAsync,
+		updateItemAsync,
+	};
 }
 
 /**
