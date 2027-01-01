@@ -1,5 +1,6 @@
 import { BetterAuthError } from "../error";
 import type { BetterAuthOptions } from "../types";
+import { pluralizeModelName } from "./adapter/get-model-name";
 import { getAuthTables } from "./get-tables";
 import type { DBFieldAttribute } from "./type";
 
@@ -56,7 +57,7 @@ export function getExpectedSchema(
 ): ExpectedSchema {
 	const expected: ExpectedSchema = {};
 	for (const table of Object.values(getAuthTables(options))) {
-		const name = usePlural ? `${table.modelName}s` : table.modelName;
+		const name = pluralizeModelName(table.modelName, usePlural);
 		const entry = (expected[name] ??= { fields: {}, disableMigrations: true });
 		for (const [key, field] of Object.entries(table.fields)) {
 			entry.fields[field.fieldName || key] = field;

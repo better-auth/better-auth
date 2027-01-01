@@ -1,6 +1,16 @@
 import type { BetterAuthDBSchema } from "../type";
 import { initGetDefaultModelName } from "./get-default-model-name";
 
+/**
+ * Applies the `usePlural` adapter option to a model name. A name that already
+ * ends in `s` is left as is, so the `jwks` table stays `jwks` instead of
+ * becoming `jwkss`.
+ */
+export const pluralizeModelName = (
+	modelName: string,
+	usePlural: boolean | undefined,
+) => (usePlural && !modelName.endsWith("s") ? `${modelName}s` : modelName);
+
 export const initGetModelName = ({
 	usePlural,
 	schema,
@@ -25,12 +35,13 @@ export const initGetModelName = ({
 			schema[defaultModelKey].modelName !== model;
 
 		if (useCustomModelName) {
-			return usePlural
-				? `${schema[defaultModelKey]!.modelName}s`
-				: schema[defaultModelKey]!.modelName;
+			return pluralizeModelName(
+				schema[defaultModelKey]!.modelName,
+				usePlural,
+			);
 		}
 
-		return usePlural ? `${model}s` : model;
+		return pluralizeModelName(model, usePlural);
 	};
 	return getModelName;
 };

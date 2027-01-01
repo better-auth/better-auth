@@ -175,6 +175,41 @@ describe("shared physical tables", () => {
 	);
 });
 
+describe("getExpectedSchema", () => {
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10930
+	 */
+	it("does not double the s on an already plural table name", () => {
+		const schema = getExpectedSchema(
+			{
+				plugins: [
+					{
+						id: "jwt",
+						schema: {
+							jwks: {
+								fields: {
+									publicKey: { type: "string" },
+								},
+							},
+						},
+					},
+				],
+			},
+			{ usePlural: true },
+		);
+
+		expect(schema.jwks).toBeDefined();
+		expect(schema.jwkss).toBeUndefined();
+	});
+
+	it("appends s to singular table names when usePlural is enabled", () => {
+		const schema = getExpectedSchema({}, { usePlural: true });
+
+		expect(schema.users).toBeDefined();
+		expect(schema.sessions).toBeDefined();
+	});
+});
+
 describe("schema diagnostic output", () => {
 	it("groups missing tables with one migration command", () => {
 		const findings: SchemaFinding[] = [
