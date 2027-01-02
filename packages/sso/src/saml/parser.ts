@@ -1,6 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 
-export const xmlParser = new XMLParser({
+export const xmlParser = /* #__PURE__ */ new XMLParser({
 	ignoreAttributes: false,
 	attributeNamePrefix: "@_",
 	removeNSPrefix: true,
