@@ -393,6 +393,7 @@ describe("i18n plugin", async () => {
 				"it",
 				"ja",
 				"ko",
+				"mr",
 				"nl",
 				"pl",
 				"pt",

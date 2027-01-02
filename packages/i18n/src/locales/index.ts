@@ -65,6 +65,7 @@ export { id } from "./id";
 export { it } from "./it";
 export { ja } from "./ja";
 export { ko } from "./ko";
+export { mr } from "./mr";
 export { nl } from "./nl";
 export { pl } from "./pl";
 export { pt } from "./pt";
