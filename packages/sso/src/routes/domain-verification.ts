@@ -1,14 +1,11 @@
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { AuthContext } from "better-auth";
-import {
-	APIError,
-	createAuthEndpoint,
-	sessionMiddleware,
-} from "better-auth/api";
+import { APIError, createAuthEndpoint } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import * as z from "zod";
 import type { SSOOptions, SSOProvider } from "../types";
 import { parseProviderDomains } from "../utils";
+import { authoritativeSSOSessionMiddleware } from "./helpers";
 import { checkProviderAccess } from "./providers";
 
 const DNS_LABEL_MAX_LENGTH = 63;
@@ -82,7 +79,7 @@ export const requestDomainVerification = (options: SSOOptions) => {
 					},
 				},
 			},
-			use: [sessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 		},
 		async (ctx) => {
 			const body = ctx.body;
@@ -161,7 +158,7 @@ export const verifyDomain = (options: SSOOptions) => {
 					},
 				},
 			},
-			use: [sessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 		},
 		async (ctx) => {
 			const body = ctx.body;

@@ -23,7 +23,6 @@ import {
 	addOAuthServerContext,
 	createAuthEndpoint,
 	getSessionFromCtx,
-	sessionMiddleware,
 } from "better-auth/api";
 import {
 	deleteSessionCookie,
@@ -87,10 +86,12 @@ import {
 	assertSAMLIdentityProviderAuthority,
 	assertSAMLMetadataSize,
 	assertSAMLServiceProviderMetadataPolicy,
+	authoritativeSSOSessionMiddleware,
 	createIdP,
 	createSAMLPostForm,
 	createSP,
 	findSAMLProvider,
+	getAuthoritativeSSOSession,
 } from "./helpers";
 import {
 	filterSSOProviderAdditionalFields,
@@ -217,7 +218,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 		{
 			method: "POST",
 			body: registerBodySchema,
-			use: [sessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 			metadata: {
 				$Infer: {
 					body: {} as Body,
@@ -2136,7 +2137,7 @@ export const acsEndpoint = (options?: SSOOptions) => {
 			// GET: post-auth redirect (e.g., after IdP-initiated flow completes)
 			const isGetRequest = ctx.method === "GET" && !ctx.body?.SAMLResponse;
 			if (isGetRequest) {
-				const session = await getSessionFromCtx(ctx);
+				const session = await getAuthoritativeSSOSession(ctx);
 				if (!session?.session) {
 					const errorURL =
 						ctx.context.options.onAPIError?.errorURL || `${appOrigin}/error`;
@@ -2506,7 +2507,7 @@ export const initiateSLO = (options?: SSOOptions) => {
 			body: z.object({
 				callbackURL: z.string().optional(),
 			}),
-			use: [sessionMiddleware],
+			use: [authoritativeSSOSessionMiddleware],
 			metadata: HIDE_METADATA,
 		},
 		async (ctx) => {
