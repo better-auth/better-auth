@@ -693,4 +693,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/refgrow.png",
 		},
 	},
+	{
+		name: "atproto-better-auth",
+		url: "https://github.com/AugusDogus/atproto-better-auth",
+		description:
+			"Sign in with Bluesky and other ATProto servers. Supports account linking and gives your server an ATProto agent for the signed-in user.",
+		author: {
+			name: "AugusDogus",
+			github: "AugusDogus",
+			avatar: "https://github.com/AugusDogus.png",
+		},
+	},
 ];
