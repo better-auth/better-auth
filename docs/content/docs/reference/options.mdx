@@ -90,6 +90,8 @@ Default: `/api/auth`
 
 By default, Better Auth trusts the base URL of your app (i.e. [`baseURL`](#baseurl)). You can specify additional trusted origins via this option. Values can be a static array of origins, a function that returns origins dynamically, or wildcard patterns to match multiple domains.
 
+Origins in the `BETTER_AUTH_TRUSTED_ORIGINS` environment variable, separated by commas, are also trusted. To ignore that variable, set `advanced.disableEnvTrustedOrigins: true`. Your base URL and the origins you configure here are still trusted.
+
 ### Static Origins
 
 You can provide a static array of origins:
@@ -635,6 +637,7 @@ export const auth = betterAuth({
 		useSecureCookies: true,
 		disableCSRFCheck: false,
 		disableOriginCheck: false,
+		disableEnvTrustedOrigins: false,
 		crossSubDomainCookies: {
 			enabled: true,
 			additionalCookies: ["custom_cookie"],
@@ -685,6 +688,7 @@ export const auth = betterAuth({
 * `useSecureCookies`: By default, cookies are secure in production environments. Set this to `true` to force the `Secure` cookie attribute in all environments.
 * `disableCSRFCheck`: Disable all CSRF protection including origin header validation and Fetch Metadata checks (⚠️ security risk)
 * `disableOriginCheck`: Disable URL validation for `callbackURL`, `redirectTo`, and other redirect URLs (⚠️ security risk)
+* `disableEnvTrustedOrigins`: Ignore the `BETTER_AUTH_TRUSTED_ORIGINS` environment variable. Your base URL (or the dynamic `allowedHosts` and `fallback` origins) and the configured [`trustedOrigins`](#trustedorigins) are still trusted
 * `crossSubDomainCookies`: Configure cookies to be shared across subdomains
 * `cookies`: Customize cookie names and attributes
 * `defaultCookieAttributes`: Default attributes for all cookies
