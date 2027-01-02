@@ -481,6 +481,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				ctx.body.otp,
 			);
 			let verificationCompleted = false;
+			let verificationUserId: string | undefined;
 			try {
 				const user = await ctx.context.internalAdapter.findUserByEmail(email);
 				if (!user) {
@@ -490,6 +491,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 					 */
 					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 				}
+				verificationUserId = user.user.id;
 				if (user.user.emailVerified) {
 					// A leftover code must not sign in an account that is already verified.
 					verificationCompleted = true;
@@ -512,7 +514,7 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 						emailVerified: true,
 					},
 				);
-				if (!updatedUser) {
+				if (!updatedUser?.emailVerified) {
 					throw APIError.from(
 						"INTERNAL_SERVER_ERROR",
 						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
@@ -570,10 +572,12 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				});
 			} catch (error) {
 				if (!verificationCompleted) {
-					const current =
-						await ctx.context.internalAdapter.findUserByEmail(email);
+					const current = verificationUserId
+						? await ctx.context.internalAdapter.findUserById(verificationUserId)
+						: (await ctx.context.internalAdapter.findUserByEmail(email))?.user;
 					// An update.after hook can throw after the write has committed.
-					if (!current?.user.emailVerified) {
+					// A before hook can also persist the user without emailVerified.
+					if (!current?.emailVerified) {
 						await restoreConsumedOTP(ctx, identifier, consumed);
 					}
 				}
@@ -1270,6 +1274,7 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				ctx.body.otp,
 			);
 			let changeCompleted = false;
+			let changeStartedAt: Date | undefined;
 			try {
 				const currentUser =
 					await ctx.context.internalAdapter.findUserByEmail(email);
@@ -1279,6 +1284,7 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 					 */
 					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 				}
+				changeStartedAt = currentUser.user.updatedAt;
 
 				const existingUserWithNewEmail =
 					await ctx.context.internalAdapter.findUserByEmail(newEmail);
@@ -1304,7 +1310,11 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 						emailVerified: true,
 					},
 				);
-				if (!updatedUser) {
+				if (
+					!updatedUser ||
+					updatedUser.email !== newEmail ||
+					!updatedUser.emailVerified
+				) {
 					throw APIError.from(
 						"INTERNAL_SERVER_ERROR",
 						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
@@ -1331,10 +1341,22 @@ export const changeEmailEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				});
 			} catch (error) {
 				if (!changeCompleted) {
-					const current =
-						await ctx.context.internalAdapter.findUserByEmail(newEmail);
-					// An update.after hook can throw after the new email is stored.
-					if (current?.user.id !== session.user.id) {
+					const current = await ctx.context.internalAdapter.findUserById(
+						session.user.id,
+					);
+					const changePersisted =
+						current?.email === newEmail && current.emailVerified;
+					// A later change can move the user off `newEmail` after this
+					// write committed. That later email is neither the old nor the
+					// requested address, and `updatedAt` has advanced.
+					const laterWriteLanded =
+						!!current &&
+						!!changeStartedAt &&
+						new Date(current.updatedAt).getTime() >
+							new Date(changeStartedAt).getTime() &&
+						current.email !== email &&
+						current.email !== newEmail;
+					if (!changePersisted && !laterWriteLanded) {
 						await restoreConsumedOTP(ctx, identifier, consumed);
 					}
 				}

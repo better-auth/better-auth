@@ -254,10 +254,12 @@ describe("email OTP verification hooks", () => {
 	it("does not replace a newer OTP when restoring a failed verification", async () => {
 		let otp = "";
 		let rejectVerification = true;
+		const issuedOtps = ["111111", "222222"];
 		const { auth, client } = await getTestInstance(
 			{
 				plugins: [
 					emailOTP({
+						generateOTP: () => issuedOtps.shift() ?? "333333",
 						async sendVerificationOTP({ otp: issued }) {
 							otp = issued;
 						},
@@ -315,5 +317,61 @@ describe("email OTP verification hooks", () => {
 		const verified = await client.emailOtp.verifyEmail({ email, otp });
 		expect(verified.error).toBeNull();
 		expect(verified.data?.user.emailVerified).toBe(true);
+	});
+
+	it("keeps the OTP when a user hook leaves the email unverified", async () => {
+		let otp = "";
+		const { auth, client } = await getTestInstance(
+			{
+				plugins: [
+					emailOTP({
+						async sendVerificationOTP({ otp: issued }) {
+							otp = issued;
+						},
+					}),
+				],
+				databaseHooks: {
+					user: {
+						update: {
+							before: async (user) => ({
+								data: {
+									...user,
+									emailVerified: false,
+								},
+							}),
+						},
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [emailOTPClient()],
+				},
+				disableTestUser: true,
+			},
+		);
+
+		const email = "hook-unverified@test.com";
+		await auth.api.signUpEmail({
+			body: {
+				email,
+				password: "password123",
+				name: "Hook Unverified",
+			},
+		});
+		await client.emailOtp.sendVerificationOtp({
+			email,
+			type: "email-verification",
+		});
+		const blocked = await client.emailOtp.verifyEmail({ email, otp });
+		expect(blocked.error).not.toBeNull();
+
+		const stored = await (await auth.$context).internalAdapter.findUserByEmail(
+			email,
+		);
+		expect(stored?.user.emailVerified).toBe(false);
+
+		const retry = await client.emailOtp.verifyEmail({ email, otp });
+		expect(retry.error?.code).not.toBe("INVALID_OTP");
 	});
 });
