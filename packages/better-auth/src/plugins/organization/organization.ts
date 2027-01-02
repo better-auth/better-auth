@@ -1222,6 +1222,7 @@ export function organization<O extends OrganizationOptions>(options?: O) {
 						},
 						fieldName: opts.schema?.invitation?.fields?.inviterId,
 						required: true,
+						index: true,
 					},
 					...(opts.schema?.invitation?.additionalFields || {}),
 				},

@@ -1,3 +1,4 @@
+import type { DBFieldAttribute } from "@better-auth/core/db";
 import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import type { Prettify } from "better-call";
@@ -194,6 +195,28 @@ describe("organization", async () => {
 		expect(schema.teamMember).toBeDefined();
 
 		expect(schema.organizationRole).toBeDefined();
+	});
+
+	it("indexes every foreign key", () => {
+		const { schema } = organization({
+			dynamicAccessControl: { enabled: true },
+			teams: { enabled: true },
+		});
+
+		const foreignKeys = Object.entries(schema).flatMap(([model, { fields }]) =>
+			Object.entries<DBFieldAttribute>(fields)
+				.filter(([, field]) => field.references)
+				.map(([name, field]) => ({
+					field: `${model}.${name}`,
+					indexed: field.index || field.unique || false,
+				})),
+		);
+
+		expect(foreignKeys).toContainEqual({
+			field: "invitation.inviterId",
+			indexed: true,
+		});
+		expect(foreignKeys.filter(({ indexed }) => !indexed)).toEqual([]);
 	});
 
 	let organizationId: string;
