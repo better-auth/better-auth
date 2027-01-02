@@ -1303,6 +1303,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           {
             "in": "query",
             "name": "token",
+            "required": true,
             "schema": {
               "description": "The token to verify the deletion request",
               "type": "string",

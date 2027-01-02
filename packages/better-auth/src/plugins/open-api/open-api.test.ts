@@ -220,7 +220,7 @@ const queryConstraintsPlugin = {
 				method: "GET",
 				query: z.optional(
 					z.object({
-						referenceId: z.string().optional(),
+						referenceId: z.string(),
 					}),
 				),
 			},
@@ -1094,6 +1094,20 @@ describe("open-api", async () => {
 				in: "query",
 			}),
 		);
+	});
+
+	it("should mark required query parameters as required", async () => {
+		const schema = await authWithQueryConstraints.api.generateOpenAPISchema();
+		const paths = schema.paths as Record<string, Path>;
+		const path = paths["/test/query-constraints"];
+
+		expect(getPathParameter(path, "direct").required).toBe(true);
+		expect(getPathParameter(path, "bounded").required).toBe(true);
+		expect(getPathParameter(path, "optional").required).not.toBe(true);
+		expect(getPathParameter(path, "defaulted").required).not.toBe(true);
+		expect(
+			getPathParameter(paths["/test/optional-query"], "referenceId").required,
+		).not.toBe(true);
 	});
 
 	it("should not evaluate request body default factories", async () => {
