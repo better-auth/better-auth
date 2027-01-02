@@ -11,8 +11,28 @@ export function toNextJsHandler(
 				handler: (request: Request) => Promise<Response>;
 		  }
 		| ((request: Request) => Promise<Response>),
+	options?: {
+		/** The basePath stripped by Next.js before invoking the route handler. */
+		basePath: string;
+		/** The route without the Next.js basePath. Defaults to /api/auth. */
+		routePath?: string;
+	},
 ) {
+	const basePath = options?.basePath.replace(/\/+$/, "");
+	const routePath = (options?.routePath ?? "/api/auth")
+		.replace(/^\/*/, "/")
+		.replace(/\/+$/, "");
 	const handler = async (request: Request) => {
+		if (basePath) {
+			const url = new URL(request.url);
+			const matches = (path: string) =>
+				url.pathname === path || url.pathname.startsWith(path + "/");
+			// The route itself may start with the Next.js basePath.
+			if (matches(routePath) && !matches(basePath + routePath)) {
+				url.pathname = basePath + url.pathname;
+				request = new Request(url, request);
+			}
+		}
 		return "handler" in auth ? auth.handler(request) : auth(request);
 	};
 	return {
