@@ -1,5 +1,8 @@
 dont
 INSUFICCIENT
+reauthenticated
+reauthenticates
 reauthentication
+reauthentications
 Favourite
 misordered

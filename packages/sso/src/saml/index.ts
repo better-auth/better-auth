@@ -10,6 +10,7 @@ export {
 	validateSAMLAlgorithms,
 } from "./algorithms";
 export {
+	readSAMLAuthentication,
 	validateSingleAssertion,
 	verifySAMLAssertionSignature,
 } from "./assertions";

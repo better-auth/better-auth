@@ -7,8 +7,9 @@ import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { Element as XMLElement } from "@xmldom/xmldom";
 import { DOMParser } from "@xmldom/xmldom";
 import type { User } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, REAUTHENTICATION_ERROR_CODES } from "better-auth/api";
 import { setAccountCookie, setSessionCookie } from "better-auth/cookies";
+import { generateRandomString } from "better-auth/crypto";
 import { handleOAuthUserInfo } from "better-auth/oauth2";
 import type { FlowResult } from "samlify/types/src/flow";
 
@@ -20,9 +21,16 @@ import {
 	parseSSOProviderReference,
 	SSO_PROVIDER_STATE_KEY,
 } from "../provider-reference";
+import type { SAMLReauthentication } from "../reauthentication";
+import {
+	assertReauthenticatedAccount,
+	assertRecentAuthentication,
+	parseReauthenticationRecord,
+} from "../reauthentication";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
+	readSAMLAuthentication,
 	validateAudience,
 	validateInResponseTo,
 	validateSAMLAlgorithms,
@@ -579,6 +587,74 @@ export async function processSAMLResponse(
 			"Could not extract assertion ID for replay protection",
 			{ providerId },
 		);
+	}
+
+	// A request that started a reauthentication must never continue as a sign-in.
+	if (authnRequest && authnRequest.reauthentication !== undefined) {
+		try {
+			const record = parseReauthenticationRecord(authnRequest.reauthentication);
+			if (!options?.reauthentication || !record) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_INVALID,
+				);
+			}
+			// Read every value from the signed assertion. The enclosing Response can
+			// be unsigned, including its InResponseTo.
+			const authentication = readSAMLAuthentication(
+				verifySAMLAssertionSignature(samlBindingContent, {
+					metadata: idp.entityMeta,
+					signatureAlgorithm: idp.entitySetting.requestSignatureAlgorithm,
+				}),
+			);
+			if (
+				!authentication ||
+				authentication.issuer !== issuer ||
+				authentication.nameID !== extract.nameID?.trim() ||
+				!authentication.inResponseTo.includes(authnRequest.id)
+			) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_INVALID,
+				);
+			}
+			const authenticatedAt = assertRecentAuthentication(
+				record,
+				authentication.authnInstant,
+			);
+			const account = await assertReauthenticatedAccount(ctx, record, {
+				providerId,
+				accountId: authentication.nameID,
+			});
+			const token = generateRandomString(32);
+			const verified: SAMLReauthentication = {
+				record,
+				account,
+				authenticatedAt: authenticatedAt.getTime(),
+				callbackURL: samlRedirectUrl,
+				errorURL: samlErrorRedirectUrl,
+			};
+			await ctx.context.internalAdapter.createVerificationValue({
+				identifier: `${constants.SAML_REAUTHENTICATION_KEY_PREFIX}${token}`,
+				value: JSON.stringify(verified),
+				expiresAt: new Date(
+					Date.now() + constants.SAML_REAUTHENTICATION_TTL_MS,
+				),
+			});
+			return `${ctx.context.baseURL}/sso/saml2/reauthenticate?token=${token}`;
+		} catch (error) {
+			if (isAPIError(error) && error.body?.code) {
+				throw ctx.redirect(
+					buildSAMLRedirectUrl(samlErrorRedirectUrl, {
+						error: error.body.code,
+						...(error.body.message
+							? { error_description: error.body.message }
+							: {}),
+					}),
+				);
+			}
+			throw error;
+		}
 	}
 
 	// 15. User attribute extraction

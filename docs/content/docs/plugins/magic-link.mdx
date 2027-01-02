@@ -131,6 +131,60 @@ If you want to handle the verification manually, (e.g, if you send the user a di
   ```
 </APIMethod>
 
+### Confirm the Current Session
+
+Before a sensitive action, you can ask a signed-in user to prove their identity again with a magic link. The link confirms the session they already have. It does not create a session or sign anyone in.
+
+Set `reauthentication`. `getContext` decides which requests are reauthentications, and `onVerified` records the proof:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { magicLink } from "better-auth/plugins";
+
+export const auth = betterAuth({
+    session: {
+        additionalFields: {
+            confirmedAt: { type: "date", required: false, input: false },
+        },
+    },
+    plugins: [
+        magicLink({
+            sendMagicLink: async ({ email, url }) => {
+                // send the email
+            },
+            reauthentication: {
+                getContext: (ctx) =>
+                    ctx.headers?.get("x-reauthenticate") ? {} : null,
+                onVerified: async ({ session, authenticatedAt }, ctx) => {
+                    await ctx.context.internalAdapter.updateSession(session.token, {
+                        confirmedAt: authenticatedAt,
+                    });
+                },
+            },
+        }),
+    ],
+});
+```
+
+Then request a link for the signed-in user's own email address:
+
+```ts
+await authClient.signIn.magicLink({
+    email: session.user.email,
+    callbackURL: "/settings",
+    fetchOptions: { headers: { "x-reauthenticate": "true" } },
+});
+```
+
+In the route that performs the action, read the session with `disableCookieCache: true` and check that `confirmedAt` is recent. Do not rely on the redirect to `callbackURL`, because anyone can open that URL.
+
+* The user must open the link in the browser that requested it. In another browser, the link redirects with `error=REAUTHENTICATION_SESSION_MISMATCH` and is not used up. Otherwise, someone with a stolen session could send the link to its owner and have them confirm it.
+* `getContext` can also return `expiresAt`, to make the link expire earlier, and `data`, which `onVerified` receives. For example, use `data` to store the action being confirmed.
+* If `onVerified` throws an `APIError` with a `code`, the user is redirected with that code as `error`.
+* A confirmation does not change the session's `createdAt`, so [`freshAge`](/docs/concepts/session-management#session-freshness) checks still apply.
+
+The [SSO plugin](/docs/plugins/sso/reauthentication) has the same option.
+
 ## Configuration Options
 
 **sendMagicLink**: The `sendMagicLink` function is called when a user requests a magic link. It takes an object with the following properties:
@@ -147,6 +201,8 @@ and a `ctx` context object as the second parameter.
 **allowedAttempts** (deprecated): Each verification call now consumes the token atomically on the first attempt, so retries always fail with `?error=INVALID_TOKEN` regardless of this setting. The option is kept for source compatibility but ignored; multi-attempt redemption is no longer supported. Setting it to any value other than `1` emits a `console.warn` at startup (including `0`, which previously rejected immediately and now has no effect).
 
 **disableSignUp**: If set to `true`, the user will not be able to sign up using the magic link. The default value is `false`.
+
+**reauthentication**: Lets a magic link confirm the session of a signed-in user instead of creating one. See [Confirm the Current Session](#confirm-the-current-session).
 
 **rateLimit**: Rate limit for the `/sign-in/magic-link` and `/magic-link/verify` endpoints. The default value is `{ window: 60, max: 5 }`. See [Rate Limit](/docs/concepts/rate-limit) for details.
 

@@ -17,6 +17,7 @@ import {
 	acsEndpoint,
 	callbackSSO,
 	callbackSSOShared,
+	completeSAMLReauthentication,
 	initiateSLO,
 	registerSSOProvider,
 	signInSSO,
@@ -139,6 +140,7 @@ type SSOEndpoints<O extends SSOOptions> = {
 	callbackSSO: ReturnType<typeof callbackSSO>;
 	callbackSSOShared: ReturnType<typeof callbackSSOShared>;
 	acsEndpoint: ReturnType<typeof acsEndpoint>;
+	completeSAMLReauthentication: ReturnType<typeof completeSAMLReauthentication>;
 	sloEndpoint: ReturnType<typeof sloEndpoint>;
 	initiateSLO: ReturnType<typeof initiateSLO>;
 	listSSOProviders: ReturnType<typeof listSSOProviders>;
@@ -351,6 +353,8 @@ export function sso<O extends SSOOptions>(
 		callbackSSO: callbackSSO(optionsWithStore),
 		callbackSSOShared: callbackSSOShared(optionsWithStore),
 		acsEndpoint: acsEndpoint(optionsWithStore),
+		completeSAMLReauthentication:
+			completeSAMLReauthentication(optionsWithStore),
 		sloEndpoint: sloEndpoint(optionsWithStore),
 		initiateSLO: initiateSLO(optionsWithStore),
 		listSSOProviders: listSSOProviders(optionsWithStore),

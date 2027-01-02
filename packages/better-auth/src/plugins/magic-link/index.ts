@@ -6,7 +6,15 @@ import type {
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { formCsrfMiddleware, originCheck } from "../../api";
+import type { ReauthenticationOptions } from "../../api";
+import {
+	formCsrfMiddleware,
+	originCheck,
+	REAUTHENTICATION_ERROR_CODES,
+	reauthenticationRecordSchema,
+	requireReauthenticationSession,
+	startReauthentication,
+} from "../../api";
 import { setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import {
@@ -95,6 +103,12 @@ export interface MagicLinkOptions {
 				| { type: "custom-hasher"; hash: (token: string) => Promise<string> }
 		  )
 		| undefined;
+	/**
+	 * Lets a magic link confirm the identity of a signed-in user instead of
+	 * starting a new session. The link must be opened in the browser that
+	 * requested it.
+	 */
+	reauthentication?: ReauthenticationOptions | undefined;
 }
 
 const signInMagicLinkBodySchema = z.object({
@@ -166,6 +180,7 @@ const magicLinkRecordSchema = z
 		type: z.literal("magic-link"),
 		email: z.email(),
 		name: z.string().optional(),
+		reauthentication: reauthenticationRecordSchema.optional(),
 	})
 	.strict();
 function parseMagicLinkRecord(value: string) {
@@ -259,6 +274,20 @@ export const magicLink = (options: MagicLinkOptions) => {
 				async (ctx) => {
 					const { email, metadata } = ctx.body;
 
+					const reauthentication = await startReauthentication(
+						ctx,
+						opts.reauthentication,
+					);
+					if (
+						reauthentication &&
+						reauthentication.user.email.toLowerCase() !== email.toLowerCase()
+					) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_EMAIL_MISMATCH,
+						);
+					}
+
 					const verificationToken = opts?.generateToken
 						? await opts.generateToken(email)
 						: generateRandomString(32, "a-z", "A-Z");
@@ -270,9 +299,14 @@ export const magicLink = (options: MagicLinkOptions) => {
 								type: "magic-link",
 								email,
 								name: ctx.body.name,
+								reauthentication: reauthentication?.record,
 							}),
 							expiresAt: new Date(
-								Date.now() + (opts.expiresIn || 60 * 5) * 1000,
+								Math.min(
+									Date.now() + (opts.expiresIn || 60 * 5) * 1000,
+									reauthentication?.record.expiresAt ??
+										Number.POSITIVE_INFINITY,
+								),
 							),
 						});
 					if (!verification) {
@@ -406,12 +440,26 @@ export const magicLink = (options: MagicLinkOptions) => {
 					// Reject a known cross-purpose collision without consuming the
 					// other flow's record. Session issuance still requires atomic
 					// consumption and validation of the returned value below.
-					if (
-						!pendingValue ||
-						!parseMagicLinkRecord(pendingValue.value)?.success
-					) {
+					const pendingRecord =
+						pendingValue && parseMagicLinkRecord(pendingValue.value);
+					if (!pendingRecord?.success) {
 						redirectWithError("INVALID_TOKEN");
 					}
+					const redirectWithAPIError = (error: unknown): never => {
+						if (isAPIError(error) && error.body?.code) {
+							redirectWithError(error.body.code, error.body.message);
+						}
+						throw error;
+					};
+					// Check the session before the link is used up, so a link opened in
+					// the wrong browser still works in the right one.
+					const pendingReauthentication = pendingRecord.data.reauthentication;
+					const reauthenticationSession = pendingReauthentication
+						? await requireReauthenticationSession(
+								ctx,
+								pendingReauthentication,
+							).catch(redirectWithAPIError)
+						: null;
 					const tokenValue =
 						await ctx.context.internalAdapter.consumeVerificationValue(
 							identifier,
@@ -423,7 +471,53 @@ export const magicLink = (options: MagicLinkOptions) => {
 					if (!record?.success) {
 						redirectWithError("INVALID_TOKEN");
 					}
-					const { email, name } = record.data;
+					const { email, name, reauthentication } = record.data;
+
+					if (reauthentication || reauthenticationSession) {
+						if (
+							!opts.reauthentication ||
+							!reauthentication ||
+							!reauthenticationSession ||
+							reauthentication.sessionId !== pendingReauthentication?.sessionId
+						) {
+							redirectWithError("INVALID_TOKEN");
+						}
+						const owner =
+							await ctx.context.internalAdapter.findUserByEmail(email);
+						if (owner?.user.id !== reauthenticationSession.user.id) {
+							const { code, message } =
+								REAUTHENTICATION_ERROR_CODES.REAUTHENTICATION_EMAIL_MISMATCH;
+							redirectWithError(code, message);
+						}
+						try {
+							await opts.reauthentication.onVerified(
+								{
+									method: "magic-link",
+									session: reauthenticationSession.session,
+									user: reauthenticationSession.user,
+									authenticatedAt: new Date(),
+									data: reauthentication.data,
+								},
+								ctx,
+							);
+						} catch (error) {
+							redirectWithAPIError(error);
+						}
+						if (!ctx.query.callbackURL) {
+							return ctx.json({
+								token: reauthenticationSession.session.token,
+								user: parseUserOutput(
+									ctx.context.options,
+									reauthenticationSession.user,
+								),
+								session: parseSessionOutput(
+									ctx.context.options,
+									reauthenticationSession.session,
+								),
+							});
+						}
+						throw ctx.redirect(callbackURL);
+					}
 
 					let isNewUser = false;
 					let user = await ctx.context.internalAdapter

@@ -8,6 +8,7 @@ import { countAllNodes, xmlParser } from "./parser";
 
 const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
 const SAML_PROTOCOL_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:protocol";
+const SAML_BEARER_CONFIRMATION_METHOD = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 const XML_SIGNATURE_NAMESPACE = "http://www.w3.org/2000/09/xmldsig#";
 
 export interface AssertionCounts {
@@ -80,11 +81,13 @@ function assertionSignatureFailure(): APIError {
 /**
  * Verifies that the sole plaintext SAML Assertion, rather than only its
  * enclosing Response, is authenticated by an XML signature from the IdP.
+ *
+ * Returns the assertion XML covered by that signature.
  */
 export function verifySAMLAssertionSignature(
 	samlContent: string,
 	verificationOptions: Parameters<typeof saml.SamlLib.verifySignature>[1],
-): void {
+): string {
 	try {
 		const document = new DOMParser({
 			onError: (_level, message) => {
@@ -152,6 +155,7 @@ export function verifySAMLAssertionSignature(
 		) {
 			throw assertionSignatureFailure();
 		}
+		return authenticatedAssertion;
 	} catch (error) {
 		if (
 			isAPIError(error) &&
@@ -161,4 +165,59 @@ export function verifySAMLAssertionSignature(
 		}
 		throw assertionSignatureFailure();
 	}
+}
+
+function assertionChildren(parent: XMLElement, localName: string) {
+	return Array.from(parent.childNodes).filter(
+		(node): node is XMLElement =>
+			node.nodeType === 1 &&
+			node.localName === localName &&
+			node.namespaceURI === SAML_ASSERTION_NAMESPACE,
+	);
+}
+
+/**
+ * Reads the values that prove a new authentication from assertion XML returned
+ * by {@link verifySAMLAssertionSignature}. Returns `null` unless each value
+ * appears exactly once.
+ */
+export function readSAMLAuthentication(authenticatedAssertion: string) {
+	const assertion = new DOMParser().parseFromString(
+		authenticatedAssertion,
+		"text/xml",
+	).documentElement;
+	if (!assertion) return null;
+	const issuers = assertionChildren(assertion, "Issuer");
+	const subjects = assertionChildren(assertion, "Subject");
+	const statements = assertionChildren(assertion, "AuthnStatement");
+	const nameIDs = subjects.flatMap((subject) =>
+		assertionChildren(subject, "NameID"),
+	);
+	const issuer = issuers[0]?.textContent?.trim();
+	const nameID = nameIDs[0]?.textContent?.trim();
+	const authnInstant = Date.parse(
+		statements[0]?.getAttribute("AuthnInstant") ?? "",
+	);
+	if (
+		issuers.length !== 1 ||
+		subjects.length !== 1 ||
+		nameIDs.length !== 1 ||
+		statements.length !== 1 ||
+		!issuer ||
+		!nameID ||
+		Number.isNaN(authnInstant)
+	) {
+		return null;
+	}
+	const inResponseTo = subjects
+		.flatMap((subject) => assertionChildren(subject, "SubjectConfirmation"))
+		.filter(
+			(confirmation) =>
+				confirmation.getAttribute("Method") === SAML_BEARER_CONFIRMATION_METHOD,
+		)
+		.flatMap((confirmation) =>
+			assertionChildren(confirmation, "SubjectConfirmationData"),
+		)
+		.map((data) => data.getAttribute("InResponseTo"));
+	return { issuer, nameID, authnInstant, inResponseTo };
 }

@@ -23,6 +23,9 @@ export const SAML_SESSION_BY_ID_PREFIX = "saml-session-by-id:";
 /** Prefix for LogoutRequest IDs used in SP-initiated SLO validation */
 export const LOGOUT_REQUEST_KEY_PREFIX = "saml-logout-request:";
 
+/** Prefix for verified SAML reauthentications waiting for the user's browser */
+export const SAML_REAUTHENTICATION_KEY_PREFIX = "saml-reauthentication:";
+
 // ============================================================================
 // Time-To-Live (TTL) Defaults
 // ============================================================================
@@ -44,6 +47,16 @@ export const DEFAULT_ASSERTION_TTL_MS = 15 * 60 * 1000;
  * Should be sufficient for IdP to process and respond.
  */
 export const DEFAULT_LOGOUT_REQUEST_TTL_MS = 5 * 60 * 1000;
+
+/** TTL for the redirect that brings a verified SAML reauthentication back (1 minute). */
+export const SAML_REAUTHENTICATION_TTL_MS = 60 * 1000;
+
+/**
+ * Clock difference allowed when checking that an identity provider authenticated
+ * the user after a reauthentication started (1 minute). It is shorter than the
+ * SAML default because it also widens what counts as a new authentication.
+ */
+export const REAUTHENTICATION_CLOCK_SKEW_MS = 60 * 1000;
 
 /**
  * Default clock skew tolerance (5 minutes).
