@@ -676,27 +676,51 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			// read keeps the adapter page size unless `membersLimit` is passed.
 			// `membershipLimit || 100` on member and invitation writes treats a
 			// non-positive number as unset, so this read does the same.
+			// `Infinity` stays truthy there, so adds are unlimited and this read
+			// loads the current member count instead of falling back to 100.
 			const defaultMemberReadLimit = 100;
 			const explicitMembersLimit =
 				typeof membersLimit === "number" && Number.isFinite(membersLimit)
 					? membersLimit
 					: undefined;
+			const unlimitedMembership = options?.membershipLimit === Infinity;
 			const numericMembershipLimit =
 				typeof options?.membershipLimit === "number" &&
 				Number.isFinite(options.membershipLimit) &&
 				options.membershipLimit > 0
 					? options.membershipLimit
 					: undefined;
-			const memberReadLimit =
+			let memberReadLimit =
 				explicitMembersLimit !== undefined
 					? explicitMembersLimit
 					: typeof options?.membershipLimit === "function"
 						? undefined
 						: (numericMembershipLimit ?? defaultMemberReadLimit);
+			if (explicitMembersLimit === undefined && unlimitedMembership) {
+				let memberOrganizationId = organizationId;
+				if (isSlug) {
+					const organization = await adapter.findOne<{ id: string }>({
+						model: "organization",
+						where: [{ field: "slug", value: organizationId }],
+					});
+					if (!organization) {
+						return null;
+					}
+					memberOrganizationId = organization.id;
+				}
+				memberReadLimit = await adapter.count({
+					model: "member",
+					where: [{ field: "organizationId", value: memberOrganizationId }],
+				});
+			}
 			// An explicit `0` must not be handed to the adapter. MongoDB skips
 			// `$limit` when the value is not positive, including with `joins: true`,
 			// and then loads every member.
-			const skipMembers = explicitMembersLimit === 0;
+			const skipMembers =
+				explicitMembersLimit === 0 ||
+				(unlimitedMembership &&
+					explicitMembersLimit === undefined &&
+					memberReadLimit === 0);
 			const result = await adapter.findOne<
 				InferOrganization<O, false> & {
 					invitation: InferInvitation<O>[];

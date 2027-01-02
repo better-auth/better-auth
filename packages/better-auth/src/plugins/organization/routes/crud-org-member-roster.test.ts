@@ -206,6 +206,23 @@ describe("getFullOrganization member roster", () => {
 		expect(full?.id).toBe(org.id);
 	});
 
+	it("returns every member when membershipLimit is Infinity", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ membershipLimit: Infinity })],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await seedMembers(auth, headers, "unlimited-membership", 101);
+
+		const full = await auth.api.getFullOrganization({
+			query: { organizationId: org.id },
+			headers,
+		});
+
+		expect(full?.members).toHaveLength(102);
+		expect(full?.members.every((member) => member.user.email)).toBe(true);
+	});
+
 	it("loads a user for every member when membersLimit exceeds membershipLimit", async () => {
 		const { auth, signInWithTestUser } = await getTestInstance({
 			plugins: [organization({ membershipLimit: 2 })],
