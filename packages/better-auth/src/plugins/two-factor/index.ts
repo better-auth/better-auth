@@ -34,6 +34,7 @@ import { otp2fa } from "./otp";
 import { schema } from "./schema";
 import { replaceSession } from "./session";
 import { totp2fa } from "./totp";
+import { isTrustRevoked, revokeTrustedDevices } from "./trust-revocation";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -109,8 +110,12 @@ async function readSignInTwoFactorState(
 		requiresTwoFactor:
 			!verificationRecord ||
 			verificationRecord.value !== data.user.id ||
-			!(verificationRecord.expiresAt > new Date()),
+			!(verificationRecord.expiresAt > new Date()) ||
+			(await isTrustRevoked(ctx, data.user.id, verificationRecord.createdAt)),
 		trustDeviceCookie,
+		// When the device was first trusted. A renewed record keeps this time,
+		// so a renewal that overlaps a disable can't carry old trust past it.
+		trustedSince: verificationRecord?.createdAt,
 	};
 }
 
@@ -459,6 +464,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							);
 						}
 					}
+					// Revoke the trust of every device, not only this one, so each
+					// device has to pass the next factor once before it is trusted.
+					// This runs first, so 2FA stays on if the revocation can't be stored.
+					await revokeTrustedDevices(ctx, user.id, trustDeviceMaxAge);
 					const updatedUser = await ctx.context.internalAdapter.updateUser(
 						user.id,
 						{
@@ -510,7 +519,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						if (!data?.user.twoFactorEnabled) {
 							return;
 						}
-						const { requiresTwoFactor, trustDeviceCookie } =
+						const { requiresTwoFactor, trustDeviceCookie, trustedSince } =
 							await getSignInTwoFactorState(ctx);
 						const trustDeviceCookieAttrs = ctx.context.createAuthCookie(
 							TRUST_DEVICE_COOKIE_NAME,
@@ -536,6 +545,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 									value: data.user.id,
 									identifier: newTrustIdentifier,
 									expiresAt: new Date(Date.now() + trustDeviceMaxAge * 1000),
+									...(trustedSince
+										? { createdAt: new Date(trustedSince) }
+										: {}),
 								});
 							// A vetoed record leaves the device untrusted from now on.
 							if (!trustRecord) {
