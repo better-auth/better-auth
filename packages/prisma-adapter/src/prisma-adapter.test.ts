@@ -996,4 +996,142 @@ describe("prisma-adapter", () => {
 
 		expect(transaction).toHaveBeenCalledTimes(1);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10701
+	 */
+	describe("incrementOne avoids P2025 error logs via updateManyAndReturn", () => {
+		it.each(["postgresql", "sqlite", "cockroachdb"] as const)(
+			"uses updateManyAndReturn for primary-keyed guarded increments on %s",
+			async (provider) => {
+				const update = vi.fn();
+				const updateManyAndReturn = vi
+					.fn()
+					.mockResolvedValueOnce([{ id: "key-1", remaining: 1 }])
+					.mockResolvedValueOnce([]);
+				const adapter = prismaAdapter(
+					{
+						$transaction: vi.fn(),
+						verification: { update, updateManyAndReturn },
+					} as never,
+					{ provider },
+				)({
+					verification: {
+						additionalFields: {
+							remaining: { type: "number" },
+							lastRefill: { type: "number", required: false },
+						},
+					},
+				} as BetterAuthOptions);
+
+				const matched = await adapter.incrementOne({
+					model: "verification",
+					where: [
+						{ field: "id", value: "key-1" },
+						{ field: "lastRefill", operator: "lte", value: 1000 },
+					],
+					increment: { remaining: 1 },
+					set: { lastRefill: 2000 },
+				});
+
+				expect(matched).toEqual({ id: "key-1", remaining: 1 });
+				expect(update).not.toHaveBeenCalled();
+				expect(updateManyAndReturn).toHaveBeenCalledWith({
+					where: {
+						AND: [{ id: { equals: "key-1" } }, { lastRefill: { lte: 1000 } }],
+					},
+					data: expect.objectContaining({
+						remaining: { increment: 1 },
+						lastRefill: 2000,
+					}),
+				});
+
+				const missed = await adapter.incrementOne({
+					model: "verification",
+					where: [
+						{ field: "id", value: "key-1" },
+						{ field: "lastRefill", operator: "lte", value: 1000 },
+					],
+					increment: { remaining: 1 },
+					set: { lastRefill: 2000 },
+				});
+
+				expect(missed).toBeNull();
+				expect(update).not.toHaveBeenCalled();
+			},
+		);
+
+		it("uses updateManyAndReturn inside a transaction for non-primary-key guards", async () => {
+			const update = vi.fn();
+			const updateManyAndReturn = vi.fn().mockResolvedValue([]);
+			const txClient = {
+				verification: {
+					findFirst: vi.fn().mockResolvedValue({ id: "key-1", remaining: 1 }),
+					update,
+					updateManyAndReturn,
+				},
+			};
+			const transaction = vi.fn(async (cb) => cb(txClient));
+			const adapter = prismaAdapter(
+				{
+					$transaction: transaction,
+					verification: {},
+				} as never,
+				{ provider: "postgresql" },
+			)({
+				verification: {
+					additionalFields: {
+						remaining: { type: "number" },
+					},
+				},
+			} as BetterAuthOptions);
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "remaining", operator: "gt", value: 0 }],
+				increment: { remaining: -1 },
+			});
+
+			expect(result).toBeNull();
+			expect(transaction).toHaveBeenCalledTimes(1);
+			expect(update).not.toHaveBeenCalled();
+			expect(updateManyAndReturn).toHaveBeenCalledWith({
+				where: {
+					AND: [{ remaining: { gt: 0 } }, { id: { equals: "key-1" } }],
+				},
+				data: { remaining: { increment: -1 } },
+			});
+		});
+
+		it.each(["mysql", "mongodb"] as const)(
+			"keeps update fallback on %s even when updateManyAndReturn exists on the client object",
+			async (provider) => {
+				const update = vi.fn().mockResolvedValue({ id: "key-1", remaining: 2 });
+				const updateManyAndReturn = vi.fn();
+				const adapter = prismaAdapter(
+					{
+						$transaction: vi.fn(),
+						verification: { update, updateManyAndReturn },
+					} as never,
+					{ provider },
+				)({
+					verification: {
+						additionalFields: {
+							remaining: { type: "number" },
+						},
+					},
+				} as BetterAuthOptions);
+
+				const result = await adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "key-1" }],
+					increment: { remaining: 1 },
+				});
+
+				expect(result).toEqual({ id: "key-1", remaining: 2 });
+				expect(updateManyAndReturn).not.toHaveBeenCalled();
+				expect(update).toHaveBeenCalledTimes(1);
+			},
+		);
+	});
 });

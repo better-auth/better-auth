@@ -79,6 +79,7 @@ type PrismaClientInternal = {
 		findMany: (data: any) => Promise<any>;
 		update: (data: any) => Promise<any>;
 		updateMany: (data: any) => Promise<any>;
+		updateManyAndReturn?: (data: any) => Promise<any[]>;
 		delete: (data: any) => Promise<any>;
 		[key: string]: any;
 	};
@@ -815,12 +816,54 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						data[field] = { increment: delta };
 					}
 
-					// `prisma.model.update` requires a WhereUniqueInput and returns the
-					// mutated row. When the caller keys on the primary key we update in a
-					// single round trip; otherwise we resolve the target id inside a
-					// transaction and update by id. Either way the original guard stays in
-					// the where, so a racer that invalidated it (e.g. remaining dropped to
-					// 0) yields P2025 and we report no mutation.
+					// `prisma.model.update` requires a WhereUniqueInput and logs a P2025
+					// error before throwing whenever a concurrent guard misses (for
+					// example during API-key rate-limit window resets). On providers
+					// with RETURNING support, `updateManyAndReturn` keyed on the primary
+					// key still mutates at most one row in a single atomic statement and
+					// returns `[]` cleanly on a guard miss without triggering P2025.
+					const supportsUpdateManyAndReturn =
+						config.provider === "postgresql" ||
+						config.provider === "cockroachdb" ||
+						config.provider === "sqlite";
+
+					const runKeyedIncrement = async (
+						delegate: PrismaClientInternal[string],
+						keyedWhere: Where[],
+					) => {
+						if (
+							supportsUpdateManyAndReturn &&
+							typeof delegate.updateManyAndReturn === "function"
+						) {
+							const whereClause = convertWhereClause({
+								model: modelKey,
+								where: keyedWhere,
+								action: "updateMany",
+							});
+							const rows = await delegate.updateManyAndReturn({
+								where: whereClause,
+								data,
+							});
+							return (rows?.[0] as any) ?? null;
+						}
+
+						const whereClause = convertWhereClause({
+							model: modelKey,
+							where: keyedWhere,
+							action: "update",
+						});
+						try {
+							const row = await delegate.update({
+								where: whereClause,
+								data,
+							});
+							return (row as any) ?? null;
+						} catch (e: any) {
+							if (isPrismaNotFoundError(e)) return null;
+							throw e;
+						}
+					};
+
 					// Only a case-sensitive AND eq on id can stay a flat key for update().
 					const hasIdField = where?.some(
 						(w) =>
@@ -830,21 +873,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							!isInsensitiveForPrisma(w),
 					);
 					if (hasIdField) {
-						const whereClause = convertWhereClause({
-							model: modelKey,
-							where,
-							action: "update",
-						});
-						try {
-							const row = await db[model].update({
-								where: whereClause,
-								data,
-							});
-							return (row as any) ?? null;
-						} catch (e: any) {
-							if (isPrismaNotFoundError(e)) return null;
-							throw e;
-						}
+						return runKeyedIncrement(db[model], where);
 					}
 
 					const findWhere = convertWhereClause({
@@ -857,29 +886,16 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							where: findWhere,
 						});
 						if (!target) return null;
-						try {
-							const row = await (tx as any)[model].update({
-								where: convertWhereClause({
-									model: modelKey,
-									where: [
-										...where,
-										{
-											field: "id",
-											value: (target as any).id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
-									],
-									action: "update",
-								}),
-								data,
-							});
-							return (row as any) ?? null;
-						} catch (e: any) {
-							if (isPrismaNotFoundError(e)) return null;
-							throw e;
-						}
+						return runKeyedIncrement((tx as any)[model], [
+							...where,
+							{
+								field: "id",
+								value: (target as any).id,
+								operator: "eq",
+								connector: "AND",
+								mode: "sensitive",
+							},
+						]);
 					};
 
 					return inTransaction || typeof db.$transaction !== "function"
