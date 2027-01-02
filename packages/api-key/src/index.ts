@@ -254,7 +254,7 @@ export function apiKey(
 									apiKey.expiresAt ||
 									getDate(
 										ctx.context.options.session?.expiresIn || 60 * 60 * 24 * 7, // 7 days
-										"ms",
+										"sec",
 									),
 							},
 						};

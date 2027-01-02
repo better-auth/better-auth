@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GitHubReader } from "../src/github.ts";
 import {
 	collectEntries,
@@ -592,6 +592,63 @@ describe("release changeset collection", () => {
 				},
 				{
 					rewriteKey: "pr-42:second-intent",
+					commitAuthors: ["octocat", "jane-doe"],
+				},
+			]);
+		} finally {
+			process.chdir(cwd);
+			rmSync(fixture.workspace, { recursive: true });
+		}
+	});
+
+	it("does not credit bots or AI agents", async () => {
+		const fixture = createReleaseWithFollowUpCommit();
+		const github: GitHubReader = {
+			async getPullRequest(number) {
+				return {
+					number,
+					title: "fix(session): require explicit migration",
+					body: "",
+					author: "Copilot",
+					headRef: "fix-session",
+					baseRef: "main",
+					labels: [],
+					isFork: false,
+					changedFiles: ["packages/better-auth/src/session.ts"],
+					addedFiles: [],
+					diff: "",
+				};
+			},
+			async getCommitAuthors() {
+				return ["octocat", "claude", "cubic-dev-ai[bot]", "jane-doe"];
+			},
+			async getReleaseBody() {
+				return null;
+			},
+		};
+		const cwd = process.cwd();
+		// collect.ts caches pull requests per module, and earlier tests cached #42.
+		vi.resetModules();
+		const { collectEntries } = await import("../src/release-notes/collect.ts");
+		try {
+			process.chdir(fixture.workspace);
+			const entries = await collectEntries(
+				github,
+				"2.0.0",
+				"HEAD",
+				fixture.commitRef,
+			);
+
+			expect(
+				entries.map(({ title, author, commitAuthors }) => ({
+					title,
+					author,
+					commitAuthors,
+				})),
+			).toEqual([
+				{
+					title: "fix(session): require explicit migration",
+					author: "unknown",
 					commitAuthors: ["octocat", "jane-doe"],
 				},
 			]);

@@ -122,6 +122,22 @@ This page contains frequently asked questions, common issues, and other helpful 
     You can learn more in our <Link href="/docs/concepts/typescript#typescript-config">TypeScript docs</Link>.
   </Accordion>
 
+  <Accordion id="skiplibcheck-false" title="Type errors from Better Auth with `skipLibCheck: false`">
+    With `skipLibCheck: false`, TypeScript also checks Better Auth's declaration files, which reference types from runtimes you may not use. This can cause errors such as `Cannot find module 'bun:sqlite'`.
+
+    As a workaround, set `skipLibCheck` to `true`:
+
+    ```json title="tsconfig.json"
+    {
+      "compilerOptions": {
+        "skipLibCheck": true
+      }
+    }
+    ```
+
+    Your application code is still type-checked, but type errors in other dependencies' declaration files are hidden too. Follow [#11143](https://github.com/better-auth/better-auth/issues/11143) for progress.
+  </Accordion>
+
   <Accordion id="can-i-remove-name-image-or-email-fields-from-the-user-table" title="Can I remove `name`, `image`, or `email` fields from the user table?">
     At this time, you can't remove the `name`, `image`, or `email` fields from the user table.
 

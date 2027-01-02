@@ -382,6 +382,7 @@ describe("i18n plugin", async () => {
 			const expectedLocales = [
 				"ar",
 				"bn",
+				"ca",
 				"de",
 				"en",
 				"es",
