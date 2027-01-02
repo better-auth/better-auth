@@ -66,7 +66,16 @@ export const callbackOAuth = createAuthEndpoint(
 				}
 			}
 
-			const redirectURL = `${c.context.baseURL}/callback/${c.params.id}?${params.toString()}`;
+			// Send the GET to the provider's configured redirect URI when set, so
+			// it lands on the origin that holds the state cookie (e.g. behind a
+			// proxy on another origin than `baseURL`).
+			const provider = await getAwaitableValue(c.context.socialProviders, {
+				value: c.params.id,
+			});
+			const configuredRedirectURI = provider?.options?.redirectURI;
+			const redirectURL = configuredRedirectURI
+				? appendQueryParams(configuredRedirectURI, params)
+				: `${c.context.baseURL}/callback/${c.params.id}?${params.toString()}`;
 			throw c.redirect(redirectURL);
 		}
 
