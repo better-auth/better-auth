@@ -926,10 +926,15 @@ export const createInternalAdapter = (
 		updateSession: async (
 			sessionToken: string,
 			session: Partial<Session> & Record<string, any>,
+			guard?: Where[] | undefined,
 		) => {
+			const where: Where[] = [
+				{ field: "token", value: sessionToken },
+				...(guard ?? []),
+			];
 			const updatedSession = await updateWithHooks<Session>(
 				session,
-				[{ field: "token", value: sessionToken }],
+				where,
 				"session",
 				secondaryStorage
 					? {
@@ -944,6 +949,16 @@ export const createInternalAdapter = (
 									user: User;
 								}>(currentSession);
 								if (!parsedSession) return null;
+								if (
+									guard?.some((clause) => {
+										const current = (
+											parsedSession.session as Record<string, unknown>
+										)[clause.field];
+										return current !== clause.value;
+									})
+								) {
+									return null;
+								}
 
 								const mergedSession = {
 									...parsedSession.session,
@@ -967,6 +982,29 @@ export const createInternalAdapter = (
 								const sessionTTL = getTTLSeconds(expiresMs, now);
 
 								if (sessionTTL > 0) {
+									// Re-read immediately before the write. A team switch can
+									// land after the guard above was checked.
+									if (guard?.length) {
+										const latestSession =
+											await secondaryStorage.get(sessionToken);
+										const latest = latestSession
+											? safeJSONParse<{
+													session: Session;
+													user: User;
+												}>(latestSession)
+											: null;
+										if (
+											!latest ||
+											guard.some((clause) => {
+												const current = (
+													latest.session as Record<string, unknown>
+												)[clause.field];
+												return current !== clause.value;
+											})
+										) {
+											return null;
+										}
+									}
 									await secondaryStorage.set(
 										sessionToken,
 										JSON.stringify({
