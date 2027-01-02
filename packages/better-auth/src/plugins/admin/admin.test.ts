@@ -369,7 +369,7 @@ describe("Admin plugin", async () => {
 	});
 
 	it("should allow to filter users by role", async () => {
-		await client.admin.listUsers({
+		const res = await client.admin.listUsers({
 			query: {
 				filterValue: "admin",
 				filterField: "role",
@@ -379,6 +379,10 @@ describe("Admin plugin", async () => {
 				headers: adminHeaders,
 			},
 		});
+		expect(res.error).toBeNull();
+		expect(res.data?.users.length).toBe(1);
+		expect(res.data?.users[0]?.role).toBe("admin");
+		expect(res.data?.total).toBe(1);
 	});
 
 	/**

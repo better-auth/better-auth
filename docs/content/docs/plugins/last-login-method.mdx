@@ -384,6 +384,8 @@ The plugin automatically detects the method from these endpoints:
 * `/passkey/verify-authentication` - Passkey sign in, recorded as `"passkey"`
 * `/magic-link/verify` - Magic link sign in, recorded as `"magic-link"`
 * `/sign-in/email-otp` - Email OTP sign in, recorded as `"email-otp"`
+* `/sign-in/username` - Username sign in, recorded as `"username"`
+* `/sign-in/phone-number` - Phone number sign in, recorded as `"phone-number"`
 
 ## Cross-Domain Support
 
@@ -492,7 +494,7 @@ When using Better Auth with Expo, make sure to import the client plugin from `@b
 
 ```ts
 import { createAuthClient } from "better-auth/react"
-import { expoClient } from "@better-auth/expo"
+import { expoClient } from "@better-auth/expo/client"
 import { lastLoginMethodClient } from "@better-auth/expo/plugins" // [!code highlight]
 import * as SecureStore from "expo-secure-store"
 
@@ -505,7 +507,7 @@ export const authClient = createAuthClient({
     }),
     lastLoginMethodClient({
       storagePrefix: "myapp",
-      storage: SecureStorage,
+      storage: SecureStore,
     })
   ]
 })

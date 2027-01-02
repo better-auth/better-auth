@@ -1,5 +1,50 @@
 # better-auth
 
+## 1.7.32
+
+### Patch Changes
+
+- [#13592](https://github.com/better-auth/better-auth/pull/13592) [`bd4a281`](https://github.com/better-auth/better-auth/commit/bd4a281c06d49ace8ae94ce71f07b6c300ec1fa5) Thanks [@kostis500](https://github.com/kostis500)! - Signing in with Ethereum from an anonymous session now links the anonymous account: `onLinkAccount` is called and the anonymous user is deleted, as with the other sign-in methods.
+
+- [#11614](https://github.com/better-auth/better-auth/pull/11614) [`e1f666d`](https://github.com/better-auth/better-auth/commit/e1f666dd6ae60964c7db8ad9abe6a50b4fd53e02) Thanks [@gwendall](https://github.com/gwendall)! - Fix the OpenAPI document generated with the anonymous plugin: the `400` response of `/delete-anonymous-user` declared `required` next to its schema instead of inside it, which made the document fail OpenAPI 3.1 validation.
+
+- [#13044](https://github.com/better-auth/better-auth/pull/13044) [`4e16297`](https://github.com/better-auth/better-auth/commit/4e1629720e58541f65902606f2be3862bcc7a0fc) Thanks [@SferaDev](https://github.com/SferaDev)! - Social sign-in now returns the `Unable to create verification` error when the verification record cannot be written, instead of throwing the raw database error.
+
+- [#11399](https://github.com/better-auth/better-auth/pull/11399) [`92132d8`](https://github.com/better-auth/better-auth/commit/92132d81cd99b54b9e6bf549c5c4de7896c8956d) Thanks [@XXMOHAMED012](https://github.com/XXMOHAMED012)! - Email OTP `verifyEmail` no longer signs in or re-verifies an account whose email is already verified. Use `signIn.emailOtp` to sign in with a code.
+
+- [#13170](https://github.com/better-auth/better-auth/pull/13170) [`46cb2f0`](https://github.com/better-auth/better-auth/commit/46cb2f0a96bd62c9c789bcb11dd862da378dc14c) Thanks [@khaledmoayad](https://github.com/khaledmoayad)! - Client plugins no longer stop other plugins from refreshing their state after an auth call when one plugin listens for a signal it never registered.
+
+- [#13589](https://github.com/better-auth/better-auth/pull/13589) [`e12f106`](https://github.com/better-auth/better-auth/commit/e12f106bfc37be2c86f0da48cb67a1bfb5f58d0e) Thanks [@kostis500](https://github.com/kostis500)! - `databaseHooks` receive `null` as their context again when they run outside a request, such as in a seed script. Since 1.7.2 they received `undefined`, so a `ctx === null` check no longer matched.
+
+- [#11975](https://github.com/better-auth/better-auth/pull/11975) [`9488e7a`](https://github.com/better-auth/better-auth/commit/9488e7acc1c1fa6e8703fc2b6af582de13ea4df3) Thanks [@XXMOHAMED012](https://github.com/XXMOHAMED012)! - Resetting a password with an email OTP now verifies the email even when `onPasswordReset` throws, and, with adapter transactions enabled, a failed `emailVerified` write no longer leaves the new password in place. `onPasswordReset` receives the updated user.
+
+- [#13555](https://github.com/better-auth/better-auth/pull/13555) [`7da22ad`](https://github.com/better-auth/better-auth/commit/7da22ade25493792f550ff343969f021d97ee5ec) Thanks [@bytaesu](https://github.com/bytaesu)! - The endpoint conflict check now reports only routes the HTTP router serves. It ignores endpoints a later plugin replaces under the same key and server-only endpoints, and lists only the plugins whose methods conflict.
+
+- [#13555](https://github.com/better-auth/better-auth/pull/13555) [`7da22ad`](https://github.com/better-auth/better-auth/commit/7da22ade25493792f550ff343969f021d97ee5ec) Thanks [@bytaesu](https://github.com/bytaesu)! - Better Auth warns when a plugin replaces another plugin's endpoint under the same key with a different route.
+
+- [#12455](https://github.com/better-auth/better-auth/pull/12455) [`02b3578`](https://github.com/better-auth/better-auth/commit/02b3578af8e63a51b3f91648b084c038122085cb) Thanks [@elisiopinheiro](https://github.com/elisiopinheiro)! - `auth.api.getAccessToken()`, `auth.api.accountInfo()` and `auth.api.refreshToken()` now keep the original provider or database error as `error.cause` when a token refresh fails, so server code can tell a transient provider failure (5xx, network error) from a rejected refresh token. The HTTP response is unchanged.
+
+- [#13594](https://github.com/better-auth/better-auth/pull/13594) [`0fde9c0`](https://github.com/better-auth/better-auth/commit/0fde9c0e94b1cf688d81f1aa961f93f73035e2eb) Thanks [@bytaesu](https://github.com/bytaesu)! - Keep optional `user` and `session` fields optional in client types for custom sessions and plugin responses that include `redirect` or `token`.
+
+- [#12804](https://github.com/better-auth/better-auth/pull/12804) [`2d21c77`](https://github.com/better-auth/better-auth/commit/2d21c77580b093f409fca4570e563c67a314ebb9) Thanks [@helixnebulatech](https://github.com/helixnebulatech)! - The missing client IP warning is no longer logged for paths whose custom rate limit rule is `false`, so it now appears only when a rate-limited request has no client IP.
+
+- [#12939](https://github.com/better-auth/better-auth/pull/12939) [`503b3ef`](https://github.com/better-auth/better-auth/commit/503b3ef6a1401b99d562783b068bf0e95415c1f9) Thanks [@sebdanielsson](https://github.com/sebdanielsson)! - `@types/react` is now an optional peer dependency, so the `better-auth/react` types resolve under package layouts that don't hoist it, such as pnpm with `hoist: false` or its global virtual store, and Yarn PnP. Before, `tsc` reported TS7016 for `react` with `skipLibCheck: false`, and with `skipLibCheck: true` the `deps` option of `useStore` was typed as `any`.
+
+- [#12931](https://github.com/better-auth/better-auth/pull/12931) [`a099ddb`](https://github.com/better-auth/better-auth/commit/a099ddb257c8224f710d6cde232dac860079076c) Thanks [@bhupendpatil](https://github.com/bhupendpatil)! - Fixed cached sessions in secondary storage being stored without an expiry when a user update refreshed a session with less than a second left.
+
+- [#12311](https://github.com/better-auth/better-auth/pull/12311) [`b15d1a7`](https://github.com/better-auth/better-auth/commit/b15d1a7057a2623f9cd147ce5b2d1cea8c8dd84b) Thanks [@AryaKesharwani](https://github.com/AryaKesharwani)! - Record username and phone number sign-ins in the last-login-method plugin. `/sign-in/username` is stored as `username` and `/sign-in/phone-number` as `phone-number`, in the cookie and in the database when `storeInDatabase` is on.
+
+- [#12637](https://github.com/better-auth/better-auth/pull/12637) [`624085f`](https://github.com/better-auth/better-auth/commit/624085f15891d9f5bdbc0925a2c12d2fa12cf528) Thanks [@alphaNumericEntity](https://github.com/alphaNumericEntity)! - `/two-factor/get-totp-uri` (`auth.api.getTOTPURI`) now uses the `issuer` option of the `twoFactor` plugin. Before, it ignored that option and always used `appName`, so the URI it returned named a different issuer than the one from `/two-factor/enable`, and a QR code built from it showed the wrong name in authenticator apps. An `issuer` passed in the body of a single `/two-factor/enable` request is not stored, so `get-totp-uri` cannot return it and still uses the plugin option.
+
+- Updated dependencies [[`96a11e7`](https://github.com/better-auth/better-auth/commit/96a11e7e5713c242fc4e9b9c32c3925e656480a7), [`de8ab19`](https://github.com/better-auth/better-auth/commit/de8ab19511caf0571afbfaddf8920705f8ca3c69), [`52fab01`](https://github.com/better-auth/better-auth/commit/52fab016a7663af0c6f312fa9ecabcb91f57e316), [`9b9c91f`](https://github.com/better-auth/better-auth/commit/9b9c91f7ffdba57e695eae05e663ef4231b5e120), [`9b9c91f`](https://github.com/better-auth/better-auth/commit/9b9c91f7ffdba57e695eae05e663ef4231b5e120)]:
+  - @better-auth/core@1.7.32
+  - @better-auth/drizzle-adapter@1.7.32
+  - @better-auth/memory-adapter@1.7.32
+  - @better-auth/kysely-adapter@1.7.32
+  - @better-auth/mongo-adapter@1.7.32
+  - @better-auth/prisma-adapter@1.7.32
+  - @better-auth/telemetry@1.7.32
+
 ## 1.7.31
 
 ### Patch Changes
