@@ -7,7 +7,7 @@ import {
 	ATTR_HTTP_ROUTE,
 	ATTR_OPERATION_ID,
 } from "@better-auth/core/instrumentation";
-import { trace } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import {
 	InMemorySpanExporter,
@@ -23,7 +23,7 @@ import {
 	it,
 	vi,
 } from "vitest";
-import { createAuthMiddleware } from "./api";
+import { APIError, createAuthMiddleware } from "./api";
 import { getTestInstance } from "./test-utils";
 
 let exporter: InMemorySpanExporter;
@@ -63,8 +63,8 @@ async function createTestInstance(options: BetterAuthOptions = {}) {
 			before: createAuthMiddleware(async () => {}),
 			after: createAuthMiddleware(async () => {}),
 		},
-		plugins: [otelPlugin],
 		...options,
+		plugins: [otelPlugin, ...(options.plugins ?? [])],
 	});
 }
 
@@ -83,11 +83,13 @@ describe("endpoints instrumentation", () => {
 		provider = new NodeTracerProvider({
 			spanProcessors: [new SimpleSpanProcessor(exporter)],
 		});
-		trace.setGlobalTracerProvider(provider);
+		provider.register();
 	});
 
 	afterAll(async () => {
 		await provider.shutdown();
+		context.disable();
+		trace.disable();
 	});
 
 	beforeEach(() => {
@@ -262,5 +264,348 @@ describe("endpoints instrumentation", () => {
 			(s) => s.name === "GET /route-with-params/:slug",
 		);
 		expect(span.attributes[ATTR_HTTP_ROUTE]).toBe("/route-with-params/:slug");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/9269
+	 */
+	describe("HTTP lifecycle root span", () => {
+		it("emits a root span with 429 status when rate limiting rejects a request", async () => {
+			const instance = await createTestInstance({
+				rateLimit: {
+					enabled: true,
+					window: 60,
+					max: 1,
+					customRules: {
+						"/get-session": {
+							window: 60,
+							max: 1,
+						},
+					},
+				},
+			});
+
+			const first = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+					headers: { "x-forwarded-for": "203.0.113.10" },
+				}),
+			);
+			expect(first.status).toBe(200);
+			exporter.reset();
+
+			const limited = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+					headers: { "x-forwarded-for": "203.0.113.10" },
+				}),
+			);
+			expect(limited.status).toBe(429);
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/get-session",
+				[ATTR_OPERATION_ID]: "getSession",
+				[ATTR_HTTP_RESPONSE_STATUS_CODE]: 429,
+			});
+		});
+
+		it("emits a root span with 404 status for disabled paths", async () => {
+			const instance = await createTestInstance({
+				disabledPaths: ["/get-session"],
+			});
+
+			const res = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					method: "GET",
+				}),
+			);
+			expect(res.status).toBe(404);
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/get-session",
+				[ATTR_HTTP_RESPONSE_STATUS_CODE]: 404,
+			});
+		});
+
+		it("parents onRequest and onResponse plugin spans under the root request span", async () => {
+			const instance = await createTestInstance();
+			await instance.client.getSession();
+
+			const rootSpan = await waitForSpan((s) => s.name === "GET /get-session");
+			const onRequestSpan = await waitForSpan(
+				(s) => s.name === "onRequest test-plugin",
+			);
+			const onResponseSpan = await waitForSpan(
+				(s) => s.name === "onResponse test-plugin",
+			);
+
+			expect(rootSpan.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]).toBe(200);
+			expect(onRequestSpan.parentSpanContext?.spanId).toBe(
+				rootSpan.spanContext().spanId,
+			);
+			expect(onResponseSpan.parentSpanContext?.spanId).toBe(
+				rootSpan.spanContext().spanId,
+			);
+			expect(onRequestSpan.spanContext().traceId).toBe(
+				rootSpan.spanContext().traceId,
+			);
+			expect(onResponseSpan.spanContext().traceId).toBe(
+				rootSpan.spanContext().traceId,
+			);
+		});
+
+		it("records error status on the root span when rate-limit storage throws in onRequest", async () => {
+			const instance = await createTestInstance({
+				rateLimit: {
+					enabled: true,
+					customStorage: {
+						consume: async () => {
+							throw new Error("rate limit store unavailable");
+						},
+					},
+				},
+			});
+
+			await expect(
+				instance.auth.handler(
+					new Request("http://localhost:3000/api/auth/get-session", {
+						method: "GET",
+						headers: { "x-forwarded-for": "203.0.113.11" },
+					}),
+				),
+			).rejects.toThrow("rate limit store unavailable");
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.status).toMatchObject({
+				code: 2,
+				message: "rate limit store unavailable",
+			});
+		});
+
+		it("still emits a span for direct auth.api calls outside the HTTP router", async () => {
+			const instance = await createTestInstance();
+			await instance.auth.api.getSession({ headers: new Headers() });
+
+			const span = await waitForSpan((s) => s.name === "GET /get-session");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/get-session",
+				[ATTR_OPERATION_ID]: "getSession",
+			});
+		});
+
+		it("does not let middleware auth.api calls steal or mislabel the root request span", async () => {
+			let instance!: Awaited<ReturnType<typeof createTestInstance>>;
+			const targetPlugin: BetterAuthPlugin = {
+				id: "middleware-nested-api-test",
+				endpoints: {
+					nestedTarget: createAuthEndpoint(
+						"/nested-target",
+						{ method: "GET" },
+						async (ctx) => ctx.json({ ok: true }),
+					),
+				},
+				middlewares: [
+					{
+						path: "/nested-target",
+						middleware: createAuthMiddleware(async (ctx) => {
+							await instance.auth.api.getSession({
+								headers: ctx.headers ?? new Headers(),
+								request: ctx.request,
+								asResponse: false,
+							});
+						}),
+					},
+				],
+			};
+
+			instance = await createTestInstance({
+				plugins: [targetPlugin],
+			});
+
+			const res = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/nested-target", {
+					method: "GET",
+				}),
+			);
+			expect(res.status).toBe(200);
+
+			const rootSpan = await waitForSpan(
+				(s) => s.name === "GET /nested-target",
+			);
+			const middlewareSpan = await waitForSpan(
+				(s) =>
+					s.attributes[ATTR_CONTEXT] === "plugin:middleware-nested-api-test",
+			);
+			const nestedSessionSpan = await waitForSpan(
+				(s) => s.name === "GET /get-session",
+			);
+
+			expect(
+				exporter
+					.getFinishedSpans()
+					.filter((s) => s.name === "GET /nested-target"),
+			).toHaveLength(1);
+			expect(rootSpan.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/nested-target",
+				[ATTR_OPERATION_ID]: "nestedTarget",
+				[ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
+			});
+			expect(middlewareSpan.parentSpanContext?.spanId).toBe(
+				rootSpan.spanContext().spanId,
+			);
+			expect(nestedSessionSpan.parentSpanContext?.spanId).toBe(
+				middlewareSpan.spanContext().spanId,
+			);
+			expect(nestedSessionSpan.spanContext().traceId).toBe(
+				rootSpan.spanContext().traceId,
+			);
+		});
+
+		it("matches catch-all wildcard routes on rate-limited early exits", async () => {
+			const wildcardPlugin: BetterAuthPlugin = {
+				id: "wildcard-route-test",
+				endpoints: {
+					getFile: createAuthEndpoint(
+						"/files/**",
+						{ method: "GET" },
+						async (ctx) => ctx.json({ ok: true }),
+					),
+				},
+			};
+
+			const instance = await createTestInstance({
+				plugins: [wildcardPlugin],
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/files/a/b": {
+							window: 60,
+							max: 1,
+						},
+					},
+				},
+			});
+
+			const first = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/files/a/b", {
+					method: "GET",
+					headers: { "x-forwarded-for": "203.0.113.12" },
+				}),
+			);
+			expect(first.status).toBe(200);
+			exporter.reset();
+
+			const limited = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/files/a/b", {
+					method: "GET",
+					headers: { "x-forwarded-for": "203.0.113.12" },
+				}),
+			);
+			expect(limited.status).toBe(429);
+
+			const span = await waitForSpan((s) => s.name === "GET /files/**");
+			expect(span.attributes).toMatchObject({
+				[ATTR_HTTP_ROUTE]: "/files/**",
+				[ATTR_OPERATION_ID]: "getFile",
+				[ATTR_HTTP_RESPONSE_STATUS_CODE]: 429,
+			});
+		});
+
+		it("does not attribute trailing-slash 404 requests to non-trailing-slash routes", async () => {
+			const instance = await createTestInstance();
+
+			const res = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/ok/", {
+					method: "GET",
+				}),
+			);
+			expect(res.status).toBe(404);
+
+			const span = await waitForSpan((s) => s.name === "GET");
+			expect(span.attributes[ATTR_HTTP_ROUTE]).toBeUndefined();
+			expect(span.attributes[ATTR_OPERATION_ID]).toBeUndefined();
+			expect(span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]).toBe(404);
+		});
+
+		it("records exception and error status on the root span when a before hook throws an APIError", async () => {
+			const failingHookPlugin: BetterAuthPlugin = {
+				id: "failing-before-hook-test",
+				hooks: {
+					before: [
+						{
+							matcher: (ctx) => ctx.path === "/ok",
+							handler: createAuthMiddleware(async () => {
+								throw new APIError("BAD_REQUEST", {
+									message: "blocked by hook",
+								});
+							}),
+						},
+					],
+				},
+			};
+
+			const instance = await createTestInstance({
+				plugins: [failingHookPlugin],
+			});
+
+			const res = await instance.auth.handler(
+				new Request("http://localhost:3000/api/auth/ok", {
+					method: "GET",
+				}),
+			);
+			expect(res.status).toBe(400);
+
+			const span = await waitForSpan((s) => s.name === "GET /ok");
+			expect(span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]).toBe(400);
+			expect(span.status).toMatchObject({
+				code: 2,
+				message: "blocked by hook",
+			});
+			expect(span.events.some((event) => event.name === "exception")).toBe(
+				true,
+			);
+		});
+
+		it("still records an onResponse error after a before hook throws a redirect", async () => {
+			const redirectThenFailPlugin: BetterAuthPlugin = {
+				id: "redirect-then-onresponse-error-test",
+				hooks: {
+					before: [
+						{
+							matcher: (ctx) => ctx.path === "/ok",
+							handler: createAuthMiddleware(async (ctx) => {
+								throw ctx.redirect("http://localhost:3000/after-redirect");
+							}),
+						},
+					],
+				},
+				async onResponse() {
+					throw new Error("onResponse failed after redirect");
+				},
+			};
+
+			const instance = await createTestInstance({
+				plugins: [redirectThenFailPlugin],
+			});
+
+			await expect(
+				instance.auth.handler(
+					new Request("http://localhost:3000/api/auth/ok", {
+						method: "GET",
+					}),
+				),
+			).rejects.toThrow("onResponse failed after redirect");
+
+			const span = await waitForSpan((s) => s.name === "GET /ok");
+			expect(span.status).toMatchObject({
+				code: 2,
+				message: "onResponse failed after redirect",
+			});
+			expect(span.events.some((event) => event.name === "exception")).toBe(
+				true,
+			);
+		});
 	});
 });

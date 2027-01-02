@@ -14,7 +14,7 @@ import {
 	it,
 	vi,
 } from "vitest";
-import { createWithSpan, withSpan } from ".";
+import { createWithSpan, recordSpanError, withSpan } from ".";
 import { getOpenTelemetryAPI } from "./api";
 import { ATTR_DB_COLLECTION_NAME, ATTR_DB_OPERATION_NAME } from "./attributes";
 
@@ -252,6 +252,55 @@ describe("instrumentation", () => {
 
 		const span = await waitForSpan((s) => s.name === "test.apierror.404");
 		expect(span.status.code).toBe(2); // SpanStatusCode.ERROR
+	});
+
+	it("marks a rethrown redirect as OK when ending the span after recordSpanError", async () => {
+		const redirectError = Object.assign(new Error("Found"), {
+			name: "APIError",
+			statusCode: 302,
+		});
+
+		await expect(
+			withSpan("test.redirect.dedup", {}, async (span) => {
+				recordSpanError(span, redirectError);
+				throw redirectError;
+			}),
+		).rejects.toThrow();
+
+		const span = await waitForSpan((s) => s.name === "test.redirect.dedup");
+		expect(span.status.code).toBe(1); // SpanStatusCode.OK
+		expect(span.attributes["http.response.status_code"]).toBe(302);
+		expect(span.events).toHaveLength(0);
+	});
+
+	it("does not record duplicate exceptions when the same error is rethrown out of withSpan", async () => {
+		const err = new Error("rethrown failure");
+
+		await expect(
+			withSpan("test.error.dedup", {}, async (span) => {
+				recordSpanError(span, err);
+				throw err;
+			}),
+		).rejects.toThrow("rethrown failure");
+
+		const span = await waitForSpan((s) => s.name === "test.error.dedup");
+		expect(span.status).toMatchObject({
+			code: 2,
+			message: "rethrown failure",
+		});
+		expect(span.events.filter((e) => e.name === "exception")).toHaveLength(1);
+	});
+
+	it("records error status when an async callback rejects with undefined", async () => {
+		await expect(
+			withSpan("test.error.undefined", {}, async () => Promise.reject()),
+		).rejects.toBeUndefined();
+
+		const span = await waitForSpan((s) => s.name === "test.error.undefined");
+		expect(span.status).toMatchObject({
+			code: 2,
+			message: "undefined",
+		});
 	});
 
 	it("withSpan runs without throwing when the package fails to load", async () => {

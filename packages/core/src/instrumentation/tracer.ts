@@ -2,7 +2,8 @@ import type { Span } from "@opentelemetry/api";
 import type { BetterAuthOptions } from "../types";
 import { getOpenTelemetryAPI } from "./api";
 import { ATTR_HTTP_RESPONSE_STATUS_CODE } from "./attributes";
-import { noopWithSpan } from "./noop";
+import type { ActiveSpan } from "./noop";
+import { noopActiveSpan, noopWithSpan } from "./noop";
 
 const INSTRUMENTATION_SCOPE = "better-auth";
 const INSTRUMENTATION_VERSION = import.meta.env?.BETTER_AUTH_VERSION ?? "1.0.0";
@@ -26,14 +27,36 @@ function isRedirectError(err: unknown): boolean {
 	return false;
 }
 
-function endSpanWithError(span: Span, err: unknown) {
+const lastRecordedErrorBySpan = new WeakMap<ActiveSpan, unknown>();
+
+function applySpanError(
+	span: ActiveSpan,
+	err: unknown,
+	markRedirectOk: boolean,
+): void {
+	if (span === noopActiveSpan) {
+		return;
+	}
+	if (
+		lastRecordedErrorBySpan.has(span) &&
+		lastRecordedErrorBySpan.get(span) === err
+	) {
+		if (markRedirectOk && isRedirectError(err)) {
+			const { SpanStatusCode } = getOpenTelemetryAPI();
+			span.setStatus({ code: SpanStatusCode.OK });
+		}
+		return;
+	}
+	lastRecordedErrorBySpan.set(span, err);
 	const { SpanStatusCode } = getOpenTelemetryAPI();
 	if (isRedirectError(err)) {
 		span.setAttribute(
 			ATTR_HTTP_RESPONSE_STATUS_CODE,
 			(err as { statusCode: number }).statusCode,
 		);
-		span.setStatus({ code: SpanStatusCode.OK });
+		if (markRedirectOk) {
+			span.setStatus({ code: SpanStatusCode.OK });
+		}
 	} else {
 		span.recordException(err as Error);
 		span.setStatus({
@@ -41,6 +64,21 @@ function endSpanWithError(span: Span, err: unknown) {
 			message: String((err as Error)?.message ?? err),
 		});
 	}
+}
+
+/**
+ * Records an error on an active span without ending it. Deduplicates against
+ * the most recently recorded error on `span` so an error rethrown out of
+ * `withSpan` is not recorded twice, while a later error (e.g. from `onResponse`
+ * after a redirect) can still mark the root span as failed.
+ */
+export function recordSpanError(span: ActiveSpan, err: unknown): void {
+	applySpanError(span, err, false);
+}
+
+function endSpanWithError(span: Span, err: unknown) {
+	applySpanError(span, err, true);
+	lastRecordedErrorBySpan.delete(span);
 	span.end();
 }
 
@@ -55,17 +93,17 @@ function endSpanWithError(span: Span, err: unknown) {
 export function withSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => T,
+	fn: (span: ActiveSpan) => T,
 ): T;
 export function withSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => Promise<T>,
+	fn: (span: ActiveSpan) => Promise<T>,
 ): Promise<T>;
 export function withSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => T | Promise<T>,
+	fn: (span: ActiveSpan) => T | Promise<T>,
 ): T | Promise<T> {
 	const { trace } = getOpenTelemetryAPI();
 	const tracer = trace.getTracer(
@@ -75,10 +113,11 @@ export function withSpan<T>(
 
 	return tracer.startActiveSpan(name, { attributes }, (span) => {
 		try {
-			const result = fn();
+			const result = fn(span);
 			if (result instanceof Promise) {
 				return result
 					.then((value) => {
+						lastRecordedErrorBySpan.delete(span);
 						span.end();
 						return value;
 					})
@@ -87,6 +126,7 @@ export function withSpan<T>(
 						throw err;
 					}) as Promise<T>;
 			}
+			lastRecordedErrorBySpan.delete(span);
 			span.end();
 			return result;
 		} catch (err) {

@@ -1,4 +1,11 @@
-import type { Span, Tracer } from "@opentelemetry/api";
+import type { Exception, Span, SpanStatus, Tracer } from "@opentelemetry/api";
+
+export interface ActiveSpan {
+	setAttribute(key: string, value: string | number | boolean): void;
+	setStatus(status: SpanStatus): void;
+	recordException(exception: Exception): void;
+	updateName(name: string): void;
+}
 
 export type OpenTelemetryAPI = Pick<
 	typeof import("@opentelemetry/api"),
@@ -47,8 +54,10 @@ function createNoopTracer(noopSpan: Span): Tracer {
 	return { startActiveSpan } as Tracer;
 }
 
+const noopSpan: Span = createNoopSpan();
+
 function createNoopTraceAPI() {
-	const noopTracer = createNoopTracer(createNoopSpan());
+	const noopTracer = createNoopTracer(noopSpan);
 	return {
 		getTracer(_name?: string, _version?: string) {
 			return noopTracer;
@@ -73,23 +82,27 @@ function createNoopOpenTelemetryAPI(): OpenTelemetryAPI {
 export const noopOpenTelemetryAPI: OpenTelemetryAPI =
 	createNoopOpenTelemetryAPI();
 
+export const noopActiveSpan: ActiveSpan = noopSpan;
+
+export function noopRecordSpanError(_span: ActiveSpan, _err: unknown): void {}
+
 /**
  * Executes a function without creating an OpenTelemetry span.
  */
 export function noopWithSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => T,
+	fn: (span: ActiveSpan) => T,
 ): T;
 export function noopWithSpan<T>(
 	name: string,
 	attributes: Record<string, string | number | boolean>,
-	fn: () => Promise<T>,
+	fn: (span: ActiveSpan) => Promise<T>,
 ): Promise<T>;
 export function noopWithSpan<T>(
 	_name: string,
 	_attributes: Record<string, string | number | boolean>,
-	fn: () => T | Promise<T>,
+	fn: (span: ActiveSpan) => T | Promise<T>,
 ): T | Promise<T> {
-	return fn();
+	return fn(noopActiveSpan);
 }
