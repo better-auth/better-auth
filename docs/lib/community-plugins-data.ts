@@ -693,4 +693,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/refgrow.png",
 		},
 	},
+	{
+		name: "better-auth-galantis-engine",
+		url: "https://github.com/GalantisHQ/galantis-engine-better-auth",
+		description:
+			"Sends verification, password reset, magic link, one-time code, two-factor and organization invitation emails through Galantis Engine, and phone number codes on WhatsApp. Test the messages on your own machine, without an account.",
+		author: {
+			name: "Galantis Engine",
+			github: "GalantisHQ",
+			avatar: "https://github.com/GalantisHQ.png",
+		},
+	},
 ];
