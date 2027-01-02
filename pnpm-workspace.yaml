@@ -59,7 +59,6 @@ catalogs:
   tailwind:
     '@tailwindcss/postcss': ^4.3.1
     tailwindcss: ^4.3.1
-    tailwindcss-animate: ^1.0.7
   vitest:
     '@vitest/coverage-istanbul': ^5.1.0
     '@vitest/ui': ^5.1.0

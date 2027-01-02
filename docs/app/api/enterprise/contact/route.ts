@@ -3,7 +3,7 @@ import { Redis } from "@upstash/redis";
 import { NextResponse } from "next/server";
 import { Resend } from "resend";
 import { getClientIP } from "@/lib/ai-chat/rate-limit";
-import { contactSchema, isFreeEmail } from "@/lib/enterprise-contact";
+import { contactSchema, isNonCompanyEmail } from "@/lib/enterprise-contact";
 
 let _ratelimit: Ratelimit | null = null;
 function getRatelimit(): Ratelimit {
@@ -84,7 +84,7 @@ export async function POST(request: Request) {
 
 		const { fullName, email, company, companySize, description } = parsed.data;
 
-		if (isFreeEmail(email)) {
+		if (isNonCompanyEmail(email)) {
 			return NextResponse.json(
 				{ message: "Please use a company email address" },
 				{ status: 422 },

@@ -683,6 +683,17 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
+		name: "@refgrow/better-auth",
+		url: "https://github.com/refgrow/better-auth",
+		description:
+			"Affiliate and referral tracking with Refgrow. Links each new user to the partner who sent them, on every sign-up method, and gives you the partner's code for your checkout.",
+		author: {
+			name: "Refgrow",
+			github: "refgrow",
+			avatar: "https://github.com/refgrow.png",
+		},
+	},
+	{
 		name: "@signupbouncer/better-auth",
 		url: "https://github.com/signupbouncer/signupbouncer-better-auth",
 		description:

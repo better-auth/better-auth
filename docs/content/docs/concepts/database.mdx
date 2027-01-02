@@ -996,10 +996,10 @@ export const auth = betterAuth({
       update: {
         before: async (data, ctx) => {
           // You can access the session from the context object.
-          if (ctx.context.session) {
+          if (ctx?.context.session) {
             console.log(
               "User update initiated by:",
-              ctx.context.session.userId
+              ctx.context.session.session.userId
             );
           }
           return { data };
