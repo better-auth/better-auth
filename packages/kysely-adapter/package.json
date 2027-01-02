@@ -1,6 +1,6 @@
 {
   "name": "@better-auth/kysely-adapter",
-  "version": "1.7.32",
+  "version": "1.7.33",
   "description": "Kysely adapter for Better Auth",
   "type": "module",
   "license": "MIT",

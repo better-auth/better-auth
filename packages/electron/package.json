@@ -1,6 +1,6 @@
 {
   "name": "@better-auth/electron",
-  "version": "1.7.32",
+  "version": "1.7.33",
   "description": "Better Auth integration for Electron applications.",
   "type": "module",
   "license": "MIT",

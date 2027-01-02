@@ -1,5 +1,7 @@
 # @better-auth/telemetry
 
+## 1.7.33
+
 ## 1.7.32
 
 ## 1.7.31
