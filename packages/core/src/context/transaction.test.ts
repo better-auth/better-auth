@@ -7,6 +7,7 @@ import {
 	getCurrentAdapter,
 	getCurrentDBAdapterAsyncLocalStorage,
 	queueAfterTransactionHook,
+	registerInstanceAdapter,
 	runWithAdapter,
 	runWithTransaction,
 } from "./transaction";
@@ -609,6 +610,212 @@ describe("runWithTransaction", () => {
 
 			expect(events).toEqual(["unhandled hook", "handled hook"]);
 			expect(pendingHooks.map(({ handled }) => handled)).toEqual([false, true]);
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13577
+	 */
+	describe("with two auth instances", () => {
+		function createInstance() {
+			const harness = createTransactionHarness();
+			registerInstanceAdapter(harness.adapter);
+			return harness;
+		}
+
+		it("does not return the adapter of another instance", async () => {
+			const a = createInstance();
+			const b = createInstance();
+
+			await runWithAdapter(a.adapter, async () => {
+				expect(await getCurrentAdapter(a.adapter)).toBe(a.adapter);
+				expect(await getCurrentAdapter(b.adapter)).toBe(b.adapter);
+			});
+			await runWithTransaction(a.adapter, async () => {
+				expect(await getCurrentAdapter(a.adapter)).toBe(a.transactionAdapter);
+				expect(await getCurrentAdapter(b.adapter)).toBe(b.adapter);
+			});
+		});
+
+		it("opens a separate transaction and restores the outer one afterwards", async () => {
+			const a = createInstance();
+			const b = createInstance();
+
+			await runWithTransaction(a.adapter, async () => {
+				await runWithTransaction(b.adapter, async () => {
+					expect(await getCurrentAdapter(b.adapter)).toBe(b.transactionAdapter);
+				});
+				expect(await getCurrentAdapter(a.adapter)).toBe(a.transactionAdapter);
+			});
+
+			expect(a.getTransactionCalls()).toBe(1);
+			expect(b.getTransactionCalls()).toBe(1);
+		});
+
+		it("rejoins the outer transactions when the instances call each other again", async () => {
+			const a = createInstance();
+			const b = createInstance();
+			const events: string[] = [];
+			const queue = (name: string) =>
+				queueAfterTransactionHook(async () => {
+					events.push(name);
+				});
+
+			await runWithTransaction(a.adapter, async () => {
+				await runWithTransaction(b.adapter, async () => {
+					await runWithTransaction(a.adapter, async () => {
+						expect(await getCurrentAdapter(a.adapter)).toBe(
+							a.transactionAdapter,
+						);
+						await queue("inner a");
+						await runWithTransaction(b.adapter, async () => {
+							expect(await getCurrentAdapter(b.adapter)).toBe(
+								b.transactionAdapter,
+							);
+							await queue("inner b");
+						});
+					});
+					events.push("b commits");
+				});
+				events.push("a commits");
+			});
+
+			expect(a.getTransactionCalls()).toBe(1);
+			expect(b.getTransactionCalls()).toBe(1);
+			expect(events).toEqual(["b commits", "inner b", "a commits", "inner a"]);
+		});
+
+		it("keeps the hooks of each instance with its own transaction", async () => {
+			const a = createInstance();
+			const b = createInstance();
+			const events: string[] = [];
+			const queue = (name: string) =>
+				queueAfterTransactionHook(async () => {
+					events.push(name);
+				});
+
+			await expect(
+				runWithTransaction(a.adapter, async () => {
+					await queue("a before");
+					await runWithTransaction(b.adapter, () => queue("b"));
+					await queue("a after");
+					throw new Error("a rolls back");
+				}),
+			).rejects.toThrow("a rolls back");
+			expect(events).toEqual(["b"]);
+
+			events.length = 0;
+			await runWithTransaction(a.adapter, async () => {
+				await queue("a before");
+				await runWithTransaction(b.adapter, async () => {
+					await queue("b");
+					throw new Error("b rolls back");
+				}).catch(() => {});
+				await queue("a after");
+			});
+			expect(events).toEqual(["a before", "a after"]);
+		});
+
+		it("queues a hook by the adapter its work was written with", async () => {
+			const a = createInstance();
+			const b = createInstance();
+			const events: string[] = [];
+			const queue = (name: string, adapter: DBAdapter) =>
+				queueAfterTransactionHook(
+					async () => {
+						events.push(name);
+					},
+					{ adapter },
+				);
+
+			await runWithTransaction(a.adapter, async () => {
+				await queue("b without a transaction", b.adapter);
+				await runWithTransaction(b.adapter, async () => {
+					await queue("a from inside b", a.adapter);
+				});
+				events.push("a commits");
+			});
+
+			expect(events).toEqual([
+				"b without a transaction",
+				"a commits",
+				"a from inside b",
+			]);
+		});
+
+		it("treats an adapter replaced during init as the same instance", async () => {
+			const a = createInstance();
+			const wrapped = createTransactionHarness();
+			registerInstanceAdapter(wrapped.adapter, a.adapter);
+
+			await runWithTransaction(wrapped.adapter, async () => {
+				await runWithTransaction(a.adapter, async () => {
+					expect(await getCurrentAdapter(a.adapter)).toBe(
+						wrapped.transactionAdapter,
+					);
+				});
+			});
+
+			expect(a.getTransactionCalls()).toBe(0);
+		});
+
+		it("keeps applying a custom adapter that belongs to no instance", async () => {
+			const a = createInstance();
+			const custom = createTransactionHarness();
+
+			await runWithAdapter(custom.adapter, async () => {
+				expect(await getCurrentAdapter(a.adapter)).toBe(custom.adapter);
+			});
+			await runWithTransaction(custom.adapter, async () => {
+				await runWithTransaction(a.adapter, async () => {
+					expect(await getCurrentAdapter(a.adapter)).toBe(
+						custom.transactionAdapter,
+					);
+				});
+			});
+
+			expect(a.getTransactionCalls()).toBe(0);
+		});
+
+		it("joins an entry without an owner from an older copy of core", async () => {
+			const a = createInstance();
+			const als = await getCurrentDBAdapterAsyncLocalStorage();
+			const adapter = {} as DBTransactionAdapter;
+			const pendingHooks: Array<() => Promise<void>> = [];
+
+			await als.run(
+				{ adapter, pendingHooks, isTransactionActive: true },
+				async () => {
+					await runWithTransaction(a.adapter, async () => {
+						expect(await getCurrentAdapter(a.adapter)).toBe(adapter);
+						await queueAfterTransactionHook(async () => {}, {
+							adapter: a.adapter,
+						});
+					});
+				},
+			);
+
+			expect(a.getTransactionCalls()).toBe(0);
+			expect(pendingHooks).toHaveLength(1);
+		});
+
+		it("does not reach past another instance to an entry without an owner", async () => {
+			const a = createInstance();
+			const b = createInstance();
+			const custom = createTransactionHarness();
+
+			await runWithTransaction(custom.adapter, async () => {
+				await runWithAdapter(b.adapter, async () => {
+					expect(await getCurrentAdapter(a.adapter)).toBe(a.adapter);
+					await runWithTransaction(a.adapter, async () => {
+						expect(await getCurrentAdapter(a.adapter)).toBe(
+							a.transactionAdapter,
+						);
+					});
+				});
+			});
+
+			expect(a.getTransactionCalls()).toBe(1);
 		});
 	});
 

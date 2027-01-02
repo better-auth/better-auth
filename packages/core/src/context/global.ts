@@ -22,6 +22,12 @@ interface BetterAuthGlobal {
 	 * copy created.
 	 */
 	schemaRegistry?: SchemaRegistry;
+	/**
+	 * The auth instance each adapter belongs to, identified by the adapter that
+	 * instance started with. Shared across copies of `@better-auth/core` and
+	 * absent until an instance registers its adapter.
+	 */
+	adapterOwners?: WeakMap<object, object>;
 }
 
 /**

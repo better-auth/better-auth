@@ -769,7 +769,7 @@ async function dispatchVerificationEmail(
 		}
 	};
 	if (deferUntilAfterTransaction) {
-		await queueAfterTransactionHook(send);
+		await queueAfterTransactionHook(send, { adapter: c.context.adapter });
 	} else {
 		await send();
 	}

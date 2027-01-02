@@ -27,6 +27,8 @@ export function getWithHooks(
 ) {
 	const withSpan = createWithSpan(ctx.options);
 	const hooksEntries = ctx.hooks;
+	const queueAfterHook = (hook: () => Promise<void>) =>
+		queueAfterTransactionHook(hook, { adapter });
 	async function createWithHooks<T extends Record<string, any>>(
 		data: T,
 		model: BaseModelNames,
@@ -81,7 +83,7 @@ export function getWithHooks(
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.create?.after;
 			if (toRun) {
-				await queueAfterTransactionHook(async () => {
+				await queueAfterHook(async () => {
 					await withSpan(
 						`db create.after ${model}`,
 						{
@@ -172,7 +174,7 @@ export function getWithHooks(
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.after;
 			if (toRun) {
-				await queueAfterTransactionHook(async () => {
+				await queueAfterHook(async () => {
 					await withSpan(
 						`db update.after ${model}`,
 						{
@@ -248,7 +250,7 @@ export function getWithHooks(
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.after;
 			if (toRun) {
-				await queueAfterTransactionHook(async () => {
+				await queueAfterHook(async () => {
 					await withSpan(
 						`db updateMany.after ${model}`,
 						{
@@ -326,7 +328,7 @@ export function getWithHooks(
 			for (const { source, hooks } of hooksEntries) {
 				const toRun = hooks[model]?.delete?.after;
 				if (toRun) {
-					await queueAfterTransactionHook(async () => {
+					await queueAfterHook(async () => {
 						await withSpan(
 							`db delete.after ${model}`,
 							{
@@ -402,7 +404,7 @@ export function getWithHooks(
 				const toRun = hooks[model]?.delete?.after;
 				if (toRun) {
 					// Queue after hooks to run post-transaction
-					await queueAfterTransactionHook(async () => {
+					await queueAfterHook(async () => {
 						await withSpan(
 							`db delete.after ${model}`,
 							{
@@ -489,7 +491,7 @@ export function getWithHooks(
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.delete?.after;
 			if (toRun) {
-				await queueAfterTransactionHook(async () => {
+				await queueAfterHook(async () => {
 					await withSpan(
 						`db delete.after ${model}`,
 						{
