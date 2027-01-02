@@ -315,7 +315,9 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 					matcher(ctx) {
 						// Generic OAuth providers also sign in through `/sign-in/social`,
 						// so this single path covers them too.
-						return ctx.path === "/sign-in/social";
+						return (
+							ctx.path === "/sign-in/social" || ctx.path === "/sign-in/sso"
+						);
 					},
 					handler: createAuthMiddleware(async (ctx) => {
 						const session = await getSessionFromCtx<{
@@ -346,6 +348,7 @@ export const anonymous = (options?: AnonymousOptions | undefined) => {
 							ctx.path?.startsWith("/passkey/verify-authentication") ||
 							ctx.path?.startsWith("/phone-number/verify") ||
 							ctx.path?.startsWith("/siwe/verify") ||
+							ctx.path?.startsWith("/sso/callback") ||
 							ctx.path?.startsWith("/verify-email") ||
 							false
 						);
