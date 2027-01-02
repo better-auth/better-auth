@@ -2,6 +2,7 @@ import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import type { Prettify } from "better-call";
 import {
+	afterEach,
 	beforeAll,
 	describe,
 	expect,
@@ -2139,6 +2140,88 @@ describe("cancel pending invitations on re-invite", async () => {
 				(i) => i.email === "test9b@test.com" && i.status === "canceled",
 			).length,
 		).toBe(1);
+	});
+});
+
+describe("refused re-invite with cancelPendingInvitationsOnReInvite", async () => {
+	let refuseInvitations = false;
+	let invitationLimit = 100;
+	const { auth, signInWithTestUser } = await getTestInstance({
+		plugins: [
+			organization({
+				cancelPendingInvitationsOnReInvite: true,
+				invitationLimit: () => invitationLimit,
+				teams: { enabled: true },
+				organizationHooks: {
+					beforeCreateInvitation: async () => {
+						if (refuseInvitations) {
+							throw new APIError("FORBIDDEN", { message: "refused" });
+						}
+					},
+				},
+			}),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const org = await auth.api.createOrganization({
+		body: { name: "test", slug: "test" },
+		headers,
+	});
+
+	const invite = (email: string, teamId?: string) =>
+		auth.api.createInvitation({
+			body: { organizationId: org.id, email, role: "member", teamId },
+			headers,
+		});
+	const getStatus = async (id: string) => {
+		const invitations = await auth.api.listInvitations({
+			query: { organizationId: org.id },
+			headers,
+		});
+		return invitations.find((invitation) => invitation.id === id)?.status;
+	};
+
+	afterEach(() => {
+		refuseInvitations = false;
+		invitationLimit = 100;
+	});
+
+	it("keeps the pending invitation when beforeCreateInvitation throws", async () => {
+		const original = await invite("hook@test.com");
+		refuseInvitations = true;
+		await expect(invite("hook@test.com")).rejects.toThrow("refused");
+		expect(await getStatus(original.id)).toBe("pending");
+	});
+
+	it("keeps the pending invitation when the team doesn't exist", async () => {
+		const original = await invite("team@test.com");
+		await expect(invite("team@test.com", "missing")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.TEAM_NOT_FOUND.message,
+		);
+		expect(await getStatus(original.id)).toBe("pending");
+	});
+
+	it("keeps the pending invitation when the invitation limit is reached", async () => {
+		const original = await invite("limit@test.com");
+		invitationLimit = 0;
+		await expect(invite("limit@test.com")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED.message,
+		);
+		expect(await getStatus(original.id)).toBe("pending");
+	});
+
+	it("can still replace an invitation when the limit is full", async () => {
+		const original = await invite("replace@test.com");
+		const pending = (
+			await auth.api.listInvitations({
+				query: { organizationId: org.id },
+				headers,
+			})
+		).filter((invitation) => invitation.status === "pending");
+		invitationLimit = pending.length;
+		const replacement = await invite("replace@test.com");
+		expect(replacement.status).toBe("pending");
+		expect(await getStatus(original.id)).toBe("canceled");
 	});
 });
 
