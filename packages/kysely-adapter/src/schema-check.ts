@@ -186,10 +186,14 @@ async function schemaSearchPath(
 	dbType: KyselyDatabaseType | undefined,
 ): Promise<string[] | undefined> {
 	if (dbType === "postgres") {
-		const result = await sql<{ schemas: string[] }>`
-			SELECT pg_catalog.current_schemas(true)::text[] AS schemas
+		// One row per schema, because not every driver parses array columns.
+		const result = await sql<{ schema: string }>`
+			SELECT path.name::text AS "schema"
+			FROM pg_catalog.unnest(pg_catalog.current_schemas(true))
+				WITH ORDINALITY AS path (name, position)
+			ORDER BY path.position
 		`.execute(db.withoutPlugins());
-		return result.rows[0]?.schemas ?? [];
+		return result.rows.map(({ schema }) => schema);
 	}
 	if (dbType === "mssql") return [await getMssqlSchema(db), "dbo"];
 	return undefined;

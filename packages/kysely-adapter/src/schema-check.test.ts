@@ -13,7 +13,7 @@ import {
 	SqliteQueryCompiler,
 	sql,
 } from "kysely";
-import { Pool } from "pg";
+import { Pool, types } from "pg";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodeSqliteDialect } from "./node-sqlite-dialect";
 import {
@@ -284,6 +284,37 @@ describe("PostgreSQL schema validation", () => {
 				account: { fields: { providerId: { type: "string" } } },
 				session: { fields: { token: { type: "string" } } },
 			}),
+		).resolves.toEqual([]);
+	});
+
+	/**
+	 * Some drivers return arrays as unparsed text, such as postgres.js 3 with
+	 * `fetch_types: false`.
+	 *
+	 * @see https://github.com/porsager/postgres/tree/v3.4.12#all-postgres-options
+	 */
+	it("finds tables when the driver does not parse arrays", async ({
+		onTestFinished,
+	}) => {
+		const TEXT_ARRAY_OID = 1009;
+		const pool = new Pool({
+			connectionString: CONNECTION_STRING,
+			max: 1,
+			types: {
+				getTypeParser: (oid, format) =>
+					(oid as number) === TEXT_ARRAY_OID
+						? (value: string) => value
+						: types.getTypeParser(oid, format),
+			},
+		});
+		const db = new Kysely({ dialect: new PostgresDialect({ pool }) });
+		onTestFinished(() => db.destroy());
+		const table = `ba_unparsed_${randomUUID().replaceAll("-", "")}`;
+		await pool.query(`CREATE TABLE "${table}" (id text PRIMARY KEY)`);
+		onTestFinished(() => pool.query(`DROP TABLE "${table}"`).then(() => {}));
+
+		await expect(
+			findSchemaProblems(db, "postgres", { [table]: { fields: {} } }),
 		).resolves.toEqual([]);
 	});
 
