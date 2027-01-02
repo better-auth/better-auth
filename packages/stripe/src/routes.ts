@@ -1,7 +1,7 @@
 import { createAuthEndpoint, HIDE_METADATA } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import type { GenericEndpointContext, User } from "better-auth";
-import { getSessionFromCtx, originCheck } from "better-auth/api";
+import { originCheck } from "better-auth/api";
 import type { Organization } from "better-auth/plugins/organization";
 import { defu } from "defu";
 import type Stripe from "stripe";
@@ -15,7 +15,11 @@ import {
 	onSubscriptionUpdated,
 } from "./hooks";
 import { customerMetadata, subscriptionMetadata } from "./metadata";
-import { referenceMiddleware, stripeSessionMiddleware } from "./middleware";
+import {
+	getAuthoritativeStripeSession,
+	referenceMiddleware,
+	stripeSessionMiddleware,
+} from "./middleware";
 import type {
 	CheckoutSessionLocale,
 	StripeOptions,
@@ -1715,7 +1719,9 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 		async (ctx) => {
 			let callbackURL = ctx.query?.callbackURL || "/";
 
-			const session = await getSessionFromCtx<User & WithStripeCustomerId>(ctx);
+			const session = await getAuthoritativeStripeSession<
+				User & WithStripeCustomerId
+			>(ctx);
 			if (!session) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}

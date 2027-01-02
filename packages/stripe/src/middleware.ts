@@ -1,6 +1,11 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { sessionMiddleware } from "better-auth/api";
+import {
+	getAuthoritativeSessionFromCtx,
+	isSessionOutsideStore,
+} from "better-auth/api";
+import type { Session, User } from "better-auth/types";
 import { STRIPE_ERROR_CODES } from "./error-codes";
 import type {
 	AuthorizeReferenceAction,
@@ -10,17 +15,46 @@ import type {
 	SubscriptionOptions,
 } from "./types";
 
-export const stripeSessionMiddleware = createAuthMiddleware(
-	{
-		use: [sessionMiddleware],
-	},
-	async (ctx) => {
-		const session = ctx.context.session as StripeCtxSession;
-		return {
-			session,
+/**
+ * Resolves the authoritative session for Stripe billing and subscription routes.
+ *
+ * Sessions explicitly marked outside the session store (such as API-key
+ * sessions created by `apiKey({ enableSessionForAPIKeys: true })`) were
+ * already verified on this request and have no session-store row to re-read.
+ * All other sessions are re-read from the authoritative session source so
+ * revoked cookie-cached sessions are rejected immediately.
+ */
+export async function getAuthoritativeStripeSession<
+	U extends Record<string, unknown> = Record<string, unknown>,
+	S extends Record<string, unknown> = Record<string, unknown>,
+>(ctx: GenericEndpointContext) {
+	const requestSession = ctx.context.session;
+	if (
+		requestSession?.session?.token &&
+		(await isSessionOutsideStore(requestSession.session.token))
+	) {
+		return requestSession as {
+			session: S & Session;
+			user: U & User;
 		};
-	},
-);
+	}
+	return getAuthoritativeSessionFromCtx<U, S>(ctx);
+}
+
+export const stripeSessionMiddleware = createAuthMiddleware(async (ctx) => {
+	const session = (await getAuthoritativeStripeSession(
+		ctx,
+	)) as StripeCtxSession | null;
+	if (!session?.session) {
+		throw APIError.from("UNAUTHORIZED", {
+			message: "Unauthorized",
+			code: "UNAUTHORIZED",
+		});
+	}
+	return {
+		session,
+	};
+});
 
 export const referenceMiddleware = (
 	options: StripeOptions,
