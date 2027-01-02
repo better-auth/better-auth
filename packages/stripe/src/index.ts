@@ -1,4 +1,4 @@
-import { APIError } from "@better-auth/core/error";
+import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { BetterAuthPlugin, User } from "better-auth";
 import type { Organization } from "better-auth/plugins/organization";
@@ -22,6 +22,7 @@ import {
 	findActiveOrTrialingSubscription,
 	getPlans,
 	isActiveOrTrialing,
+	isUserCustomerEnabled,
 } from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
@@ -35,6 +36,13 @@ declare module "@better-auth/core" {
 
 export const stripe = <O extends StripeOptions>(options: O) => {
 	const client = options.stripeClient;
+	const userCustomerEnabled = isUserCustomerEnabled(options);
+
+	if (!userCustomerEnabled && !options.organization?.enabled) {
+		throw new BetterAuthError(
+			"The stripe plugin needs at least one customer type. Enable `organization` when `user.enabled` is `false`.",
+		);
+	}
 
 	const subscriptionEndpoints = {
 		upgradeSubscription: upgradeSubscription(options),
@@ -284,6 +292,15 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 							}
 						: syncSeatsAfterMemberChange,
 				};
+			}
+
+			if (!userCustomerEnabled) {
+				if (options.createCustomerOnSignUp) {
+					ctx.logger.warn(
+						"`createCustomerOnSignUp` has no effect because `user.enabled` is `false` in stripe plugin options.",
+					);
+				}
+				return;
 			}
 
 			return {

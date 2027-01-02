@@ -9,6 +9,7 @@ import type {
 	StripeOptions,
 	SubscriptionOptions,
 } from "./types";
+import { isUserCustomerEnabled } from "./utils";
 
 export const stripeSessionMiddleware = createAuthMiddleware(
 	{
@@ -33,8 +34,11 @@ export const referenceMiddleware = (
 			throw APIError.from("UNAUTHORIZED", STRIPE_ERROR_CODES.UNAUTHORIZED);
 		}
 
+		const userCustomerEnabled = isUserCustomerEnabled(options);
 		const customerType: CustomerType =
-			ctx.body?.customerType || ctx.query?.customerType;
+			ctx.body?.customerType ||
+			ctx.query?.customerType ||
+			(userCustomerEnabled ? "user" : "organization");
 		const explicitReferenceId: string | undefined =
 			ctx.body?.referenceId || ctx.query?.referenceId;
 
@@ -79,6 +83,13 @@ export const referenceMiddleware = (
 				throw APIError.from("UNAUTHORIZED", STRIPE_ERROR_CODES.UNAUTHORIZED);
 			}
 			return { referenceId, customerType };
+		}
+
+		if (!userCustomerEnabled) {
+			throw APIError.from(
+				"BAD_REQUEST",
+				STRIPE_ERROR_CODES.USER_SUBSCRIPTION_NOT_ENABLED,
+			);
 		}
 
 		const referenceId = explicitReferenceId || ctxSession.user.id;

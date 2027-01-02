@@ -11,6 +11,15 @@ export const activeOrTrialingStatusWhere = {
 	value: ["active", "trialing"],
 } satisfies Where;
 
+/**
+ * Whether users can be Stripe customers. On unless explicitly disabled.
+ */
+export function isUserCustomerEnabled(
+	options: Pick<StripeOptions, "user">,
+): boolean {
+	return options.user?.enabled !== false;
+}
+
 export async function getPlans(
 	subscriptionOptions: StripeOptions["subscription"],
 ) {

@@ -399,6 +399,8 @@ export interface StripeOptions {
 	stripeWebhookSecret: string;
 	/**
 	 * Enable customer creation when a user signs up
+	 *
+	 * Has no effect when `user.enabled` is `false`.
 	 */
 	createCustomerOnSignUp?: boolean | undefined;
 	/**
@@ -440,6 +442,24 @@ export interface StripeOptions {
 						enabled: true;
 				  } & SubscriptionOptions)
 		  )
+		| undefined;
+	/**
+	 * User Stripe integration
+	 *
+	 * Users can be Stripe customers by default. Disable it when organizations
+	 * are the only customers: the plugin then leaves out the
+	 * `user.stripeCustomerId` field, and subscription endpoints use the
+	 * `organization` customer type. Requires `organization.enabled`.
+	 */
+	user?:
+		| {
+				/**
+				 * Whether users can be Stripe customers
+				 *
+				 * @default true
+				 */
+				enabled: boolean;
+		  }
 		| undefined;
 	/**
 	 * Organization Stripe integration

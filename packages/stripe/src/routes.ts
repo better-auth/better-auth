@@ -152,7 +152,7 @@ const upgradeSubscriptionBodySchema = z.object({
 		.optional(),
 	/**
 	 * Customer type for the subscription.
-	 * - `user`: User owns the subscription (default)
+	 * - `user`: User owns the subscription (default, unless `user.enabled` is `false`)
 	 * - `organization`: Organization owns the subscription (requires referenceId)
 	 */
 	customerType: z
@@ -1211,7 +1211,7 @@ const cancelSubscriptionBodySchema = z.object({
 		.optional(),
 	/**
 	 * Customer type for the subscription.
-	 * - `user`: User owns the subscription (default)
+	 * - `user`: User owns the subscription (default, unless `user.enabled` is `false`)
 	 * - `organization`: Organization owns the subscription
 	 */
 	customerType: z
@@ -1398,7 +1398,7 @@ const restoreSubscriptionBodySchema = z.object({
 		.optional(),
 	/**
 	 * Customer type for the subscription.
-	 * - `user`: User owns the subscription (default)
+	 * - `user`: User owns the subscription (default, unless `user.enabled` is `false`)
 	 * - `organization`: Organization owns the subscription
 	 */
 	customerType: z
@@ -1589,7 +1589,7 @@ const listActiveSubscriptionsQuerySchema = z.optional(
 			.optional(),
 		/**
 		 * Customer type for the subscription.
-		 * - `user`: User owns the subscription (default)
+		 * - `user`: User owns the subscription (default, unless `user.enabled` is `false`)
 		 * - `organization`: Organization owns the subscription
 		 */
 		customerType: z
@@ -1885,7 +1885,7 @@ const createBillingPortalBodySchema = z.object({
 	referenceId: z.string().optional(),
 	/**
 	 * Customer type for the subscription.
-	 * - `user`: User owns the subscription (default)
+	 * - `user`: User owns the subscription (default, unless `user.enabled` is `false`)
 	 * - `organization`: Organization owns the subscription
 	 */
 	customerType: z
