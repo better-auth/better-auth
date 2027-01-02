@@ -634,7 +634,9 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				});
 			}
 
-			const isSamePlan = activeOrTrialingSubscription?.plan === ctx.body.plan;
+			const isSamePlan =
+				activeOrTrialingSubscription?.plan?.toLowerCase() ===
+				plan.name.toLowerCase();
 			const isSameSeats = isAutoManagedSeats
 				? true // seats are auto-managed, don't block upgrade
 				: activeOrTrialingSubscription?.seats === (ctx.body.seats || 1);
