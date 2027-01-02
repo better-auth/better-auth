@@ -326,11 +326,17 @@ export const passkeyClient = () => {
 		id: "passkey",
 		version: PACKAGE_VERSION,
 		$InferServerPlugin: {} as ReturnType<typeof passkey>,
-		getActions: ($fetch, $store) =>
-			getPasskeyActions($fetch, {
+		getActions: ($fetch, $store) => {
+			// The passkey list belongs to the active user, so refetch it whenever the
+			// session changes, including a multi-session switch or an impersonation.
+			$store.atoms.$sessionSignal?.listen(() => {
+				$listPasskeys.set(Math.random());
+			});
+			return getPasskeyActions($fetch, {
 				$listPasskeys,
 				$store,
-			}),
+			});
+		},
 		getAtoms($fetch) {
 			const listPasskeys = useAuthQuery<Passkey[]>(
 				$listPasskeys,
@@ -355,8 +361,7 @@ export const passkeyClient = () => {
 					return (
 						path === "/passkey/verify-registration" ||
 						path === "/passkey/delete-passkey" ||
-						path === "/passkey/update-passkey" ||
-						path === "/sign-out"
+						path === "/passkey/update-passkey"
 					);
 				},
 				signal: "$listPasskeys",
