@@ -3,7 +3,7 @@ import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import { isLoopbackIP } from "@better-auth/core/utils/host";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import { getSessionFromCtx, isAPIError } from "better-auth/api";
+import { isAPIError } from "better-auth/api";
 import { generateRandomString, makeSignature } from "better-auth/crypto";
 import type { Verification } from "better-auth/db";
 import { APIError } from "better-call";
@@ -13,6 +13,7 @@ import {
 	getRequestedUserInfoClaims,
 	isValidOidcClaimsRequest,
 } from "./claims-request";
+import { getAuthoritativeOAuthSession } from "./middleware";
 import { oAuthState } from "./oauth";
 import type { OAuthErrorCode, OAuthRedirectOnError } from "./oauth-endpoint";
 import { mapIssuesToOAuthError } from "./oauth-endpoint";
@@ -454,6 +455,14 @@ export type AuthorizeEndpointSettings = {
 	isAuthorize?: boolean;
 	postLogin?: boolean;
 	isPostLoginContinuation?: boolean;
+	/**
+	 * Authoritative session already resolved from the server-side store
+	 * (for example, right after login in the `after` hook before the new
+	 * session cookie is sent on a subsequent request).
+	 */
+	authoritativeSession?: Awaited<
+		ReturnType<typeof getAuthoritativeOAuthSession>
+	>;
 };
 
 export async function authorizeEndpoint(
@@ -837,7 +846,8 @@ export async function authorizeEndpoint(
 	const requestedResources = toResourceList(query.resource) ?? [];
 
 	// Check for session
-	const session = await getSessionFromCtx(ctx);
+	const session =
+		settings?.authoritativeSession ?? (await getAuthoritativeOAuthSession(ctx));
 	// A stale session under `max_age` requires re-authentication, which the host
 	// login page performs (minting a fresh session whose createdAt becomes the
 	// new auth_time). Reuse the prompt=login redirect rather than deleting the

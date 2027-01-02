@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { APIError } from "better-auth/api";
 import type { AuthorizeEndpointSettings } from "./authorize";
+import { getAuthoritativeOAuthSession } from "./middleware";
 import { oAuthState } from "./oauth";
 import { removePromptFromQuery, searchParamsToQuery } from "./utils";
 
@@ -91,12 +92,16 @@ async function postLogin<Result>(
 	// When that marker is absent (it is only minted at the consent redirect),
 	// `authorize` re-runs `opts.postLogin.shouldRedirect` against the live
 	// session and redirects back to the gate if selection is still required.
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
+	if (!session) {
+		throw new APIError("UNAUTHORIZED");
+	}
 	const postLoginCleared =
 		state?.postLoginClearedForSession !== undefined &&
-		state.postLoginClearedForSession === session?.session.id;
+		state.postLoginClearedForSession === session.session.id;
 	return await authorize(ctx, {
 		postLogin: postLoginCleared,
 		isPostLoginContinuation: true,
+		authoritativeSession: session,
 	});
 }

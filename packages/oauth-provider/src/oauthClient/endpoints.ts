@@ -1,9 +1,10 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { APIError } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
 import { assertValidClientJwks } from "../client-jwks";
 import { getEndpointUrl } from "../dpop";
+import { getAuthoritativeOAuthSession } from "../middleware";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "../register";
 import type {
@@ -34,7 +35,7 @@ export async function getClientEndpoint(
 	ctx: GenericEndpointContext & { query: { client_id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertClientPrivileges(ctx, session, opts, "read", ctx.query.client_id);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
@@ -100,7 +101,7 @@ export async function getClientsEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertClientPrivileges(ctx, session, opts, "list");
 	if (!session) throw new APIError("UNAUTHORIZED");
 
@@ -146,7 +147,7 @@ export async function deleteClientEndpoint(
 	ctx: GenericEndpointContext & { body: { client_id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertClientPrivileges(
 		ctx,
 		session,
@@ -219,7 +220,7 @@ export async function updateClientEndpoint(
 ): Promise<
 	OAuthClientAdministrativeResponse | OAuthClientRegistrationResponse
 > {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertClientPrivileges(
 		ctx,
 		session,
@@ -401,7 +402,7 @@ export async function rotateClientSecretEndpoint(
 	ctx: GenericEndpointContext & { body: { client_id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
 	await assertClientPrivileges(
 		ctx,
 		session,

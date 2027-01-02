@@ -1,5 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { APIError } from "better-auth/api";
 import {
 	formatErrorURL,
 	getErrorURL,
@@ -11,6 +11,7 @@ import {
 	getRequestedUserInfoClaims,
 } from "./claims-request";
 import type { AuthorizeEndpointCaller } from "./continue";
+import { getAuthoritativeOAuthSession } from "./middleware";
 import { oAuthState } from "./oauth";
 import { getSupportedClaims } from "./standard-claims";
 import type { OAuthConsent, OAuthOptions, Scope } from "./types";
@@ -104,19 +105,22 @@ export async function consentEndpoint<Result>(
 	}
 
 	// Consent accepted
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeOAuthSession(ctx);
+	if (!session) {
+		throw new APIError("UNAUTHORIZED");
+	}
 	const promptSet = parsePrompt(query.get("prompt") ?? "");
 	const hasLoginPrompt = promptSet.has("login");
 	const hasSatisfiedLoginPrompt =
 		hasLoginPrompt &&
 		isSessionFreshForSignedQuery(
-			session?.session.createdAt,
+			session.session.createdAt,
 			oauthRequest?.signedQueryIssuedAt,
 		);
 	if (hasLoginPrompt && !hasSatisfiedLoginPrompt) {
 		ctx?.headers?.set("accept", "application/json");
 		ctx.query = searchParamsToQuery(query);
-		return await authorize(ctx);
+		return await authorize(ctx, { authoritativeSession: session });
 	}
 
 	const referenceId = await getConsentReferenceId(opts, {
@@ -193,5 +197,6 @@ export async function consentEndpoint<Result>(
 		oauthRequest.postLoginClearedForSession === session?.session.id;
 	return await authorize(ctx, {
 		postLogin: postLoginClearedForThisSession,
+		authoritativeSession: session,
 	});
 }

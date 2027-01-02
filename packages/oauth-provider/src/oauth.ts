@@ -9,7 +9,6 @@ import {
 	createAuthMiddleware,
 	dispatchAuthEndpoint,
 	getOAuthState,
-	sessionMiddleware,
 } from "better-auth/api";
 import { parseSetCookieHeader } from "better-auth/cookies";
 import { mergeSchema } from "better-auth/db";
@@ -37,6 +36,7 @@ import {
 	oauthAuthorizationServerMetadata,
 	oidcServerMetadata,
 } from "./metadata";
+import { authoritativeOAuthSessionMiddleware } from "./middleware";
 import { createOAuthEndpoint } from "./oauth-endpoint";
 import * as oauthClientEndpoints from "./oauthClient";
 import * as oauthConsentEndpoints from "./oauthConsent";
@@ -748,7 +748,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							authorizationQuery = removeMaxAgeFromQuery(authorizationQuery);
 						}
 						ctx.query = searchParamsToQuery(authorizationQuery);
-						return await runOAuth2Authorize(ctx);
+						return await runOAuth2Authorize(ctx, {
+							authoritativeSession: session,
+						});
 					}),
 				},
 			],
@@ -822,7 +824,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							description: "The redirected page's query parameters",
 						}),
 					}),
-					use: [sessionMiddleware],
+					use: [authoritativeOAuthSessionMiddleware],
 					metadata: {
 						openapi: {
 							description: "Handle OAuth2 consent",
@@ -880,7 +882,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							description: "The redirected page's query parameters",
 						}),
 					}),
-					use: [sessionMiddleware],
+					use: [authoritativeOAuthSessionMiddleware],
 					metadata: {
 						openapi: {
 							description: "Continues OAuth2 authorization flow",

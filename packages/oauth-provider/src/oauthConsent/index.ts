@@ -1,5 +1,6 @@
-import { createAuthEndpoint, sessionMiddleware } from "better-auth/api";
+import { createAuthEndpoint } from "better-auth/api";
 import * as z from "zod";
+import { authoritativeOAuthSessionMiddleware } from "../middleware";
 import type { OAuthOptions, Scope } from "../types";
 import {
 	deleteConsentEndpoint,
@@ -16,7 +17,7 @@ export const getOAuthConsent = (opts: OAuthOptions<Scope[]>) =>
 			query: z.object({
 				id: z.string(),
 			}),
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			metadata: {
 				openapi: {
 					description: "Gets details of a specific OAuth2 consent for a user",
@@ -33,7 +34,7 @@ export const getOAuthConsents = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/get-consents",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			metadata: {
 				openapi: {
 					description: "Gets all available OAuth2 consents for a user",
@@ -50,7 +51,7 @@ export const updateOAuthConsent = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/update-consent",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			body: z.object({
 				id: z.string(),
 				update: z.object({
@@ -73,7 +74,7 @@ export const deleteOAuthConsent = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/delete-consent",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [authoritativeOAuthSessionMiddleware],
 			body: z.object({
 				id: z.string(),
 			}),
