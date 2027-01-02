@@ -88,11 +88,16 @@ function createCardinalityRaceAdapter(
 							const expectedRevision = findWhereValue(input.where, "revision");
 							if (
 								typeof groupId !== "string" ||
-								typeof expectedRevision !== "number" ||
+								input.increment.revision === undefined ||
 								heldGroupIds.has(groupId)
 							) {
 								return transaction.incrementOne<Row>(input);
 							}
+							const revisionBeforeLock =
+								typeof expectedRevision === "number"
+									? expectedRevision
+									: data.scimGroup.find((group) => group.id === groupId)
+											?.revision;
 
 							const previousTail = groupLockTails.get(groupId);
 							let release!: () => void;
@@ -114,7 +119,7 @@ function createCardinalityRaceAdapter(
 							const liveGroup = data.scimGroup.find(
 								(group) => group.id === groupId,
 							);
-							if (!liveGroup || liveGroup.revision !== expectedRevision) {
+							if (!liveGroup || liveGroup.revision !== revisionBeforeLock) {
 								return null;
 							}
 							return transaction.incrementOne<Row>(input);
