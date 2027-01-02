@@ -16,8 +16,10 @@ import {
 	assertPasswordNotTooShort,
 } from "../../utils/password";
 import { originCheck } from "../middlewares";
+import { isSessionOutsideStore } from "../state/session-source";
 import { createEmailVerificationToken } from "./email-verification";
 import {
+	getAuthoritativeSessionFromCtx,
 	getSessionFromCtx,
 	isStateful,
 	sensitiveSessionMiddleware,
@@ -111,7 +113,20 @@ export const updateUser = <O extends BetterAuthOptions>() =>
 				);
 			}
 			const { name, image, ...rest } = body;
-			const session = ctx.context.session;
+			// Updating the user mutates the database and re-signs the session
+			// cookie, so reject revoked sessions cached in cookies while keeping
+			// sessions built outside the store (e.g. API keys) working.
+			const session = (await isSessionOutsideStore(
+				ctx.context.session.session.token,
+			))
+				? ctx.context.session
+				: await getAuthoritativeSessionFromCtx(ctx);
+			if (!session) {
+				throw APIError.from("UNAUTHORIZED", {
+					message: "Unauthorized",
+					code: "UNAUTHORIZED",
+				});
+			}
 			const additionalFields = parseUserInput(
 				ctx.context.options,
 				rest,

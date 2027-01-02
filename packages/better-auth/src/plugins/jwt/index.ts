@@ -6,7 +6,12 @@ import {
 import { BetterAuthError } from "@better-auth/core/error";
 import type { JSONWebKeySet, JWTPayload } from "jose";
 import * as z from "zod";
-import { APIError, sessionMiddleware } from "../../api";
+import {
+	APIError,
+	getAuthoritativeSessionFromCtx,
+	sessionMiddleware,
+} from "../../api";
+import { isSessionOutsideStore } from "../../api/state/session-source";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
 import { getJwksAdapter, getKeyAlg } from "./adapter";
@@ -270,6 +275,17 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 					},
 				},
 				async (ctx) => {
+					const session = (await isSessionOutsideStore(
+						ctx.context.session.session.token,
+					))
+						? ctx.context.session
+						: await getAuthoritativeSessionFromCtx(ctx);
+					if (!session) {
+						throw APIError.from("UNAUTHORIZED", {
+							message: "Unauthorized",
+							code: "UNAUTHORIZED",
+						});
+					}
 					const jwt = await getJwtToken(ctx, options);
 					return ctx.json({
 						token: jwt,

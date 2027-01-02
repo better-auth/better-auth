@@ -4,7 +4,12 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import * as z from "zod";
-import { APIError, sessionMiddleware } from "../../api";
+import {
+	APIError,
+	getAuthoritativeSessionFromCtx,
+	sessionMiddleware,
+} from "../../api";
+import { isSessionOutsideStore } from "../../api/state/session-source";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -252,6 +257,17 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					},
 				},
 				async (ctx) => {
+					const session = (await isSessionOutsideStore(
+						ctx.context.session.session.token,
+					))
+						? ctx.context.session
+						: await getAuthoritativeSessionFromCtx(ctx);
+					if (!session) {
+						throw APIError.from("UNAUTHORIZED", {
+							message: "Unauthorized",
+							code: "UNAUTHORIZED",
+						});
+					}
 					const sessionToken = ctx.body.sessionToken;
 					const multiSessionCookieName = `${
 						ctx.context.authCookies.sessionToken.name

@@ -8,7 +8,8 @@ import {
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { sessionMiddleware } from "../../api";
+import { getAuthoritativeSessionFromCtx, sessionMiddleware } from "../../api";
+import { isSessionOutsideStore } from "../../api/state/session-source";
 import { setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import type { Session, User } from "../../types";
@@ -150,7 +151,17 @@ export const oneTimeToken = (options?: OneTimeTokenOptions | undefined) => {
 							message: "Client requests are disabled",
 						});
 					}
-					const session = c.context.session;
+					const session = (await isSessionOutsideStore(
+						c.context.session.session.token,
+					))
+						? c.context.session
+						: await getAuthoritativeSessionFromCtx(c);
+					if (!session) {
+						throw APIError.from("UNAUTHORIZED", {
+							message: "Unauthorized",
+							code: "UNAUTHORIZED",
+						});
+					}
 					const token = await generateToken(c, session);
 					if (token === null) {
 						throw APIError.from(
