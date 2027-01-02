@@ -1,5 +1,7 @@
 # @better-auth/oauth-provider
 
+## 1.7.33
+
 ## 1.7.32
 
 ### Patch Changes

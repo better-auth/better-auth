@@ -1,5 +1,24 @@
 # better-auth
 
+## 1.7.33
+
+### Patch Changes
+
+- [#13563](https://github.com/better-auth/better-auth/pull/13563) [`93d03dc`](https://github.com/better-auth/better-auth/commit/93d03dc07718c30b28229308b906cdfef2f56eea) Thanks [@FalconiZzare](https://github.com/FalconiZzare)! - The Open API plugin now accepts a `documents` option to show your own endpoints in the reference alongside the Better Auth ones. Pass any OpenAPI 3.x document, such as an imported JSON file, or a function that returns one. When `documents` is set, Better Auth paths in the schema include the base path, such as `/api/auth/ok`.
+
+- [#13563](https://github.com/better-auth/better-auth/pull/13563) [`93d03dc`](https://github.com/better-auth/better-auth/commit/93d03dc07718c30b28229308b906cdfef2f56eea) Thanks [@FalconiZzare](https://github.com/FalconiZzare)! - The Open API plugin now accepts an `enabled` option. Set it to `false` to turn off both the schema endpoint and the reference page, for example in production. Direct calls to `auth.api.generateOpenAPISchema()` without a request or headers still work, so the schema can be exported during a build.
+
+- [#13563](https://github.com/better-auth/better-auth/pull/13563) [`93d03dc`](https://github.com/better-auth/better-auth/commit/93d03dc07718c30b28229308b906cdfef2f56eea) Thanks [@FalconiZzare](https://github.com/FalconiZzare)! - The Open API plugin now accepts a `metadata` option to replace the default Better Auth title, description, version, favicon, and core endpoint group with your own.
+
+- Updated dependencies []:
+  - @better-auth/core@1.7.33
+  - @better-auth/drizzle-adapter@1.7.33
+  - @better-auth/kysely-adapter@1.7.33
+  - @better-auth/memory-adapter@1.7.33
+  - @better-auth/mongo-adapter@1.7.33
+  - @better-auth/prisma-adapter@1.7.33
+  - @better-auth/telemetry@1.7.33
+
 ## 1.7.32
 
 ### Patch Changes
