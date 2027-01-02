@@ -1,3 +1,4 @@
+---
 "better-auth": patch
 ---
 
