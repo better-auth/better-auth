@@ -11,7 +11,7 @@ import { getTestInstance } from "better-auth/test";
 import { beforeEach, describe, expect, vi } from "vitest";
 import { authenticate, kElectron } from "../src/authenticate";
 import { electronClient } from "../src/client";
-import { getCookie } from "../src/cookies";
+import { getCookie, getSetCookie } from "../src/cookies";
 import { ELECTRON_ERROR_CODES } from "../src/error-codes";
 import { electron } from "../src/index";
 import { hashSessionToken } from "../src/routes";
@@ -2891,5 +2891,46 @@ describe("cookies getCookie", () => {
 			session: { value: "abc", expires: new Date(0).toISOString() },
 		});
 		expect(getCookie(stored)).toBe("");
+	});
+});
+
+describe("cookies getSetCookie", () => {
+	const stored = JSON.stringify({
+		"better-auth.session_token": { value: "abc", expires: null },
+		"better-auth.session_data": { value: "xyz", expires: null },
+	});
+
+	it.for([0, -1])(
+		"removes a stored cookie when the server sends Max-Age=%i",
+		(maxAge) => {
+			const result = getSetCookie(
+				`better-auth.session_data=; Max-Age=${maxAge}; Path=/`,
+				stored,
+			);
+			expect(JSON.parse(result)).toEqual({
+				"better-auth.session_token": { value: "abc", expires: null },
+			});
+			expect(getCookie(result)).toBe("better-auth.session_token=abc");
+		},
+	);
+
+	it("removes a stored cookie when the server sends a past Expires", () => {
+		const result = getSetCookie(
+			`better-auth.session_data=; Expires=${new Date(0).toUTCString()}; Path=/`,
+			stored,
+		);
+		expect(JSON.parse(result)).toEqual({
+			"better-auth.session_token": { value: "abc", expires: null },
+		});
+	});
+
+	it("keeps the other stored cookies when one is updated", () => {
+		const result = getSetCookie(
+			"better-auth.session_data=new; Max-Age=300; Path=/",
+			stored,
+		);
+		expect(getCookie(result)).toBe(
+			"better-auth.session_token=abc; better-auth.session_data=new",
+		);
 	});
 });
