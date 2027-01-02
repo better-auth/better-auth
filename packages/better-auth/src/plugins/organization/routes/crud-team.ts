@@ -292,9 +292,65 @@ async function clearCachedSessionIfStillOnTeam(
 	if (!live || readActiveTeamId(live.session) !== teamId) {
 		return;
 	}
-	await ctx.context.internalAdapter.updateSession(token, {
-		activeTeamId: null,
-	});
+	await ctx.context.internalAdapter.updateSession(
+		token,
+		{
+			activeTeamId: null,
+		},
+		[{ field: "activeTeamId", value: teamId }],
+	);
+}
+
+function sessionScanPageSize(ctx: GenericEndpointContext) {
+	const configured =
+		ctx.context.options.advanced?.database?.defaultFindManyLimit;
+	if (
+		typeof configured === "number" &&
+		Number.isInteger(configured) &&
+		configured > 0
+	) {
+		return configured;
+	}
+	return 100;
+}
+
+async function forEachSessionPage(
+	ctx: GenericEndpointContext,
+	where: { field: string; value: string }[],
+	visit: (row: { id: string; token: string }) => Promise<void>,
+) {
+	const pageSize = sessionScanPageSize(ctx);
+	let cursor: string | undefined;
+	while (true) {
+		const rows = await ctx.context.adapter.findMany<{
+			id: string;
+			token: string;
+		}>({
+			model: "session",
+			where: [
+				...where,
+				...(cursor
+					? [{ field: "id", operator: "gt" as const, value: cursor }]
+					: []),
+			],
+			sortBy: { field: "id", direction: "asc" },
+			limit: pageSize,
+		});
+		if (rows.length === 0) {
+			break;
+		}
+		for (const row of rows) {
+			await visit(row);
+		}
+		if (rows.length < pageSize) {
+			break;
+		}
+		const lastId = rows[rows.length - 1]?.id;
+		if (!lastId || lastId === cursor) {
+			break;
+		}
+		cursor = lastId;
+	}
 }
 
 async function clearDeletedTeamFromSessions(
@@ -303,8 +359,15 @@ async function clearDeletedTeamFromSessions(
 		listMembers: (data: {
 			organizationId: string;
 			limit: number;
-			offset: number;
-		}) => Promise<{ members: { userId: string }[] }>;
+			offset?: number;
+			sortBy?: string;
+			sortOrder?: "asc" | "desc";
+			filter?: {
+				field: string;
+				operator?: "gt";
+				value: string;
+			};
+		}) => Promise<{ members: { id: string; userId: string }[] }>;
 	},
 	teamId: string,
 	organizationId: string,
@@ -313,27 +376,17 @@ async function clearDeletedTeamFromSessions(
 		!ctx.context.options.secondaryStorage ||
 		Boolean(ctx.context.options.session?.storeSessionInDatabase);
 	const listReadsDatabase = sessionListReadsDatabase(ctx);
-	const pageSize =
-		ctx.context.options.advanced?.database?.defaultFindManyLimit ?? 100;
+	const pageSize = sessionScanPageSize(ctx);
 
 	if (sessionsInDatabase && !ctx.context.options.secondaryStorage) {
 		const tokens: string[] = [];
-		let offset = 0;
-		while (true) {
-			const rows = await ctx.context.adapter.findMany<{ token: string }>({
-				model: "session",
-				where: [{ field: "activeTeamId", value: teamId }],
-				limit: pageSize,
-				offset,
-			});
-			for (const row of rows) {
+		await forEachSessionPage(
+			ctx,
+			[{ field: "activeTeamId", value: teamId }],
+			async (row) => {
 				tokens.push(row.token);
-			}
-			if (rows.length < pageSize) {
-				break;
-			}
-			offset += rows.length;
-		}
+			},
+		);
 		for (const token of tokens) {
 			await clearCachedSessionIfStillOnTeam(ctx, token, teamId);
 		}
@@ -344,37 +397,41 @@ async function clearDeletedTeamFromSessions(
 		return;
 	}
 
-	let offset = 0;
+	let memberCursor: string | undefined;
 	while (true) {
 		const { members } = await adapter.listMembers({
 			organizationId,
 			limit: pageSize,
-			offset,
+			sortBy: "id",
+			sortOrder: "asc",
+			...(memberCursor
+				? {
+						filter: {
+							field: "id",
+							operator: "gt" as const,
+							value: memberCursor,
+						},
+					}
+				: {}),
 		});
+		if (members.length === 0) {
+			break;
+		}
 		await forEachBounded(members, MEMBER_SCAN_CONCURRENCY, async (member) => {
 			if (listReadsDatabase) {
-				let sessionOffset = 0;
-				while (true) {
-					const rows = await ctx.context.adapter.findMany<{ token: string }>({
-						model: "session",
-						where: [{ field: "userId", value: member.userId }],
-						limit: pageSize,
-						offset: sessionOffset,
-					});
-					for (const row of rows) {
+				await forEachSessionPage(
+					ctx,
+					[{ field: "userId", value: member.userId }],
+					async (row) => {
 						const cached = await ctx.context.internalAdapter.findSession(
 							row.token,
 						);
 						if (readActiveTeamId(cached?.session ?? {}) !== teamId) {
-							continue;
+							return;
 						}
 						await clearCachedSessionIfStillOnTeam(ctx, row.token, teamId);
-					}
-					if (rows.length < pageSize) {
-						break;
-					}
-					sessionOffset += rows.length;
-				}
+					},
+				);
 				return;
 			}
 			const sessions = await ctx.context.internalAdapter.listSessions(
@@ -390,7 +447,11 @@ async function clearDeletedTeamFromSessions(
 		if (members.length < pageSize) {
 			break;
 		}
-		offset += members.length;
+		const lastId = members[members.length - 1]?.id;
+		if (!lastId || lastId === memberCursor) {
+			break;
+		}
+		memberCursor = lastId;
 	}
 }
 

@@ -823,4 +823,298 @@ describe("removeTeam and the active team", () => {
 		expect(removed.error).toBeNull();
 		expect(updatedTokens).toContain(before!.session.token);
 	});
+
+	it("keeps a team selected while the cleanup write is in flight", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance(
+				{
+					plugins: [
+						organization({
+							teams: { enabled: true },
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient({ teams: { enabled: true } })],
+					},
+				},
+			);
+
+		const first = await signInWithTestUser();
+		const second = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Write Race Org",
+			slug: "write-race-org",
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		const extra = await client.organization.createTeam({
+			name: "Replacement Team",
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		const owner = await auth.api.getSession({ headers: first.headers });
+		const deletedTeamId = owner?.session.activeTeamId;
+		expect(deletedTeamId).toBeTruthy();
+
+		await auth.api.addTeamMember({
+			body: {
+				organizationId: org.data!.id,
+				teamId: extra.data!.id,
+				userId: owner!.user.id,
+			},
+			headers: first.headers,
+		});
+		await client.organization.setActive({
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: second.headers,
+				onSuccess: cookieSetter(second.headers),
+			},
+		});
+		const secondTeam = await client.organization.setActiveTeam({
+			teamId: deletedTeamId!,
+			fetchOptions: {
+				headers: second.headers,
+				onSuccess: cookieSetter(second.headers),
+			},
+		});
+		expect(secondTeam.error).toBeNull();
+		const secondSession = await auth.api.getSession({
+			headers: second.headers,
+		});
+
+		const context = await auth.$context;
+		const updateSession = context.internalAdapter.updateSession.bind(
+			context.internalAdapter,
+		);
+		let switched = false;
+		context.internalAdapter.updateSession = async (token, data, guard) => {
+			if (
+				!switched &&
+				token === secondSession!.session.token &&
+				data.activeTeamId === null
+			) {
+				switched = true;
+				const selected = await client.organization.setActiveTeam({
+					teamId: extra.data!.id,
+					fetchOptions: {
+						headers: second.headers,
+						onSuccess: cookieSetter(second.headers),
+					},
+				});
+				expect(selected.error).toBeNull();
+			}
+			return updateSession(token, data, guard);
+		};
+
+		const removed = await client.organization.removeTeam({
+			teamId: deletedTeamId!,
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		expect(removed.error).toBeNull();
+		expect(switched).toBe(true);
+
+		const stored = await context.internalAdapter.findSession(
+			secondSession!.session.token,
+		);
+		expect(stored?.session.activeTeamId).toBe(extra.data!.id);
+	});
+
+	it("clears every matching session when an earlier page leaves the deleted team", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance(
+				{
+					advanced: { database: { defaultFindManyLimit: 1 } },
+					plugins: [
+						organization({
+							teams: { enabled: true, allowRemovingAllTeams: true },
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient({ teams: { enabled: true } })],
+					},
+				},
+			);
+
+		const first = await signInWithTestUser();
+		const second = await signInWithTestUser();
+		const third = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Skip Page Org",
+			slug: "skip-page-org",
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		const extra = await client.organization.createTeam({
+			name: "Replacement Team",
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		const owner = await auth.api.getSession({ headers: first.headers });
+		const deletedTeamId = owner?.session.activeTeamId;
+		expect(deletedTeamId).toBeTruthy();
+
+		await auth.api.addTeamMember({
+			body: {
+				organizationId: org.data!.id,
+				teamId: extra.data!.id,
+				userId: owner!.user.id,
+			},
+			headers: first.headers,
+		});
+
+		for (const headers of [second.headers, third.headers]) {
+			await client.organization.setActive({
+				organizationId: org.data!.id,
+				fetchOptions: {
+					headers,
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			const selected = await client.organization.setActiveTeam({
+				teamId: deletedTeamId!,
+				fetchOptions: {
+					headers,
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			expect(selected.error).toBeNull();
+		}
+
+		const secondSession = await auth.api.getSession({
+			headers: second.headers,
+		});
+		const thirdSession = await auth.api.getSession({
+			headers: third.headers,
+		});
+		expect(secondSession?.session.activeTeamId).toBe(deletedTeamId);
+		expect(thirdSession?.session.activeTeamId).toBe(deletedTeamId);
+
+		const context = await auth.$context;
+		const findMany = context.adapter.findMany.bind(context.adapter);
+		let shifted = false;
+		context.adapter.findMany = (async (args) => {
+			const rows = await findMany(args);
+			if (
+				!shifted &&
+				args.model === "session" &&
+				args.where?.some(
+					(clause) =>
+						clause.field === "activeTeamId" && clause.value === deletedTeamId,
+				) &&
+				rows.length > 0
+			) {
+				shifted = true;
+				const leaving = rows[0] as { token?: string };
+				const leavingHeaders =
+					leaving.token === secondSession!.session.token
+						? second.headers
+						: leaving.token === thirdSession!.session.token
+							? third.headers
+							: first.headers;
+				const selected = await client.organization.setActiveTeam({
+					teamId: extra.data!.id,
+					fetchOptions: {
+						headers: leavingHeaders,
+						onSuccess: cookieSetter(leavingHeaders),
+					},
+				});
+				expect(selected.error).toBeNull();
+			}
+			return rows;
+		}) as typeof context.adapter.findMany;
+
+		const removed = await client.organization.removeTeam({
+			teamId: deletedTeamId!,
+			organizationId: org.data!.id,
+			fetchOptions: {
+				headers: first.headers,
+				onSuccess: cookieSetter(first.headers),
+			},
+		});
+		expect(removed.error).toBeNull();
+		expect(shifted).toBe(true);
+
+		const remaining = await Promise.all(
+			[first.headers, second.headers, third.headers].map(async (headers) =>
+				auth.api.getSession({ headers }),
+			),
+		);
+		for (const session of remaining) {
+			expect(session?.session.activeTeamId ?? null).not.toBe(deletedTeamId);
+		}
+	});
+
+	it("finishes deleting a team when the session page size is zero", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance(
+				{
+					plugins: [
+						organization({
+							teams: { enabled: true },
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient({ teams: { enabled: true } })],
+					},
+				},
+			);
+
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Zero Page Org",
+			slug: "zero-page-org",
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		await client.organization.createTeam({
+			name: "Extra Team",
+			organizationId: org.data!.id,
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		const before = await auth.api.getSession({ headers });
+		const deletedTeamId = before?.session.activeTeamId;
+		expect(deletedTeamId).toBeTruthy();
+
+		const context = await auth.$context;
+		const options = context.options as typeof context.options & {
+			advanced?: { database?: { defaultFindManyLimit?: number } };
+		};
+		options.advanced = {
+			...options.advanced,
+			database: {
+				...options.advanced?.database,
+				defaultFindManyLimit: 0,
+			},
+		};
+
+		const removed = await client.organization.removeTeam({
+			teamId: deletedTeamId!,
+			organizationId: org.data!.id,
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		expect(removed.error).toBeNull();
+
+		const after = await auth.api.getSession({ headers });
+		expect(after?.session.activeTeamId ?? null).toBeNull();
+	});
 });

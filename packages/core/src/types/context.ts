@@ -188,6 +188,11 @@ export interface InternalAdapter<
 	updateSession(
 		sessionToken: string,
 		session: Partial<Session> & Record<string, any>,
+		/**
+		 * Extra conditions the stored session must still match. The update is
+		 * skipped when the session changed after it was read.
+		 */
+		guard?: Where[] | undefined,
 	): Promise<Session | null>;
 
 	deleteSession(token: string): Promise<void>;
