@@ -89,6 +89,18 @@ function getDefaultSchemaOutputFileName(adapterId: string, now = new Date()) {
 	return "auth-schema.ts";
 }
 
+// Generators look for an existing schema relative to `process.cwd()`, so the
+// default path has to be resolved against `--cwd` before it reaches them.
+function getDefaultSchemaOutputPath(adapterId: string) {
+	if (adapterId === "prisma") {
+		return "prisma/schema.prisma";
+	}
+	if (adapterId === "drizzle") {
+		return "auth-schema.ts";
+	}
+	return undefined;
+}
+
 async function resolveSchemaOutputPath({
 	cwd,
 	output,
@@ -100,7 +112,7 @@ async function resolveSchemaOutputPath({
 	adapterId: string;
 	now?: Date | undefined;
 }) {
-	if (!output) return output;
+	if (!output) return getDefaultSchemaOutputPath(adapterId);
 	const resolvedOutput = path.resolve(cwd, output);
 	try {
 		const stat = await fs.stat(resolvedOutput);
