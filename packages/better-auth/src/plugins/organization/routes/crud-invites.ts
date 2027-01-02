@@ -433,16 +433,6 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 				return ctx.json(updatedInvitation as unknown as InferInvitation<O>);
 			}
 
-			if (
-				alreadyInvited.length &&
-				ctx.context.orgOptions.cancelPendingInvitationsOnReInvite
-			) {
-				await adapter.updateInvitation({
-					invitationId: alreadyInvited[0]!.id,
-					status: "canceled",
-				});
-			}
-
 			const invitationLimit =
 				typeof ctx.context.orgOptions.invitationLimit === "function"
 					? await ctx.context.orgOptions.invitationLimit(
@@ -459,7 +449,13 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 				organizationId: organizationId,
 			});
 
-			if (pendingInvitations.length >= invitationLimit) {
+			// The invitation being replaced frees its slot, so it doesn't count
+			// toward the limit.
+			const remainingInvitations = pendingInvitations.filter(
+				(invitation) => invitation.id !== existingInvitation?.id,
+			);
+
+			if (remainingInvitations.length >= invitationLimit) {
 				throw APIError.from(
 					"FORBIDDEN",
 					ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED,
@@ -586,6 +582,17 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 						...response.data,
 					};
 				}
+			}
+
+			// Cancel the old invitation only once nothing can refuse the new one.
+			if (
+				existingInvitation &&
+				ctx.context.orgOptions.cancelPendingInvitationsOnReInvite
+			) {
+				await adapter.updateInvitation({
+					invitationId: existingInvitation.id,
+					status: "canceled",
+				});
 			}
 
 			const invitation = await adapter.createInvitation({
