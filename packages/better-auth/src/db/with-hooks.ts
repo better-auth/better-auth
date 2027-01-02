@@ -102,7 +102,7 @@ export function getWithHooks(
 
 	async function updateWithHooks<T extends Record<string, any>>(
 		data: any,
-		where: Where[],
+		where: Where[] | (() => Where[]),
 		model: BaseModelNames,
 		customUpdateFn?:
 			| {
@@ -110,6 +110,8 @@ export function getWithHooks(
 					executeMainFn?: boolean;
 					/** Runs after a successful update and before the `update.after` hooks. */
 					onUpdated?: (updated: T) => Promise<void>;
+					/** Runs when the update itself matched no row (not on a `before` hook veto). */
+					onNotFound?: () => Promise<void>;
 			  }
 			| undefined,
 	) {
@@ -147,16 +149,20 @@ export function getWithHooks(
 			? await customUpdateFn.fn(actualData)
 			: null;
 
+		const resolvedWhere = typeof where === "function" ? where() : where;
 		const updated =
 			!customUpdateFn || customUpdateFn.executeMainFn
 				? await (await getCurrentAdapter(adapter)).update<T>({
 						model,
 						update: actualData,
-						where,
+						where: resolvedWhere,
 					})
 				: customUpdated;
 		// Nothing matched, so there is no record to hand to the after hooks.
-		if (!updated) return updated;
+		if (!updated) {
+			await customUpdateFn?.onNotFound?.();
+			return updated;
+		}
 
 		// The update already happened, so the after hooks run even when this
 		// fails; the failure is rethrown once they are queued.
