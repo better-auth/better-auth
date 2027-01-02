@@ -62,21 +62,26 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 		init(ctx) {
 			// The after hook receives the full user, even for unrelated updates.
 			const banUpdates = new WeakSet<object>();
+			const getBanStatus = async (userId: string) => {
+				const user = await ctx.adapter.findOne<{ banned: boolean }>({
+					model: "user",
+					where: [{ field: "id", value: userId }],
+					select: ["banned"],
+				});
+				return user?.banned;
+			};
 			const syncBan = async (
 				customer: string,
 				userId: string,
 				banned: boolean,
-			) => {
+				recheck = true,
+			): Promise<void> => {
 				try {
 					for await (const sub of client.subscriptions.list({
 						customer,
 						limit: 100,
 					})) {
-						if (
-							!isActiveOrTrialing(sub) ||
-							subscriptionMetadata.get(sub.metadata).referenceId !== userId
-						)
-							continue;
+						if (!isActiveOrTrialing(sub)) continue;
 
 						if (banned) {
 							if (isStripePendingCancel(sub)) continue;
@@ -88,10 +93,44 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 						}
 
 						try {
+							// Dashboard subscriptions have their owner recorded by the webhook.
+							const owner =
+								subscriptionMetadata.get(sub.metadata).referenceId ??
+								(
+									await ctx.adapter.findOne<{ referenceId: string }>({
+										model: "subscription",
+										where: [
+											{ field: "stripeSubscriptionId", value: sub.id },
+											{ field: "stripeCustomerId", value: customer },
+										],
+										select: ["referenceId"],
+									})
+								)?.referenceId;
+							if (owner !== userId) continue;
+							if ((await getBanStatus(userId)) !== banned) return;
+
+							if (sub.schedule) {
+								const schedule =
+									typeof sub.schedule === "string"
+										? await client.subscriptionSchedules.retrieve(sub.schedule)
+										: sub.schedule;
+								if (
+									!banned ||
+									schedule.status !== "active" ||
+									schedule.metadata?.source !== "@better-auth/stripe" ||
+									schedule.end_behavior === "cancel"
+								)
+									continue;
+								await client.subscriptionSchedules.release(schedule.id);
+							}
 							await client.subscriptions.update(sub.id, {
 								cancel_at_period_end: banned,
 								metadata: { [banMarker]: banned ? userId : "" },
 							});
+							// An opposite update may have seen Stripe's old state while this write was pending.
+							if (recheck && (await getBanStatus(userId)) === !banned) {
+								return syncBan(customer, userId, !banned, false);
+							}
 						} catch (error) {
 							ctx.logger.error(
 								`Failed to sync ban for Stripe subscription ${sub.id}`,
