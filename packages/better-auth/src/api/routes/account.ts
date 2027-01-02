@@ -487,7 +487,7 @@ export const unlinkAccount = createAuthEndpoint(
 		method: "POST",
 		body: z.object({
 			accountId: z.string().meta({
-				description: "The Better Auth account ID to unlink",
+				description: "The ID of the account record to unlink",
 			}),
 		}),
 		use: [freshSessionMiddleware],
@@ -578,7 +578,7 @@ async function resolveUserId(
 const accountSelectionSchema = z.union([
 	z.strictObject({
 		accountId: z.string().meta({
-			description: "The Better Auth account ID",
+			description: "The ID of the account record",
 		}),
 		userId: z
 			.string()

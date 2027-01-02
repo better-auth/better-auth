@@ -1589,7 +1589,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
                   {
                     "properties": {
                       "accountId": {
-                        "description": "The Better Auth account ID",
+                        "description": "The ID of the account record",
                         "type": "string",
                       },
                       "userId": {
@@ -2761,7 +2761,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
                   {
                     "properties": {
                       "accountId": {
-                        "description": "The Better Auth account ID",
+                        "description": "The ID of the account record",
                         "type": "string",
                       },
                       "userId": {
@@ -4864,7 +4864,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
               "schema": {
                 "properties": {
                   "accountId": {
-                    "description": "The Better Auth account ID to unlink",
+                    "description": "The ID of the account record to unlink",
                     "type": "string",
                   },
                 },
