@@ -227,10 +227,10 @@ function getParameters(options: EndpointOptions) {
 	if (options.metadata?.openapi?.parameters) {
 		parameters.push(...options.metadata.openapi.parameters);
 	}
-	const query =
-		options.query instanceof z.core.$ZodOptional
-			? options.query._zod.def.innerType
-			: options.query;
+	const queryIsOptional = options.query instanceof z.core.$ZodOptional;
+	const query = queryIsOptional
+		? (options.query as z.core.$ZodOptional)._zod.def.innerType
+		: options.query;
 	if (
 		!options.metadata?.openapi?.parameters &&
 		query instanceof z.core.$ZodObject
@@ -241,6 +241,12 @@ function getParameters(options: EndpointOptions) {
 				parameters.push({
 					name: key,
 					in: "query",
+					// An optional query object can be omitted entirely, so its
+					// fields are never required parameters.
+					...(!queryIsOptional &&
+					getZodInputOptionality(value as z.ZodType<unknown>) === undefined
+						? { required: true }
+						: {}),
 					schema: parameterSchema,
 				});
 			}
