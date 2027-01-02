@@ -177,6 +177,7 @@ export const i18n = <Locales extends string[]>(
 						}
 
 						throw new APIError(returned.status, {
+							...returned.body,
 							code: errorCode,
 							message: translation,
 							originalMessage: returned.message,
