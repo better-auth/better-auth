@@ -1,7 +1,6 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import {
 	batchMigrateLegacyMetadata,
@@ -10,6 +9,7 @@ import {
 } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
+import { authoritativeApiKeySessionMiddleware } from "../session";
 import type { ApiKey } from "../types";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, isDefaultConfigId, resolveConfiguration } from ".";
@@ -93,7 +93,7 @@ export function listApiKeys({
 		"/api-key/list",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [authoritativeApiKeySessionMiddleware],
 			query: listApiKeysQuerySchema,
 			metadata: {
 				openapi: {

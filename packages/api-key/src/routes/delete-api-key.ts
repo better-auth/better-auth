@@ -1,7 +1,6 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import {
@@ -10,6 +9,7 @@ import {
 } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
+import { authoritativeApiKeySessionMiddleware } from "../session";
 import type { ApiKey } from "../types";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, resolveConfiguration } from ".";
@@ -44,7 +44,7 @@ export function deleteApiKey({
 		{
 			method: "POST",
 			body: deleteApiKeyBodySchema,
-			use: [sessionMiddleware],
+			use: [authoritativeApiKeySessionMiddleware],
 			metadata: {
 				openapi: {
 					description: "Delete an existing API key",

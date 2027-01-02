@@ -3,13 +3,13 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import { getSessionFromCtx } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import { defaultKeyHasher } from "../";
 import { setApiKey } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
+import { getAuthoritativeApiKeySession } from "../session";
 import type { ApiKey } from "../types";
 import { getDate } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
@@ -294,9 +294,7 @@ export function createApiKey({
 			// session deletion performed when a user is banned — would
 			// otherwise still be accepted within the cookie-cache window,
 			// letting it mint a fresh key that outlives the revoked session.
-			const session = await getSessionFromCtx(ctx, {
-				disableCookieCache: true,
-			});
+			const session = await getAuthoritativeApiKeySession(ctx);
 			const isClientRequest = ctx.request || ctx.headers;
 
 			// if this endpoint was being called from the client,

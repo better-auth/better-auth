@@ -2,12 +2,12 @@ import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import { getApiKeyById, migrateDoubleStringifiedMetadata } from "../adapter";
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
+import { authoritativeApiKeySessionMiddleware } from "../session";
 import type { ApiKey } from "../types";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, resolveConfiguration } from ".";
@@ -42,7 +42,7 @@ export function getApiKey({
 		{
 			method: "GET",
 			query: getApiKeyQuerySchema,
-			use: [sessionMiddleware],
+			use: [authoritativeApiKeySessionMiddleware],
 			metadata: {
 				openapi: {
 					description: "Retrieve an existing API key by ID",
