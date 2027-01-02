@@ -24,6 +24,11 @@ import { parseSessionOutput, parseUserOutput } from "../../db";
 import type { Prettify, Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import { isAPIError } from "../../utils/is-api-error";
+import {
+	isAuthoritativeSession,
+	isSessionOutsideStore,
+	markAuthoritativeSession,
+} from "../state/session-source";
 import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
 
 export const getSession = <Option extends BetterAuthOptions>() =>
@@ -536,12 +541,15 @@ export const getAuthoritativeSessionFromCtx = async <
 >(
 	ctx: GenericEndpointContext,
 ) => {
+	let session: { session: S & Session; user: U & User } | null;
 	if (!isStateful(ctx)) {
-		return getSessionFromCtx<U, S>(ctx);
+		session = await getSessionFromCtx<U, S>(ctx);
+	} else {
+		ctx.context.session = null;
+		session = await getSessionFromCtx<U, S>(ctx, { disableCookieCache: true });
 	}
-
-	ctx.context.session = null;
-	return getSessionFromCtx<U, S>(ctx, { disableCookieCache: true });
+	await markAuthoritativeSession(session?.session ? session : null);
+	return session;
 };
 
 /**
@@ -602,7 +610,13 @@ export const requestOnlySessionMiddleware = createAuthMiddleware(
  * is set to 0
  */
 export const freshSessionMiddleware = createAuthMiddleware(async (ctx) => {
-	const session = await getSessionFromCtx(ctx);
+	const currentSession = ctx.context.session;
+	const session =
+		currentSession?.session?.token &&
+		((await isAuthoritativeSession(currentSession)) ||
+			(await isSessionOutsideStore(currentSession.session.token)))
+			? currentSession
+			: await getAuthoritativeSessionFromCtx(ctx);
 	if (!session?.session) {
 		throw APIError.from("UNAUTHORIZED", {
 			message: "Unauthorized",

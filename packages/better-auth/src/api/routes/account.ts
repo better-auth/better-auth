@@ -1,5 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	createAuthEndpoint,
+	createAuthMiddleware,
+} from "@better-auth/core/api";
 import type { Account } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { OAuth2Tokens } from "@better-auth/core/oauth2";
@@ -32,12 +35,37 @@ import {
 	setTokenUtil,
 } from "../../oauth2/utils";
 import {
+	isAuthoritativeSession,
+	isSessionOutsideStore,
+} from "../state/session-source";
+import {
 	freshSessionMiddleware,
+	getAuthoritativeSessionFromCtx,
 	getSessionFromCtx,
 	isStateful,
 	sensitiveSessionMiddleware,
-	sessionMiddleware,
 } from "./session";
+
+const authoritativeAccountSessionMiddleware = createAuthMiddleware(
+	async (ctx) => {
+		const currentSession = ctx.context.session;
+		const session =
+			currentSession?.session?.token &&
+			((await isAuthoritativeSession(currentSession)) ||
+				(await isSessionOutsideStore(currentSession.session.token)))
+				? currentSession
+				: await getAuthoritativeSessionFromCtx(ctx);
+		if (!session?.session) {
+			throw APIError.from("UNAUTHORIZED", {
+				message: "Unauthorized",
+				code: "UNAUTHORIZED",
+			});
+		}
+		return {
+			session,
+		};
+	},
+);
 
 function parseStoredScopes(scope: string | null | undefined): string[] {
 	if (!scope) return [];
@@ -51,7 +79,7 @@ export const listUserAccounts = createAuthEndpoint(
 	"/list-accounts",
 	{
 		method: "GET",
-		use: [sessionMiddleware],
+		use: [authoritativeAccountSessionMiddleware],
 		metadata: {
 			openapi: {
 				operationId: "listUserAccounts",
