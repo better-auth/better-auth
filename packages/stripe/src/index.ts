@@ -5,7 +5,7 @@ import type { Organization } from "better-auth/plugins/organization";
 import { defu } from "defu";
 import type Stripe from "stripe";
 import { STRIPE_ERROR_CODES } from "./error-codes";
-import { customerMetadata } from "./metadata";
+import { banMarker, customerMetadata, subscriptionMetadata } from "./metadata";
 import {
 	cancelSubscription,
 	createBillingPortal,
@@ -22,6 +22,7 @@ import {
 	findActiveOrTrialingSubscription,
 	getPlans,
 	isActiveOrTrialing,
+	isStripePendingCancel,
 } from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
@@ -59,6 +60,53 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 				: {}),
 		},
 		init(ctx) {
+			// The after hook receives the full user, even for unrelated updates.
+			const banUpdates = new WeakSet<object>();
+			const syncBan = async (
+				customer: string,
+				userId: string,
+				banned: boolean,
+			) => {
+				try {
+					for await (const sub of client.subscriptions.list({
+						customer,
+						limit: 100,
+					})) {
+						if (
+							!isActiveOrTrialing(sub) ||
+							subscriptionMetadata.get(sub.metadata).referenceId !== userId
+						)
+							continue;
+
+						if (banned) {
+							if (isStripePendingCancel(sub)) continue;
+						} else if (
+							!sub.cancel_at_period_end ||
+							sub.metadata[banMarker] !== userId
+						) {
+							continue;
+						}
+
+						try {
+							await client.subscriptions.update(sub.id, {
+								cancel_at_period_end: banned,
+								metadata: { [banMarker]: banned ? userId : "" },
+							});
+						} catch (error) {
+							ctx.logger.error(
+								`Failed to sync ban for Stripe subscription ${sub.id}`,
+								error,
+							);
+						}
+					}
+				} catch (error) {
+					ctx.logger.error(
+						"Failed to list Stripe subscriptions for ban",
+						error,
+					);
+				}
+			};
+
 			// Validate: seatPriceId requires organization to be enabled
 			if (options.subscription?.enabled && !options.organization?.enabled) {
 				const warnIfSeatPricing = (plans: StripePlan[]) => {
@@ -413,12 +461,30 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 								},
 							},
 							update: {
+								async before(data, ctx) {
+									if (
+										ctx &&
+										options.subscription?.enabled &&
+										options.subscription.cancelOnBan &&
+										typeof data.banned === "boolean"
+									) {
+										banUpdates.add(ctx);
+									}
+								},
 								async after(user: User & WithStripeCustomerId, ctx) {
 									if (
 										!ctx ||
 										!user.stripeCustomerId // Only proceed if user has a Stripe customer ID
 									)
 										return;
+
+									if (
+										banUpdates.delete(ctx) &&
+										"banned" in user &&
+										typeof user.banned === "boolean"
+									) {
+										await syncBan(user.stripeCustomerId, user.id, user.banned);
+									}
 
 									try {
 										// Get the user from the database to check if email actually changed

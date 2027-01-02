@@ -65,6 +65,8 @@ export const customerMetadata = {
 	},
 };
 
+export const banMarker = "better_auth_banned_user";
+
 export const subscriptionMetadata = {
 	keys: {
 		userId: "userId",
@@ -79,7 +81,10 @@ export const subscriptionMetadata = {
 		internalFields: SubscriptionInternalMetadata,
 		...userMetadata: (Stripe.Emptyable<Stripe.MetadataParam> | undefined)[]
 	): Stripe.MetadataParam {
-		return mergeMetadata(internalFields, userMetadata);
+		const metadata = mergeMetadata(internalFields, userMetadata);
+		// Checkout metadata must never claim a cancellation came from a ban.
+		delete metadata[banMarker];
+		return metadata;
 	},
 
 	/**

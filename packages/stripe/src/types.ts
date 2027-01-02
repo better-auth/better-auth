@@ -260,8 +260,10 @@ export interface Subscription {
 
 export type SubscriptionOptions = {
 	/**
-	 * Subscription Configuration
+	 * Schedule cancellation at period end when the Admin plugin bans a user.
+	 * Unbanning restores only renewals stopped by the ban. Defaults to false.
 	 */
+	cancelOnBan?: boolean | undefined;
 	/**
 	 * List of plan
 	 */

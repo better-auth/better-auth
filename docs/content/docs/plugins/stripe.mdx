@@ -453,6 +453,14 @@ This will redirect the user to the Stripe Billing Portal where they can cancel t
   | `status`            | Changes to "canceled" only after the subscription has actually ended.                                                          |
 </Callout>
 
+#### Cancel renewals when a user is banned
+
+If you use the [Admin plugin](/docs/plugins/admin), set `subscription.cancelOnBan` to `true` in the Stripe plugin to stop renewals when you ban a user. This option is off by default.
+
+Active and trialing subscriptions with the user's ID as their `referenceId` are scheduled to end at the close of the current billing period. Organization subscriptions and existing cancellations are left alone.
+
+Unbanning the user before the period ends restores only renewals stopped by the ban. For temporary bans, this happens when the Admin plugin clears the ban on the user's next sign-in attempt. An ended subscription can't be restored.
+
 #### Restoring a Subscription
 
 > <small className="font-normal">**Note:** This only works for subscriptions that are still active but have a pending cancellation or a scheduled plan change. It cannot restore subscriptions that have already ended (`status: "canceled"` with `endedAt` set).</small>
