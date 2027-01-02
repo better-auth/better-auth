@@ -260,6 +260,26 @@ describe("trusted origins", () => {
 			}
 		});
 
+		it("should reject relative URLs that normalize to a protocol-relative path", async () => {
+			const { isTrustedOrigin } = await createAuthTestInstance();
+			const dotSegmentURLs = [
+				"/..//evil.com/",
+				"/.//evil.com/",
+				"/.././/evil.com/",
+				"/x/..//evil.com/",
+				"/x/../..//evil.com/",
+				"/%2e%2e//evil.com/",
+				"/.%2e//evil.com/",
+				"/..//evil.com/landing?x=1",
+			];
+
+			for (const url of dotSegmentURLs) {
+				await expect(
+					isTrustedOrigin(url, { allowRelativePaths: true }),
+				).resolves.toBe(false);
+			}
+		});
+
 		it("should reject urls with encoded malicious content", async () => {
 			const { isTrustedOrigin } = await createAuthTestInstance();
 

@@ -111,10 +111,14 @@ const isSafeRelativeURL = (value: string): boolean => {
 	}
 
 	try {
-		// Recheck authority after web-platform URL normalization.
+		// Recheck authority after web-platform URL normalization. A path such as
+		// `/..//evil.com/` resolves the dot segment to a pathname starting with
+		// `//`; emitting that pathname as a Location header turns it into a
+		// protocol-relative URL pointing at another origin.
+		const normalized = new URL(value, RELATIVE_URL_PARSER_ORIGIN);
 		return (
-			new URL(value, RELATIVE_URL_PARSER_ORIGIN).origin ===
-			RELATIVE_URL_PARSER_ORIGIN
+			normalized.origin === RELATIVE_URL_PARSER_ORIGIN &&
+			!normalized.pathname.startsWith("//")
 		);
 	} catch {
 		return false;
