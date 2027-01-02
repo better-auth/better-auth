@@ -1,5 +1,6 @@
 import {
 	getCurrentAdapter,
+	getCurrentDBAdapterAsyncLocalStorage,
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
@@ -50,10 +51,27 @@ function isSCIMGroupMutationConflict(
 	);
 }
 
+async function hasActiveAmbientTransaction(): Promise<boolean> {
+	try {
+		const storage = await getCurrentDBAdapterAsyncLocalStorage();
+		return Boolean(storage.getStore()?.isTransactionActive);
+	} catch {
+		return false;
+	}
+}
+
 export async function runGroupMutationTransaction<Result>(
 	adapter: DBAdapter,
 	callback: (transaction: DBTransactionAdapter) => Promise<Result>,
 ): Promise<Result> {
+	if (await hasActiveAmbientTransaction()) {
+		// Joining an ambient transaction cannot obtain a fresh snapshot on retry;
+		// let conflicts escape so the outer transaction owner can abort and retry.
+		return runWithTransaction(adapter, async () =>
+			callback(await getCurrentAdapter(adapter)),
+		);
+	}
+
 	for (let attempt = 1; attempt <= SCIM_GROUP_TRANSACTION_ATTEMPTS; attempt++) {
 		try {
 			return await runWithTransaction(adapter, async () =>

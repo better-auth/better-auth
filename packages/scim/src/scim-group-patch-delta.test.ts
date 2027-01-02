@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { runWithTransaction } from "@better-auth/core/context";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import type {
 	BetterAuthOptions,
@@ -14,6 +15,10 @@ import { getMigrations } from "better-auth/db/migration";
 import { describe, expect, it } from "vitest";
 import type { SCIMProjectedUserState } from ".";
 import { scim } from ".";
+import {
+	runGroupMutationTransaction,
+	throwConcurrentSCIMGroupMutation,
+} from "./group-state";
 import type {
 	SCIMGroup,
 	SCIMGroupMember,
@@ -1211,5 +1216,57 @@ describe("SCIM incremental Group PATCH", () => {
 		).rejects.toMatchObject({
 			statusCode: 404,
 		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13482
+	 */
+	it("lets concurrent conflicts escape when nested inside an ambient transaction", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as SCIMSubject[],
+			scimUser: [] as SCIMUser[],
+			scimGroup: [] as SCIMGroup[],
+			scimGroupMember: [] as SCIMGroupMember[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: memoryAdapter(data),
+		});
+		const context = await auth.$context;
+		const adapter = context.adapter as unknown as DBAdapter;
+
+		let innerAttempts = 0;
+		await expect(
+			runWithTransaction(adapter, () =>
+				runGroupMutationTransaction(adapter, async () => {
+					innerAttempts++;
+					throwConcurrentSCIMGroupMutation();
+				}),
+			),
+		).rejects.toThrow("The SCIM Group changed concurrently");
+		expect(innerAttempts).toBe(1);
+
+		let outerAttempts = 0;
+		let nestedAttempts = 0;
+		const result = await runGroupMutationTransaction(adapter, async () => {
+			outerAttempts++;
+			return runGroupMutationTransaction(adapter, async () => {
+				nestedAttempts++;
+				if (nestedAttempts === 1) {
+					throwConcurrentSCIMGroupMutation();
+				}
+				return "recovered";
+			});
+		});
+		expect(result).toBe("recovered");
+		expect(outerAttempts).toBe(2);
+		expect(nestedAttempts).toBe(2);
 	});
 });
