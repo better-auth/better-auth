@@ -1,5 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	createAuthEndpoint,
+	createAuthMiddleware,
+} from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
 	runWithTransaction,
@@ -22,11 +25,10 @@ import {
 import {
 	freshSessionMiddleware,
 	getAuthoritativeSessionFromCtx,
-	getSessionFromCtx,
+	isSessionOutsideStore,
 	isStateful,
 	requireResourceOwnership,
 	sensitiveSessionMiddleware,
-	sessionMiddleware,
 } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
@@ -62,6 +64,37 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
  */
 const hashSessionToken = (token: string) =>
 	createHash("SHA-256", "base64urlnopad").digest(token);
+
+/**
+ * Resolves the session from the authoritative source while preserving
+ * request sessions explicitly marked as built outside the session store
+ * (for example, `apiKey({ enableSessionForAPIKeys: true })`).
+ */
+const getAuthoritativePasskeySession = async (ctx: GenericEndpointContext) => {
+	const currentSession = ctx.context.session;
+	if (
+		currentSession?.session?.token &&
+		(await isSessionOutsideStore(currentSession.session.token))
+	) {
+		return currentSession;
+	}
+	return getAuthoritativeSessionFromCtx(ctx);
+};
+
+const authoritativePasskeySessionMiddleware = createAuthMiddleware(
+	async (ctx) => {
+		const session = await getAuthoritativePasskeySession(ctx);
+		if (!session?.session) {
+			throw APIError.from("UNAUTHORIZED", {
+				message: "Unauthorized",
+				code: "UNAUTHORIZED",
+			});
+		}
+		return {
+			session,
+		};
+	},
+);
 
 async function registrationSourceMatches(
 	source: StoredChallengeValue["registrationSource"],
@@ -528,7 +561,7 @@ export const generatePasskeyAuthenticationOptions = (
 			},
 		},
 		async (ctx) => {
-			const session = await getSessionFromCtx(ctx);
+			const session = await getAuthoritativePasskeySession(ctx);
 			let userPasskeys: Passkey[] = [];
 			if (session) {
 				userPasskeys = await ctx.context.adapter.findMany<Passkey>({
@@ -1112,7 +1145,7 @@ export const listPasskeys = createAuthEndpoint(
 	"/passkey/list-user-passkeys",
 	{
 		method: "GET",
-		use: [sessionMiddleware],
+		use: [authoritativePasskeySessionMiddleware],
 		metadata: {
 			openapi: {
 				description: "List all passkeys for the authenticated user",
@@ -1181,7 +1214,7 @@ export const deletePasskey = createAuthEndpoint(
 		method: "POST",
 		body: deletePasskeyBodySchema,
 		use: [
-			sessionMiddleware,
+			authoritativePasskeySessionMiddleware,
 			requireResourceOwnership({
 				model: "passkey",
 				idParam: "id",
@@ -1257,7 +1290,7 @@ export const updatePasskey = createAuthEndpoint(
 		method: "POST",
 		body: updatePassKeyBodySchema,
 		use: [
-			sessionMiddleware,
+			authoritativePasskeySessionMiddleware,
 			requireResourceOwnership({
 				model: "passkey",
 				idParam: "id",
