@@ -693,4 +693,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/refgrow.png",
 		},
 	},
+	{
+		name: "@signupbouncer/better-auth",
+		url: "https://github.com/signupbouncer/signupbouncer-better-auth",
+		description:
+			"Refuses signups from throwaway email addresses and repeat signups before Better Auth creates the user, using the SignupBouncer API. If the SignupBouncer check fails or takes longer than 1.5 seconds, the signup goes through.",
+		author: {
+			name: "SignupBouncer",
+			github: "signupbouncer",
+			avatar: "https://github.com/signupbouncer.png",
+		},
+	},
 ];
