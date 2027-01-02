@@ -335,7 +335,7 @@ export const expoClient = (opts: ExpoClientOptions) => {
 				 * ```
 				 */
 				getCookie: async () => {
-					const storedCookie = await storage.getItemAsync(cookieName);
+					const storedCookie = await storage.getCachedItemAsync(cookieName);
 					return getCookie(storedCookie);
 				},
 			};
@@ -411,7 +411,8 @@ export const expoClient = (opts: ExpoClientOptions) => {
 								} catch {}
 							}
 
-							const storedCookieJson = await storage.getItemAsync(cookieName);
+							const storedCookieJson =
+								await storage.getCachedItemAsync(cookieName);
 							const oauthStateValue = getOAuthStateValue(
 								storedCookieJson,
 								cookiePrefix,
@@ -464,7 +465,7 @@ export const expoClient = (opts: ExpoClientOptions) => {
 						// still needs the current session cookie, so it also needs an origin
 						// header for the server-side CSRF check.
 						const storedCookie = isLinkSocial
-							? await storage.getItemAsync(cookieName)
+							? await storage.getCachedItemAsync(cookieName)
 							: null;
 						const cookie = getCookie(storedCookie);
 						options.headers = {
@@ -476,7 +477,7 @@ export const expoClient = (opts: ExpoClientOptions) => {
 							"x-skip-oauth-proxy": "true",
 						};
 					} else {
-						const storedCookie = await storage.getItemAsync(cookieName);
+						const storedCookie = await storage.getCachedItemAsync(cookieName);
 						const cookie = getCookie(storedCookie);
 						options.headers = {
 							...options.headers,
