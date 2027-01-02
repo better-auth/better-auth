@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { runWithTransaction } from "@better-auth/core/context";
+import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import type {
 	BetterAuthOptions,
 	DBAdapter,
@@ -8,10 +11,20 @@ import type {
 import { betterAuth } from "better-auth";
 import type { MemoryDB } from "better-auth/adapters/memory";
 import { memoryAdapter } from "better-auth/adapters/memory";
+import { getMigrations } from "better-auth/db/migration";
 import { describe, expect, it } from "vitest";
 import type { SCIMProjectedUserState } from ".";
 import { scim } from ".";
-import type { SCIMGroupMember, SCIMSubject, SCIMUser } from "./persistence";
+import {
+	runGroupMutationTransaction,
+	throwConcurrentSCIMGroupMutation,
+} from "./group-state";
+import type {
+	SCIMGroup,
+	SCIMGroupMember,
+	SCIMSubject,
+	SCIMUser,
+} from "./persistence";
 
 const BASE_URL = "http://localhost:3000";
 const PATCH_OP_SCHEMA =
@@ -104,6 +117,100 @@ function createSubjectLockingMemoryAdapter(
 				}
 			},
 		};
+	};
+}
+
+function createReadCommittedGroupLockAdapter(
+	data: MemoryDB & {
+		scimGroup: Array<
+			Pick<
+				SCIMGroup,
+				| "id"
+				| "connectionId"
+				| "provisioningDomainId"
+				| "revision"
+				| "updatedAt"
+			>
+		>;
+	},
+) {
+	const groupLockTails = new Map<string, Promise<void>>();
+	let transactionAttempts = 0;
+	const groupLockHasRevisionPredicate: boolean[] = [];
+
+	return {
+		database: (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) => {
+					transactionAttempts++;
+					const releases: Array<() => void> = [];
+					const heldGroupIds = new Set<string>();
+					try {
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							input: IncrementOneInput,
+						) => {
+							if (
+								input.model === "scimGroup" &&
+								input.increment.revision !== undefined
+							) {
+								const groupId = findWhereValue(input.where, "id");
+								const expectedRevision = findWhereValue(
+									input.where,
+									"revision",
+								);
+								groupLockHasRevisionPredicate.push(
+									typeof expectedRevision === "number",
+								);
+								if (typeof groupId === "string" && !heldGroupIds.has(groupId)) {
+									const previousTail = groupLockTails.get(groupId);
+									let release!: () => void;
+									const currentTail = new Promise<void>((resolve) => {
+										release = resolve;
+									});
+									groupLockTails.set(groupId, currentTail);
+									await previousTail;
+									heldGroupIds.add(groupId);
+									releases.push(() => {
+										release();
+										if (groupLockTails.get(groupId) === currentTail) {
+											groupLockTails.delete(groupId);
+										}
+									});
+									// Yield while holding the row lock so parallel callers overlap.
+									await Promise.resolve();
+									if (typeof expectedRevision === "number") {
+										const liveGroup = data.scimGroup.find(
+											(group) => group.id === groupId,
+										);
+										if (!liveGroup || liveGroup.revision !== expectedRevision) {
+											return null;
+										}
+									}
+								}
+							}
+							return adapter.incrementOne<Row>(input);
+						};
+
+						return await callback({
+							...adapter,
+							incrementOne,
+						});
+					} finally {
+						for (const release of releases.reverse()) release();
+					}
+				},
+			};
+		},
+		get transactionAttempts() {
+			return transactionAttempts;
+		},
+		groupLockHasRevisionPredicate,
 	};
 }
 
@@ -655,5 +762,511 @@ describe("SCIM incremental Group PATCH", () => {
 					membership.groupId === group.id && membership.scimUserId === user.id,
 			),
 		).toBe(false);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13482
+	 */
+	it("persists all 24 parallel member add and remove PATCHes under READ COMMITTED row locks", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as SCIMSubject[],
+			scimUser: [] as SCIMUser[],
+			scimGroup: [] as Array<
+				Pick<
+					SCIMGroup,
+					| "id"
+					| "connectionId"
+					| "provisioningDomainId"
+					| "revision"
+					| "updatedAt"
+				>
+			>,
+			scimGroupMember: [] as SCIMGroupMember[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		const lockAdapter = createReadCommittedGroupLockAdapter(data);
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: lockAdapter.database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+						},
+					],
+				}),
+			],
+		});
+		const headers = { authorization: "Bearer test-scim-token" };
+		const userIds: string[] = [];
+		for (let i = 0; i < 24; i++) {
+			const user = await auth.api.createSCIMUser({
+				body: {
+					schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+					userName: `parallel-${i}@example.com`,
+				},
+				headers,
+			});
+			userIds.push(user.id);
+		}
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+				displayName: "parallel",
+			},
+			headers,
+		});
+		const attemptsBeforeAdds = lockAdapter.transactionAttempts;
+		lockAdapter.groupLockHasRevisionPredicate.length = 0;
+
+		const addOutcomes = await Promise.allSettled(
+			userIds.map((id) =>
+				auth.api.patchSCIMGroup({
+					params: { groupId: group.id },
+					body: {
+						schemas: [PATCH_OP_SCHEMA],
+						Operations: [
+							{ op: "add", path: "members", value: [{ value: id }] },
+						],
+					},
+					headers,
+				}),
+			),
+		);
+
+		expect(addOutcomes.filter((o) => o.status === "rejected")).toHaveLength(0);
+		expect(addOutcomes.filter((o) => o.status === "fulfilled")).toHaveLength(
+			24,
+		);
+		expect(
+			data.scimGroupMember.filter((member) => member.groupId === group.id),
+		).toHaveLength(24);
+		expect(
+			data.scimGroup.find((candidate) => candidate.id === group.id)?.revision,
+		).toBe(24);
+		expect(lockAdapter.transactionAttempts - attemptsBeforeAdds).toBe(24);
+		expect(lockAdapter.groupLockHasRevisionPredicate).toHaveLength(24);
+		expect(lockAdapter.groupLockHasRevisionPredicate.every((has) => !has)).toBe(
+			true,
+		);
+
+		const removeOutcomes = await Promise.allSettled(
+			userIds.map((id) =>
+				auth.api.patchSCIMGroup({
+					params: { groupId: group.id },
+					body: {
+						schemas: [PATCH_OP_SCHEMA],
+						Operations: [
+							{ op: "remove", path: "members", value: [{ value: id }] },
+						],
+					},
+					headers,
+				}),
+			),
+		);
+
+		expect(removeOutcomes.filter((o) => o.status === "rejected")).toHaveLength(
+			0,
+		);
+		expect(removeOutcomes.filter((o) => o.status === "fulfilled")).toHaveLength(
+			24,
+		);
+		expect(
+			data.scimGroupMember.filter((member) => member.groupId === group.id),
+		).toHaveLength(0);
+		expect(
+			data.scimGroup.find((candidate) => candidate.id === group.id)?.revision,
+		).toBe(48);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13482
+	 */
+	it("persists 24 parallel member PATCHes on a Kysely SQLite database", async ({
+		onTestFinished,
+	}) => {
+		const sqlite = new DatabaseSync(":memory:");
+		onTestFinished(() => sqlite.close());
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: {
+				dialect: new NodeSqliteDialect({ database: sqlite }),
+				type: "sqlite",
+				transaction: true,
+			},
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+						},
+					],
+				}),
+			],
+		});
+		const migrations = await getMigrations(auth.options);
+		await migrations.runMigrations();
+		const headers = { authorization: "Bearer test-scim-token" };
+		const userIds: string[] = [];
+		for (let i = 0; i < 24; i++) {
+			const user = await auth.api.createSCIMUser({
+				body: {
+					schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+					userName: `sqlite-parallel-${i}@example.com`,
+				},
+				headers,
+			});
+			userIds.push(user.id);
+		}
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+				displayName: "sqlite-parallel",
+			},
+			headers,
+		});
+
+		const outcomes = await Promise.allSettled(
+			userIds.map((id) =>
+				auth.api.patchSCIMGroup({
+					params: { groupId: group.id },
+					body: {
+						schemas: [PATCH_OP_SCHEMA],
+						Operations: [
+							{ op: "add", path: "members", value: [{ value: id }] },
+						],
+					},
+					headers,
+				}),
+			),
+		);
+
+		expect(outcomes.filter((o) => o.status === "rejected")).toHaveLength(0);
+		const stored = sqlite
+			.prepare(
+				`SELECT count(*) AS n FROM "scimGroupMember" WHERE "groupId" = ?`,
+			)
+			.get(group.id) as { n: number };
+		expect(stored.n).toBe(24);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13482
+	 */
+	it("retries high-contention parallel PATCHes adding one user to 12 Groups", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as SCIMSubject[],
+			scimUser: [] as SCIMUser[],
+			scimGroup: [] as { id: string }[],
+			scimGroupMember: [] as SCIMGroupMember[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		let concurrentPhase = false;
+		let activeCallbacks = 0;
+		let maximumActiveCallbacks = 0;
+		let projectedRoles: string[] = [];
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: createSubjectLockingMemoryAdapter(data, () => {}),
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+						},
+					],
+					projection: {
+						roles: {
+							map: ({ source }) => [`role:${source.displayName}`],
+							exists: () => true,
+						},
+						async reconcileUser(state: SCIMProjectedUserState) {
+							if (!concurrentPhase) return;
+							activeCallbacks++;
+							maximumActiveCallbacks = Math.max(
+								maximumActiveCallbacks,
+								activeCallbacks,
+							);
+							try {
+								await Promise.resolve();
+								projectedRoles = state.grants.map((grant) => grant.role).sort();
+							} finally {
+								activeCallbacks--;
+							}
+						},
+					},
+				}),
+			],
+		});
+		const headers = { authorization: "Bearer test-scim-token" };
+		const user = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "high-contention@example.com",
+			},
+			headers,
+		});
+		const groupNames = Array.from(
+			{ length: 12 },
+			(_, index) => `group-${String(index).padStart(2, "0")}`,
+		);
+		const groups = [];
+		for (const displayName of groupNames) {
+			groups.push(
+				await auth.api.createSCIMGroup({
+					body: {
+						schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+						displayName,
+					},
+					headers,
+				}),
+			);
+		}
+		concurrentPhase = true;
+
+		const outcomes = await Promise.allSettled(
+			groups.map((group) =>
+				auth.api.patchSCIMGroup({
+					params: { groupId: group.id },
+					body: {
+						schemas: [PATCH_OP_SCHEMA],
+						Operations: [
+							{ op: "add", path: "members", value: [{ value: user.id }] },
+						],
+					},
+					headers,
+				}),
+			),
+		);
+
+		expect(outcomes.filter((o) => o.status === "rejected")).toHaveLength(0);
+		expect(
+			data.scimGroupMember.filter((member) => member.scimUserId === user.id),
+		).toHaveLength(12);
+		expect(maximumActiveCallbacks).toBe(1);
+		expect(projectedRoles).toEqual(groupNames.map((name) => `role:${name}`));
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13482
+	 */
+	it("preserves 409 domain mismatch and 404 missing Group errors on lock miss", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as SCIMSubject[],
+			scimUser: [] as SCIMUser[],
+			scimGroup: [] as Array<
+				Pick<
+					SCIMGroup,
+					| "id"
+					| "connectionId"
+					| "provisioningDomainId"
+					| "revision"
+					| "updatedAt"
+				>
+			>,
+			scimGroupMember: [] as SCIMGroupMember[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		let deleteBeforeLock = false;
+		let changeDomainBeforeLock = false;
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: (options: BetterAuthOptions): DBAdapter => {
+				const adapter = memoryAdapter(data)(options);
+				return {
+					...adapter,
+					transaction: async <Result>(
+						callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+					) =>
+						adapter.transaction(async (transaction) => {
+							const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+								Row,
+							>(
+								input: IncrementOneInput,
+							) => {
+								if (input.model === "scimGroup") {
+									const groupId = findWhereValue(input.where, "id");
+									if (deleteBeforeLock) {
+										deleteBeforeLock = false;
+										data.scimGroup = data.scimGroup.filter(
+											(group) => group.id !== groupId,
+										);
+										return null;
+									}
+									if (changeDomainBeforeLock) {
+										changeDomainBeforeLock = false;
+										const liveGroup = data.scimGroup.find(
+											(group) => group.id === groupId,
+										);
+										if (liveGroup) {
+											liveGroup.provisioningDomainId = "other-domain";
+										}
+										return null;
+									}
+								}
+								return transaction.incrementOne<Row>(input);
+							};
+							const findOne: DBTransactionAdapter["findOne"] = async <Row>(
+								input: Parameters<DBTransactionAdapter["findOne"]>[0],
+							) => {
+								if (input.model === "scimGroup") {
+									return adapter.findOne<Row>(input);
+								}
+								return transaction.findOne<Row>(input);
+							};
+							return callback({ ...transaction, findOne, incrementOne });
+						}),
+				};
+			},
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+						},
+					],
+				}),
+			],
+		});
+		const headers = { authorization: "Bearer test-scim-token" };
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+				displayName: "lock-miss",
+			},
+			headers,
+		});
+
+		changeDomainBeforeLock = true;
+		await expect(
+			auth.api.patchSCIMGroup({
+				params: { groupId: group.id },
+				body: { schemas: [PATCH_OP_SCHEMA], Operations: [] },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({
+				detail:
+					"The connection provisioningDomainId changed after resources were created",
+			}),
+		});
+		const domainMismatchGroup = data.scimGroup.find(
+			(candidate) => candidate.id === group.id,
+		);
+		expect(domainMismatchGroup?.revision).toBe(0);
+		if (domainMismatchGroup) {
+			domainMismatchGroup.provisioningDomainId = "workforce";
+		}
+
+		deleteBeforeLock = true;
+		await expect(
+			auth.api.patchSCIMGroup({
+				params: { groupId: group.id },
+				body: { schemas: [PATCH_OP_SCHEMA], Operations: [] },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 404,
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13482
+	 */
+	it("lets concurrent conflicts escape when nested inside an ambient transaction", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as SCIMSubject[],
+			scimUser: [] as SCIMUser[],
+			scimGroup: [] as SCIMGroup[],
+			scimGroupMember: [] as SCIMGroupMember[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: memoryAdapter(data),
+		});
+		const context = await auth.$context;
+		const adapter = context.adapter as unknown as DBAdapter;
+
+		let innerAttempts = 0;
+		await expect(
+			runWithTransaction(adapter, () =>
+				runGroupMutationTransaction(adapter, async () => {
+					innerAttempts++;
+					throwConcurrentSCIMGroupMutation();
+				}),
+			),
+		).rejects.toThrow("The SCIM Group changed concurrently");
+		expect(innerAttempts).toBe(1);
+
+		let outerAttempts = 0;
+		let nestedAttempts = 0;
+		const result = await runGroupMutationTransaction(adapter, async () => {
+			outerAttempts++;
+			return runGroupMutationTransaction(adapter, async () => {
+				nestedAttempts++;
+				if (nestedAttempts === 1) {
+					throwConcurrentSCIMGroupMutation();
+				}
+				return "recovered";
+			});
+		});
+		expect(result).toBe("recovered");
+		expect(outerAttempts).toBe(2);
+		expect(nestedAttempts).toBe(2);
 	});
 });
