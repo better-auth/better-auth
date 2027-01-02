@@ -194,6 +194,8 @@ export interface DBAdapterFactoryConfig<
 	customTransformInput?:
 		| ((props: {
 				data: any;
+				/** The original filter, before driver serialization. Absent for write data. */
+				where?: Readonly<Where> | undefined;
 				/**
 				 * The fields of the model.
 				 */

@@ -46,8 +46,10 @@ import {
 	escapeLikePattern,
 	insensitiveEq,
 	insensitiveInArray,
+	insensitiveJson,
 	insensitiveNe,
 	insensitiveNotInArray,
+	isJsonColumn,
 } from "./query-builders";
 import { findDrizzleSchemaProblems } from "./schema-check";
 
@@ -193,6 +195,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 		(db: DB, inTransaction = false): AdapterFactoryCustomizeAdapterCreator =>
 		({
 			getFieldName,
+			getFieldAttributes,
 			getDefaultFieldName,
 			getDefaultModelName,
 			options,
@@ -372,6 +375,19 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					}
 					return field;
 				};
+				const jsonFilter = (w: Where, column: Column) => {
+					if (
+						w.mode === "insensitive" &&
+						getFieldAttributes({ model: modelKey, field: w.field }).type ===
+							"json"
+					)
+						return insensitiveJson(
+							column,
+							w,
+							config.provider,
+							config.provider !== "pg",
+						);
+				};
 				if (!where) return [];
 				if (where.length === 1) {
 					const w = where[0];
@@ -379,6 +395,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						return [];
 					}
 					const field = resolveFieldName(w);
+					const json = jsonFilter(w, schemaModel[field]);
+					if (json) return [json];
 					const mode = w.mode ?? "sensitive";
 					const isInsensitive =
 						mode === "insensitive" &&
@@ -514,6 +532,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const andClause = and(
 					...andGroup.map((w) => {
 						const field = resolveFieldName(w);
+						const json = jsonFilter(w, schemaModel[field]);
+						if (json) return json;
 						const mode = w.mode ?? "sensitive";
 						const isInsensitive =
 							mode === "insensitive" &&
@@ -632,6 +652,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const orClause = or(
 					...orGroup.map((w) => {
 						const field = resolveFieldName(w);
+						const json = jsonFilter(w, schemaModel[field]);
+						if (json) return json;
 						const mode = w.mode ?? "sensitive";
 						const isInsensitive =
 							mode === "insensitive" &&
@@ -1288,7 +1310,22 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					? true
 					: false,
 			supportsArrays: config.provider === "pg" ? true : false,
-			customTransformInput: ({ data, fieldAttributes, model, field }) => {
+			customTransformInput: ({
+				data,
+				fieldAttributes,
+				model,
+				field,
+				where,
+			}) => {
+				if (
+					where?.mode === "insensitive" &&
+					fieldAttributes.type === "json" &&
+					config.provider !== "pg" &&
+					["eq", "ne", "in", "not_in"].includes(where.operator ?? "eq")
+				) {
+					const column = (config.schema || db._.fullSchema)?.[model]?.[field];
+					if (isJsonColumn(column)) return where.value;
+				}
 				if (fieldAttributes.type !== "date") return data;
 				const schema = config.schema || db._.fullSchema;
 				return toDriverDate(data, schema?.[model]?.[field], config.provider);

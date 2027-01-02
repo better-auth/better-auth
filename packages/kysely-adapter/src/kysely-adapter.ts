@@ -366,6 +366,55 @@ export const kyselyAdapter = (
 								value.every((v) => typeof v === "string")));
 
 					const expr = (eb: any) => {
+						if (
+							mode === "insensitive" &&
+							(config?.type === "postgres" || config?.type === "mysql") &&
+							getFieldAttributes({ model: modelKey, field: _field }).type ===
+								"json"
+						) {
+							const column = sql.ref(`${model}.${field}`);
+							const lhs =
+								config.type === "postgres"
+									? sql`LOWER(${column}::jsonb::text)`
+									: sql`LOWER(${column})`;
+							const rhs = (item: string | null) =>
+								sql`LOWER(${JSON.stringify(item)})`;
+							// MySQL stores JSON null as the token null. SQL NOT IN (NULL) would reject every row.
+							if (
+								config.type === "mysql" &&
+								value === null &&
+								operator === "not_in"
+							)
+								return eb(lhs, "not in", [rhs(null)]);
+							if (
+								isInsensitive &&
+								(operator === "in" || operator === "not_in")
+							) {
+								const items = Array.isArray(value) ? value : [value];
+								if (!items.length)
+									return operator === "in" ? sql`false` : sql`true`;
+								return eb(
+									lhs,
+									operator === "in" ? "in" : "not in",
+									items.map(rhs),
+								);
+							}
+							if (operator === "eq" || operator === "ne") {
+								const comparison = operator === "eq" ? "=" : "<>";
+								if (typeof value === "string")
+									return eb(lhs, comparison, rhs(value));
+								if (
+									config.type === "mysql" &&
+									(value === null || Array.isArray(value))
+								) {
+									return eb(
+										column,
+										comparison,
+										sql`JSON_EXTRACT(${JSON.stringify(value)}, '$')`,
+									);
+								}
+							}
+						}
 						const f = `${model}.${field}`;
 						if (operator.toLowerCase() === "in") {
 							if (isInsensitive) {
@@ -1059,6 +1108,16 @@ export const kyselyAdapter = (
 	adapterOptions = {
 		config: {
 			adapterId: "kysely",
+			customTransformInput: ({ data, fieldAttributes, where }) => {
+				if (
+					config?.type === "mysql" &&
+					where?.mode === "insensitive" &&
+					fieldAttributes.type === "json" &&
+					["eq", "ne", "in", "not_in"].includes(where.operator ?? "eq")
+				)
+					return where.value;
+				return data;
+			},
 			adapterName: "Kysely Adapter",
 			usePlural: config?.usePlural,
 			debugLogs: config?.debugLogs,

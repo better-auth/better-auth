@@ -1,9 +1,49 @@
-import type { ilike, SQL } from "drizzle-orm";
-import { sql } from "drizzle-orm";
+import type { Where } from "@better-auth/core/db/adapter";
+import type { Column, ilike, SQL } from "drizzle-orm";
+import { eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 
 type DrizzleColumn = Parameters<typeof ilike>[0];
 
 type DrizzleProvider = "pg" | "mysql" | "sqlite";
+
+export function isJsonColumn(column: Column | undefined): boolean {
+	return (
+		column !== undefined && ["json", "object json"].includes(column.dataType)
+	);
+}
+
+/** Compare JSON strings with their quotes so "1" cannot match the number 1. */
+export function insensitiveJson(
+	column: Column,
+	{ mode, operator = "eq", value }: Where,
+	provider: DrizzleProvider,
+	serialized = false,
+): SQL | undefined {
+	if (mode !== "insensitive" || !isJsonColumn(column)) return;
+	const lhs =
+		provider === "pg"
+			? sql`LOWER(${column}::jsonb::text)`
+			: sql`LOWER(${column})`;
+	const rhs = (item: string) => sql`LOWER(${JSON.stringify(item)})`;
+	if (operator === "in" || operator === "not_in") {
+		if (
+			Array.isArray(value) &&
+			value.every((item) => typeof item === "string")
+		) {
+			const compare = operator === "in" ? inArray : notInArray;
+			return compare(lhs, value.map(rhs));
+		}
+		return;
+	}
+	if (operator !== "eq" && operator !== "ne") return;
+	const compare = operator === "eq" ? eq : ne;
+	if (typeof value === "string") return compare(lhs, rhs(value));
+	// MySQL treats a bound JSON array as a string unless the server decodes it.
+	if (provider === "mysql" && Array.isArray(value))
+		return compare(column, sql`JSON_EXTRACT(${JSON.stringify(value)}, '$')`);
+	// Keep the default adapter's JSON null distinct from SQL NULL.
+	if (serialized && value === null) return compare(lhs, sql`'null'`);
+}
 
 /**
  * Escapes backslash, `%` and `_` so a value matches literally inside a LIKE pattern

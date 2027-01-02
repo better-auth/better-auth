@@ -16,6 +16,7 @@ const users = sqliteTable("user", {
 	email: text("email").notNull(),
 	emailVerified: integer("emailVerified", { mode: "boolean" }).notNull(),
 	image: text("image"),
+	metadata: text("metadata", { mode: "json" }),
 	createdAt: integer("createdAt", { mode: "timestamp" }).notNull(),
 	updatedAt: integer("updatedAt", { mode: "timestamp" }).notNull(),
 });
@@ -48,6 +49,7 @@ describe("drizzle relations-v2 adapter: case-insensitive where on the joins path
 		provider: "sqlite",
 	})({
 		advanced: { database: { joins: true } },
+		user: { additionalFields: { metadata: { type: "json", required: false } } },
 	});
 
 	beforeEach(() => {
@@ -60,6 +62,7 @@ describe("drizzle relations-v2 adapter: case-insensitive where on the joins path
 				email TEXT NOT NULL,
 				emailVerified INTEGER NOT NULL DEFAULT 0,
 				image TEXT,
+				metadata TEXT,
 				createdAt INTEGER NOT NULL,
 				updatedAt INTEGER NOT NULL
 			);
@@ -87,6 +90,31 @@ describe("drizzle relations-v2 adapter: case-insensitive where on the joins path
 
 	afterAll(() => {
 		sqliteDb.close();
+	});
+
+	/** @see https://orm.drizzle.team/docs/joins#aliases--selfjoins */
+	it("matches a JSON string on the aliased table and keeps joined sessions", async () => {
+		sqliteDb.exec(`UPDATE user SET metadata = '"Ada"' WHERE id = 'u1'`);
+		const result = await adapter.findMany<{
+			id: string;
+			session: { id: string }[];
+		}>({
+			model: "user",
+			where: [
+				{
+					field: "metadata",
+					operator: "in",
+					value: ["ADA"],
+					mode: "insensitive",
+				},
+			],
+			join: { session: true },
+		});
+		expect(result.map((row) => row.id)).toEqual(["u1"]);
+		expect(result[0]?.session.map((row) => row.id).sort()).toEqual([
+			"s1",
+			"s2",
+		]);
 	});
 
 	it("findOne matches case-insensitively and still joins", async () => {
