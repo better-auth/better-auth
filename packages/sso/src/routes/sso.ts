@@ -59,7 +59,8 @@ import {
 	parseSSOProviderReference,
 	SSO_PROVIDER_STATE_KEY,
 } from "../provider-reference";
-import { validateCertSources, validateConfigAlgorithms } from "../saml";
+import { validateConfigAlgorithms } from "../saml/algorithm-config";
+import { validateCertSources } from "../saml/cert";
 import { SAML_ERROR_CODES } from "../saml/error-codes";
 import { generateRelayState } from "../saml-state";
 import type {
@@ -83,26 +84,23 @@ import {
 } from "../user-resolution";
 import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
-import {
-	assertSAMLIdentityProviderAuthority,
-	assertSAMLMetadataSize,
-	assertSAMLServiceProviderMetadataPolicy,
-	createIdP,
-	createSAMLPostForm,
-	createSP,
-	findSAMLProvider,
-} from "./helpers";
+import type { createIdP, createSP } from "./helpers";
 import {
 	filterSSOProviderAdditionalFields,
 	hasOrgAdminRole,
 	lockSSOProviderForAccountLink,
 } from "./providers";
 import {
+	assertSAMLIdentityProviderAuthority,
+	assertSAMLMetadataSize,
+	createSAMLPostForm,
+	findSAMLProvider,
+} from "./saml-light-helpers";
+import {
 	buildSAMLRedirectUrl,
 	getSAMLRedirectCandidates,
 	getSafeRedirectUrl,
-	processSAMLResponse,
-} from "./saml-pipeline";
+} from "./saml-redirects";
 import {
 	getRegisterSSOProviderBodySchema,
 	parseSSOProviderAdditionalFields,
@@ -184,6 +182,7 @@ export const spMetadata = (options?: SSOOptions) => {
 				});
 			}
 
+			const { createSP } = await import("./saml-runtime");
 			const sp = createSP(
 				parsedSamlConfig,
 				ctx.context.baseURL,
@@ -624,6 +623,9 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 
 				validateCertSources(body.samlConfig);
 				assertSAMLIdentityProviderAuthority(body.samlConfig);
+				const { assertSAMLServiceProviderMetadataPolicy } = await import(
+					"./saml-runtime"
+				);
 				assertSAMLServiceProviderMetadataPolicy({
 					...body.samlConfig,
 					issuer: body.issuer,
@@ -1246,6 +1248,7 @@ export const signInSSO = (options?: SSOOptions) => {
 					providerReference,
 				);
 
+				const { createIdP, createSP } = await import("./saml-runtime");
 				const sp = createSP(
 					parsedSamlConfig,
 					ctx.context.baseURL,
@@ -2164,6 +2167,7 @@ export const acsEndpoint = (options?: SSOOptions) => {
 			}
 
 			try {
+				const { processSAMLResponse } = await import("./saml-runtime");
 				const safeRedirectUrl = await processSAMLResponse(
 					ctx,
 					{
@@ -2297,6 +2301,7 @@ export const sloEndpoint = (options?: SSOOptions) => {
 			}
 
 			const config = provider.samlConfig as SAMLConfig;
+			const { createIdP, createSP } = await import("./saml-runtime");
 			const sp = createSP(config, ctx.context.baseURL, providerId, {
 				sloOptions: {
 					wantLogoutRequestSigned: options?.saml?.wantLogoutRequestSigned,
@@ -2545,6 +2550,7 @@ export const initiateSLO = (options?: SSOOptions) => {
 				);
 			}
 
+			const { createIdP, createSP } = await import("./saml-runtime");
 			const sp = createSP(config, ctx.context.baseURL, providerId, {
 				sloOptions: {
 					wantLogoutRequestSigned: options?.saml?.wantLogoutRequestSigned,

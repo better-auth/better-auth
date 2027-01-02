@@ -18,13 +18,9 @@ import {
 	validateOIDCEndpointUrls,
 } from "../oidc";
 import { computeSSOProviderReference } from "../provider-reference";
-import {
-	getSAMLPostAssertionConsumerServiceUrls,
-	resolveSigningCerts,
-	validateCertSources,
-	validateConfigAlgorithms,
-} from "../saml";
-import { parseSAMLServiceProviderMetadata } from "../saml/response-binding";
+import { validateConfigAlgorithms } from "../saml/algorithm-config";
+import { resolveSigningCerts, validateCertSources } from "../saml/cert";
+import type { parseSAMLServiceProviderMetadata } from "../saml/response-binding";
 import type {
 	Member,
 	OIDCConfig,
@@ -42,12 +38,11 @@ import {
 	parseCertificate,
 	safeJsonParse,
 } from "../utils";
+import type { createIdP } from "./helpers";
 import {
 	assertSAMLIdentityProviderAuthority,
 	assertSAMLMetadataSize,
-	assertSAMLServiceProviderMetadataPolicy,
-	createIdP,
-} from "./helpers";
+} from "./saml-light-helpers";
 import {
 	getUpdateSSOProviderBodySchema,
 	parseSSOProviderAdditionalFields,
@@ -132,10 +127,15 @@ function oidcIdentityBoundaryChanged(
  * authentication-boundary change, but they do not change which IdP identities
  * linked accounts belong to.
  */
-function samlBoundaryChanges(
+async function samlBoundaryChanges(
 	current: SAMLConfig,
 	updated: SAMLConfig,
-): { identity: boolean; trustAnchors: boolean } {
+): Promise<{ identity: boolean; trustAnchors: boolean }> {
+	const {
+		createIdP,
+		getSAMLPostAssertionConsumerServiceUrls,
+		parseSAMLServiceProviderMetadata,
+	} = await import("./saml-runtime");
 	const currentIdentityProvider = createIdP(current).entityMeta;
 	const updatedIdentityProvider = createIdP(updated).entityMeta;
 	let currentServiceProvider: ReturnType<
@@ -219,10 +219,10 @@ function parseConfigSnapshot<T>(
 	return config;
 }
 
-function ssoProviderAuthBoundaryChanged(
+async function ssoProviderAuthBoundaryChanged(
 	current: ProviderIdentitySnapshot,
 	updated: ProviderIdentitySnapshot,
-): boolean {
+): Promise<boolean> {
 	if (identityValueChanged(current.issuer, updated.issuer)) {
 		return true;
 	}
@@ -241,7 +241,10 @@ function ssoProviderAuthBoundaryChanged(
 		}
 		// An unchanged config skips the metadata parses on every sign-in.
 		if (identityValueChanged(currentSamlConfig, updatedSamlConfig)) {
-			const changes = samlBoundaryChanges(currentSamlConfig, updatedSamlConfig);
+			const changes = await samlBoundaryChanges(
+				currentSamlConfig,
+				updatedSamlConfig,
+			);
 			if (changes.identity || changes.trustAnchors) {
 				return true;
 			}
@@ -363,7 +366,7 @@ export async function lockSSOProviderForAccountLink(
 		});
 	}
 
-	if (ssoProviderAuthBoundaryChanged(provider, lockedProvider)) {
+	if (await ssoProviderAuthBoundaryChanged(provider, lockedProvider)) {
 		throw new APIError("CONFLICT", {
 			code: "SSO_PROVIDER_CHANGED",
 			message: "SSO provider changed while account linking was in progress",
@@ -948,8 +951,11 @@ export const updateSSOProvider = (options: SSOOptions) => {
 
 						validateCertSources(updatedSamlConfig);
 						assertSAMLIdentityProviderAuthority(updatedSamlConfig);
+						const { assertSAMLServiceProviderMetadataPolicy } = await import(
+							"./saml-runtime"
+						);
 						assertSAMLServiceProviderMetadataPolicy(updatedSamlConfig);
-						const changes = samlBoundaryChanges(
+						const changes = await samlBoundaryChanges(
 							currentSamlConfig,
 							updatedSamlConfig,
 						);
