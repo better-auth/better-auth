@@ -151,6 +151,18 @@ To check if an organization slug is taken or not you can use the `checkSlug` fun
   ```
 </APIMethod>
 
+#### Resolve an organization slug
+
+Use `auth.api.resolveOrganizationSlug` in trusted server code to look up an organization by its exact, case-sensitive slug. It returns `{ id }` for a match or `null` if the slug is unknown.
+
+```ts
+const organization = await auth.api.resolveOrganizationSlug({
+  query: { slug: "acme" },
+});
+```
+
+This server-only method works without a Better Auth session and leaves the active organization unchanged. It has no HTTP route or client method. Check the caller's permissions before using the ID to access organization data.
+
 ### Organization Hooks
 
 You can customize organization operations using hooks that run before and after various organization-related activities. Better Auth provides two ways to configure hooks:

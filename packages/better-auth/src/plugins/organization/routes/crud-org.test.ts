@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createAuthClient } from "../../../client";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { organizationClient } from "../client";
@@ -788,5 +788,77 @@ describe("updateOrganization", async () => {
 			headers,
 		});
 		expect(org?.logo).toBeNull();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13698
+ */
+describe("resolveOrganizationSlug", async () => {
+	const { auth, client, signInWithTestUser } = await getTestInstance(
+		{
+			plugins: [
+				organization({
+					schema: {
+						organization: {
+							modelName: "workspace",
+							fields: { slug: "handle" },
+						},
+					},
+				}),
+			],
+		},
+		{ clientOptions: { plugins: [organizationClient()] } },
+	);
+
+	it("returns only the ID without a session and follows slug changes", async () => {
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: {
+				name: "Acme",
+				slug: "acme",
+				metadata: { plan: "pro" },
+				keepCurrentActiveOrganization: true,
+			},
+		});
+		const resolve = (slug: string) =>
+			auth.api.resolveOrganizationSlug({ query: { slug } });
+		const result = await resolve("acme");
+		expectTypeOf(result).toEqualTypeOf<{ id: string } | null>();
+		expect(result).toStrictEqual({ id: org!.id });
+		expect(await resolve("acm")).toBeNull();
+		expect(await resolve("ACME")).toBeNull();
+
+		const lookup = await auth.api.resolveOrganizationSlug({
+			query: { slug: "acme" },
+			headers,
+			returnHeaders: true,
+		});
+		expect(lookup.response).toStrictEqual(result);
+		expect(lookup.headers.has("set-cookie")).toBe(false);
+		const session = await auth.api.getSession({ headers });
+		expect(session!.session.activeOrganizationId).toBeFalsy();
+
+		await auth.api.updateOrganization({
+			headers,
+			body: { organizationId: org!.id, data: { slug: "acme-new" } },
+		});
+		expect(await resolve("acme")).toBeNull();
+		expect(await resolve("acme-new")).toStrictEqual({ id: org!.id });
+	});
+
+	it("has no client method or HTTP route", async () => {
+		expectTypeOf(client.organization).not.toHaveProperty(
+			"resolveOrganizationSlug",
+		);
+		expectTypeOf(client).not.toHaveProperty("resolveOrganizationSlug");
+		expect(auth.api.resolveOrganizationSlug.path).toBeUndefined();
+		const response = await auth.handler(
+			new Request(
+				"http://localhost:3000/api/auth/organization/resolve-organization-slug?slug=acme",
+			),
+		);
+		expect(response.status).toBe(404);
 	});
 });
