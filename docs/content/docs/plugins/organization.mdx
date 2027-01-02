@@ -771,7 +771,7 @@ By default, if you don't pass any properties, it will use the active organizatio
        */
       organizationSlug?: string = "org-slug"
       /**
-       * The limit of members to get. By default, it uses the membershipLimit option which defaults to 100.
+       * The limit of members to get. By default, it uses the membershipLimit option which defaults to 100. `Infinity` returns every current member.
        */
       membersLimit?: number = 100
   }
@@ -2577,7 +2577,7 @@ await client.organization.create({
 
 **creatorRole**: `admin | owner` - The role of the user who creates the organization. By default, it's `owner`. You can set it to `admin`.
 
-**membershipLimit**: `number` | `((user: User, organization: Organization) => Promise<number> | number)` - The maximum number of members allowed in an organization. By default, it's `100`. You can set it to any number you want or a function that returns the limit number.
+**membershipLimit**: `number` | `((user: User, organization: Organization) => Promise<number> | number)` - The maximum number of members allowed in an organization. By default, it's `100`. You can set it to any number you want or a function that returns the limit number. `Infinity` allows any number of members, and `getFullOrganization` then returns every current member when `membersLimit` is omitted.
 
 **sendInvitationEmail**: `async (data) => Promise<void>` - A function that sends an invitation email to the user.
 
